@@ -27,6 +27,7 @@
       "src/**/*",
       "scripts/smoke-run.js",
       "scripts/smoke-tabstrip.js",
+      "scripts/smoke-pagescroll.js",
       "scripts/smoke-agents.js",
       "scripts/smoke-assistant.js",
       "scripts/smoke-clients.js",

@@ -295,6 +295,7 @@ async function runSmoke(ctx, outDir) {
   });
 
   await require('./smoke-tabstrip')(ctx, { t, settle, waitLoad });
+  await require('./smoke-pagescroll')(ctx, { t, settle, waitLoad });
   await require('./smoke-agents')(ctx, { t, w, settle, waitLoad, shot });
   await require('./smoke-assistant')(ctx, { t, w, settle, waitLoad, shot });
   // Background mode needs the Obscura engine (BICLUTCH_OBSCURA_BIN); it skips itself without one.
