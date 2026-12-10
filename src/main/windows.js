@@ -68,6 +68,7 @@ class AppWindow {
         dark: appCtx.darkTheme(),
         maximized: this.win.isMaximized(),
         productName: appCtx.product.name,
+        tabWheel: appCtx.stores.settings.get().tabWheel,
       });
       this.tabs.sync();
       this.sendChrome('downloads:badge', appCtx.dl.summary());

@@ -256,10 +256,12 @@ function registerIpc(ctx) {
   ipcMain.handle('pages:set-settings', (event, patch) => {
     requirePages(event);
     if (!patch || typeof patch !== 'object') return stores.settings.get();
-    const allowed = ['searchEngine', 'theme', 'adblockEnabled', 'adblockAllowlist', 'doh', 'httpsOnly', 'turboSegments', 'restoreSession'];
+    const allowed = ['searchEngine', 'theme', 'adblockEnabled', 'adblockAllowlist', 'doh', 'httpsOnly', 'turboSegments', 'restoreSession', 'tabWheel'];
     const clean = {};
     for (const k of allowed) if (k in patch) clean[k] = patch[k];
+    if ('tabWheel' in clean && !['auto', 'scroll', 'switch'].includes(clean.tabWheel)) delete clean.tabWheel;
     const s = stores.settings.set(clean);
+    if ('tabWheel' in clean) wm.broadcast('chrome:settings', { tabWheel: s.tabWheel });
     if ('doh' in clean) doh.apply(app, s.doh);
     if ('theme' in clean) nativeTheme.themeSource = s.theme === 'system' ? 'system' : s.theme;
     return s;

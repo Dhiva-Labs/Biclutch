@@ -192,7 +192,68 @@ function renderTabs(tabs) {
   fitTabs();
   const activeEl = tabsEl.querySelector('.tab.active');
   if (activeEl) activeEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  syncTabScroll();
 }
+
+/* ---------- mouse wheel over the tab strip ----------
+   Chromium never turns a vertical wheel into horizontal scrolling, so do what
+   Firefox and Chrome do: scroll a strip that overflows, otherwise move to the
+   next or previous tab. Settings > General can force either behaviour. */
+let tabWheel = 'auto'; // 'auto' | 'scroll' | 'switch'
+let wheelSwitchAcc = 0;
+let wheelSwitchAt = 0;
+
+function tabsOverflow() {
+  return tabsEl.scrollWidth > tabsEl.clientWidth + 1;
+}
+
+function syncTabScroll() {
+  const over = tabsOverflow();
+  const left = over && tabsEl.scrollLeft > 1;
+  const right = over && tabsEl.scrollLeft + tabsEl.clientWidth < tabsEl.scrollWidth - 1;
+  tabsEl.classList.toggle('more-left', left);
+  tabsEl.classList.toggle('more-right', right);
+  $('tabs-left').hidden = !over;
+  $('tabs-right').hidden = !over;
+  $('tabs-left').disabled = !left;
+  $('tabs-right').disabled = !right;
+}
+
+function switchTabBy(step) {
+  const idx = tabOrder.indexOf(activeId);
+  const next = tabOrder[idx + step];
+  if (idx >= 0 && next !== undefined) biclutch.send('tabs:activate', next);
+}
+
+tabsEl.addEventListener('wheel', (e) => {
+  if (e.ctrlKey || e.metaKey) return;
+  // A touchpad's sideways swipe already scrolls the strip natively.
+  if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+  const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? tabsEl.clientWidth : 1;
+  const dy = e.deltaY * unit;
+  if (!dy) return;
+  const over = tabsOverflow();
+  const mode = tabWheel === 'auto' ? (over ? 'scroll' : 'switch') : tabWheel;
+  e.preventDefault();
+  if (mode === 'scroll') {
+    if (!over) return;
+    // Mouse notches come as big steps: glide them; touchpads send small ones.
+    tabsEl.scrollBy({ left: dy, behavior: Math.abs(dy) >= 50 ? 'smooth' : 'auto' });
+    return;
+  }
+  // Switch: one tab per notch (about 100 px of wheel), at most one every 60 ms.
+  wheelSwitchAcc += dy;
+  const now = Date.now();
+  if (Math.abs(wheelSwitchAcc) < 50 || now - wheelSwitchAt < 60) return;
+  switchTabBy(wheelSwitchAcc > 0 ? 1 : -1);
+  wheelSwitchAcc = 0;
+  wheelSwitchAt = now;
+}, { passive: false });
+
+tabsEl.addEventListener('scroll', syncTabScroll, { passive: true });
+$('tabs-left').addEventListener('click', () => tabsEl.scrollBy({ left: -tabsEl.clientWidth * 0.6, behavior: 'smooth' }));
+$('tabs-right').addEventListener('click', () => tabsEl.scrollBy({ left: tabsEl.clientWidth * 0.6, behavior: 'smooth' }));
+window.addEventListener('resize', syncTabScroll);
 
 function fitTabs() {
   // Compact (icon-only) once the title would get less than ~40px.
@@ -728,12 +789,14 @@ function showToast(text) {
 
 /* ---------- main -> chrome events ---------- */
 biclutch.on('chrome:init', (init) => {
+  if (init.tabWheel) tabWheel = init.tabWheel;
   incognito = !!init.incognito;
   document.body.classList.toggle('incognito', incognito);
   $('incog-badge').hidden = !incognito;
   renderAgent();
 });
 
+biclutch.on('chrome:settings', (s) => { if (s && s.tabWheel) tabWheel = s.tabWheel; });
 biclutch.on('tabs:update', renderTabs);
 biclutch.on('active:update', renderActive);
 biclutch.on('chrome:focus-omni', () => { omniEditing = true; omni.focus(); omni.select(); });

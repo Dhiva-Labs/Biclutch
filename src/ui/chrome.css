@@ -95,6 +95,17 @@ svg { display: block; }
   max-width: calc(100% - 160px); -webkit-app-region: no-drag;
 }
 #tabs::-webkit-scrollbar { display: none; }
+/* Fade the strip's edge where more tabs are hidden. */
+#tabs.more-left { -webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px); }
+#tabs.more-right { -webkit-mask-image: linear-gradient(to left, transparent 0, #000 28px); }
+#tabs.more-left.more-right { -webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%); }
+.tabs-arrow {
+  align-self: center; flex: none; width: 24px; height: 24px; padding: 3px; margin: 0 1px;
+  border: 0; border-radius: 6px; background: transparent; color: var(--fg-dim); cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.tabs-arrow:hover { background: var(--tab-hover); color: var(--fg); }
+.tabs-arrow svg { width: 18px; height: 18px; display: block; }
 .tab {
   display: flex; align-items: center; gap: 7px;
   /* A fixed width (not flex-basis) so the strip sizes to full-width tabs

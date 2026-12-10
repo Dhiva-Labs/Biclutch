@@ -618,6 +618,7 @@ if (page === 'settings') {
     $('searchEngine').value = s.searchEngine;
     $('theme').value = s.theme;
     $('restoreSession').checked = s.restoreSession;
+    $('tabWheel').value = s.tabWheel || 'auto';
     $('adblockEnabled').checked = s.adblockEnabled;
     if (!b.adblockReady) $('adblockStatus').textContent = 'Engine missing — reinstall Biclutch';
     $('dohMode').value = s.doh.mode;
@@ -633,6 +634,7 @@ if (page === 'settings') {
   $('searchEngine').addEventListener('change', () => save({ searchEngine: $('searchEngine').value }));
   $('theme').addEventListener('change', () => save({ theme: $('theme').value }));
   $('restoreSession').addEventListener('change', () => save({ restoreSession: $('restoreSession').checked }));
+  $('tabWheel').addEventListener('change', () => save({ tabWheel: $('tabWheel').value }));
   $('adblockEnabled').addEventListener('change', () => save({ adblockEnabled: $('adblockEnabled').checked }));
   $('httpsOnly').addEventListener('change', () => save({ httpsOnly: $('httpsOnly').checked }));
   $('turboSegments').addEventListener('change', () => save({ turboSegments: Number($('turboSegments').value) }));

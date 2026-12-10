@@ -26,6 +26,7 @@
     "files": [
       "src/**/*",
       "scripts/smoke-run.js",
+      "scripts/smoke-tabstrip.js",
       "scripts/smoke-agents.js",
       "scripts/smoke-assistant.js",
       "package.json",

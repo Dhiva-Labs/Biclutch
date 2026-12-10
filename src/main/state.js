@@ -16,6 +16,7 @@ const SETTINGS_DEFAULTS = {
   downloadDir: '',
   turboSegments: 6,
   restoreSession: true,
+  tabWheel: 'auto', // mouse wheel over the tab strip: 'auto' | 'scroll' | 'switch'
   homePins: [],
   sitePermissions: {},
   // Agent mode (docs/agent-mode.md). null until the person picks on first launch.
