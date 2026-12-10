@@ -85,7 +85,9 @@ function httpError(status, label, detail) {
   if (status === 401 || status === 403) message = 'The API key was rejected.';
   else if (status === 404) message = 'Model or endpoint not found.';
   else if (status === 429) message = 'Rate limited: try again in a moment.';
-  else message = `${label} error ${status}`;
+  else if (status === 413 || (status === 400 && /prompt is too long|context.{0,20}(window|length|limit)|maximum context|too many (input )?tokens/i.test(String(detail || '')))) {
+    message = 'This conversation is too long for the model. Clear the chat and try again.';
+  } else message = `${label} error ${status}`;
   const err = new Error(message);
   err.status = status;
   if (detail) err.detail = detail;

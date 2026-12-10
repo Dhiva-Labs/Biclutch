@@ -3,6 +3,12 @@
 // MCP tool definitions for agent mode. Handlers validate their own arguments,
 // because MCP clients do not reliably enforce inputSchema, and reach a tab
 // only through bridge.requireTab, which applies the access rules.
+//
+// requireTab names the target's kind: a Chromium tab ('tab', worked through
+// page-driver.js on its webContents) or a background tab ('background', a
+// page in the local Obscura engine, worked through the background driver).
+// Both drivers have the same function names and result shapes, so every tool
+// routes by kind; only navigate and release_tab differ.
 
 const policy = require('./policy');
 const { formatSnapshot, formatTabs, formatPageText, formatHidden } = require('./format');
@@ -474,14 +480,44 @@ function historyEntry(history, step) {
   }
 }
 
+/** `text` with " (background)" at the end of its first line when `target` is a background tab. */
+function say(target, text) {
+  if (!target || target.kind !== 'background') return text;
+  const nl = text.indexOf('\n');
+  return nl < 0 ? `${text} (background)` : `${text.slice(0, nl)} (background)${text.slice(nl)}`;
+}
+
 const tabQueues = new WeakMap(); // bridge -> Map(tabId -> queue tail)
 
-function createTools(bridge, driver = require('./page-driver')) {
+/**
+ * `driver` works Chromium tabs (page-driver.js); background tabs go to
+ * `options.backgroundDriver`, else to the bridge's (bridge.backgroundDriver()).
+ */
+function createTools(bridge, driver = require('./page-driver'), { backgroundDriver } = {}) {
   if (!bridge) throw new TypeError('createTools needs a bridge');
 
+  function backgroundDriverNow() {
+    const bg = backgroundDriver || (typeof bridge.backgroundDriver === 'function' ? bridge.backgroundDriver() : null);
+    if (!bg) throw new Error('Background tabs are not available in this copy of Biclutch.');
+    return bg;
+  }
+
+  /**
+   * The tab a tool works on: { kind, page, driver, signal, tab, win, wc }.
+   * `page` is what the driver takes (the webContents, or the background
+   * driver's tab); tab, win and wc are set for Chromium tabs only.
+   */
   async function useTab(tabId, ctx) {
-    const { tab, win, signal } = await bridge.requireTab(tabId);
-    return { tab, win, wc: tab.wc, signal: anySignal(signal, ctx && ctx.signal) };
+    const target = await bridge.requireTab(tabId);
+    const signal = anySignal(target.signal, ctx && ctx.signal);
+    if (target.kind === 'background') {
+      return {
+        kind: 'background', page: target.handle, driver: backgroundDriverNow(), signal, tab: null, win: null, wc: null,
+      };
+    }
+    const { tab, win } = target;
+    const wc = target.wc || tab.wc;
+    return { kind: 'tab', page: wc, driver, signal, tab, win, wc };
   }
 
   /**
@@ -532,11 +568,13 @@ function createTools(bridge, driver = require('./page-driver')) {
   const keyChange = (before, now) => (now.text && now.text !== before.text ? `it would now ${now.text}` : '');
 
   /** submitContextOp's answer for `ref` (or the focused element), from the driver when it offers one. */
-  async function submitContext(wc, ref, signal) {
-    if (typeof driver.submitContext === 'function') {
-      try { return await driver.submitContext(wc, ref || null, { signal }); } catch { return null; }
+  async function submitContext(target, ref, signal) {
+    const d = target.driver;
+    if (typeof d.submitContext === 'function') {
+      try { return await d.submitContext(target.page, ref || null, { signal }); } catch { return null; }
     }
-    return pageSubmitContext(wc, ref, signal);
+    if (target.kind === 'background') return null;
+    return pageSubmitContext(target.page, ref, signal);
   }
 
   // tabId -> the end of the queue of calls on that tab, shared by every tool
@@ -581,18 +619,49 @@ function createTools(bridge, driver = require('./page-driver')) {
   return [
     tool('list_tabs',
       'List the browser tabs you may use, with their tabId, title, URL and access: "shared" (the person handed it '
-      + 'to you) or "agent" (you opened it with open_tab). Pass the tabId to the other tools.',
+      + 'to you) or "agent" (you opened it with open_tab). Background tabs (open_tab with background: true) are '
+      + 'marked "background". Pass the tabId to the other tools.',
       objectSchema({}),
       { readOnlyHint: true },
-      async () => textResult(formatTabs(await bridge.listAccessible()))),
+      async () => {
+        const list = await bridge.listAccessible();
+        const tabs = Array.isArray(list) ? list : [];
+        const background = tabs.some((t) => t && t.kind === 'background');
+        // format.js prints the access in brackets: "(agent, background)".
+        const shown = background ? tabs.map((t) => (t && t.kind === 'background' ? { ...t, access: `${t.access}, background` } : t)) : list;
+        const text = formatTabs(shown);
+        return textResult(background
+          ? `${text}\nBackground tabs run in a hidden local engine; the person does not see them. release_tab closes one.`
+          : text);
+      }),
 
     tool('open_tab',
-      'Open a new background tab at an http(s) URL, in the person\'s browser session (their sign-ins apply). '
-      + 'Returns the new tabId. Sites the person has blocked are refused.',
-      objectSchema({ url: { type: 'string', maxLength: MAX_URL, description: 'Absolute http:// or https:// URL.' } }, ['url']),
+      'Open a new tab at an http(s) URL, behind the person\'s current tab, in their browser session (their sign-ins '
+      + 'apply). Returns the new tabId. Sites the person has blocked are refused. Set background to true to work in a '
+      + 'hidden local engine without opening a visible tab; the site\'s sign-in is copied in. Some sites (video, live '
+      + 'chat, heavy web apps) may not work there.',
+      objectSchema({
+        url: { type: 'string', maxLength: MAX_URL, description: 'Absolute http:// or https:// URL.' },
+        background: {
+          type: 'boolean',
+          default: false,
+          description: 'Open the page in a hidden local engine instead of a visible tab, with the site\'s sign-in copied in.',
+        },
+      }, ['url']),
       { openWorldHint: true },
-      async ({ url }, ctx) => {
+      async ({ url, background = false }, ctx) => {
         const target = checkedUrl(bridge, url);
+        if (background) {
+          if (typeof bridge.openBackgroundTab !== 'function') throw new Error('Background tabs are not available in this copy of Biclutch.');
+          const opened = await bridge.openBackgroundTab(target, { signal: ctx.signal });
+          const bgId = opened && opened.tabId;
+          if (bgId == null) throw new Error('The background tab could not be opened.');
+          bridge.activity(bgId, `Opened ${where(target)} in the background`, 'access');
+          // The driver checked the address it landed on before handing the tab over.
+          const title = (opened && opened.title) || '';
+          return textResult(`Opened tabId ${bgId} (background): ${(opened && opened.url) || target}${title ? `\nTitle: ${title}` : ''}\n`
+            + 'It runs in a hidden local engine, so the person does not see it. Call release_tab when you are done; it closes the tab.');
+        }
         const tab = await bridge.openTab(target);
         const wc = tab && tab.wc;
         const tabId = tab && tab.id != null ? tab.id : wc && wc.id;
@@ -626,7 +695,19 @@ function createTools(bridge, driver = require('./page-driver')) {
         if (url !== undefined && action !== undefined) throw new Error('Give either url or action, not both.');
         if (url === undefined && action === undefined) throw new Error('Give a url, or an action: back, forward or reload.');
         const target = url !== undefined ? checkedUrl(bridge, url) : null;
-        const { tab, wc, signal } = await useTab(tabId, ctx);
+        const on = await useTab(tabId, ctx);
+        const { tab, wc, signal } = on;
+        if (on.kind === 'background') {
+          bridge.activity(tabId, target ? `Opening ${where(target)}`
+            : action === 'reload' ? 'Reloading' : action === 'back' ? 'Going back' : 'Going forward');
+          // The background driver checks the address before it goes (the
+          // history entry, for back and forward) and every page it lands on;
+          // its errors leave out a blocked page's address.
+          const res = (await on.driver.navigate(on.page, target ? { url: target, signal } : { action, signal })) || {};
+          const now = res.url || urlOf(on.page);
+          const title = res.title || titleOf(on.page);
+          return textResult(say(on, `Now at ${now || target || '(unknown)'}${title ? `\nTitle: ${title}` : ''}`));
+        }
         if (target) {
           bridge.activity(tabId, `Opening ${where(target)}`);
           if (typeof tab.load === 'function') tab.load(target);
@@ -669,9 +750,9 @@ function createTools(bridge, driver = require('./page-driver')) {
       objectSchema({ tabId: TAB_ID }, ['tabId']),
       { readOnlyHint: true },
       async ({ tabId }, ctx) => {
-        const { wc, signal } = await useTab(tabId, ctx);
+        const on = await useTab(tabId, ctx);
         bridge.activity(tabId, 'Looking at the page');
-        return textResult(formatSnapshot(await driver.snapshot(wc, { signal })));
+        return textResult(say(on, formatSnapshot(await on.driver.snapshot(on.page, { signal: on.signal }))));
       }),
 
     tool('click',
@@ -681,28 +762,37 @@ function createTools(bridge, driver = require('./page-driver')) {
       objectSchema({ tabId: TAB_ID, ref: REF }, ['tabId', 'ref']),
       {},
       async ({ tabId, ref }, ctx) => {
-        const { wc, signal } = await useTab(tabId, ctx);
+        const on = await useTab(tabId, ctx);
+        const { page, signal } = on;
+        const d = on.driver;
         // What the click would press, looked up first: a Buy, Send or Delete
         // button waits for the person's go-ahead.
-        if (typeof driver.elementCenter === 'function') {
+        if (typeof d.elementCenter === 'function') {
           const refused = await askFirst(tabId, ctx, signal, async () => {
-            const info = await driver.elementCenter(wc, ref, { signal });
+            const info = await d.elementCenter(page, ref, { signal });
             return { info, text: clickRisk(info) };
           }, (before, now) => clickChange(before.info, now.info));
           if (refused) return refused;
         }
         bridge.activity(tabId, `Clicking ${ref}`);
         const startedAt = Date.now();
-        const info = await driver.click(wc, ref, { signal });
-        let text = `Clicked ${label(info, ref)}\nURL: ${urlOf(wc)}`;
+        const info = await d.click(page, ref, { signal });
+        let text = `Clicked ${label(info, ref)}\nURL: ${urlOf(page)}`;
         if (info && info.coveredBy) text += `\nNote: ${info.coveredBy} was on top of it, so the click may have gone there.`;
-        if (info && info.via === 'dom') text += '\nNote: the tab is in the background, so this was a simulated click; a few sites ignore those.';
+        if (info && info.via === 'dom') {
+          text += on.kind === 'background'
+            ? '\nNote: the engine\'s mouse click did not reach the element, so this was a simulated click; a few sites ignore those.'
+            : '\nNote: the tab is in the background, so this was a simulated click; a few sites ignore those.';
+        }
         // Tabs the page opened while the agent clicked (target=_blank links,
         // window.open) are the agent's, behind the person's current tab.
-        for (const id of bridge.openedFrom(tabId, startedAt)) {
-          text += `\nOpened new tab ${id} in the background (you can use it).`;
+        // Background tabs open none (the engine does not follow them).
+        if (on.kind === 'tab') {
+          for (const id of bridge.openedFrom(tabId, startedAt)) {
+            text += `\nOpened new tab ${id} in the background (you can use it).`;
+          }
         }
-        return textResult(text);
+        return textResult(say(on, text));
       }),
 
     tool('type',
@@ -719,22 +809,23 @@ function createTools(bridge, driver = require('./page-driver')) {
       }, ['tabId', 'ref', 'text']),
       {},
       async ({ tabId, ref, text, submit = false, clear = true }, ctx) => {
-        const { wc, signal } = await useTab(tabId, ctx);
+        const on = await useTab(tabId, ctx);
+        const { page, signal } = on;
         if (submit) {
           const refused = await askFirst(tabId, ctx, signal, async () => ({
-            text: submitRisk({ action: 'type', key: 'Enter', context: await submitContext(wc, ref, signal), site: siteOf(wc) }),
+            text: submitRisk({ action: 'type', key: 'Enter', context: await submitContext(on, ref, signal), site: siteOf(page) }),
           }), keyChange);
           if (refused) return refused;
         }
         bridge.activity(tabId, `Typing into ${ref}`);
-        const info = await driver.typeText(wc, ref, text, { clear, submit, signal });
+        const info = await on.driver.typeText(page, ref, text, { clear, submit, signal });
         const enter = submit ? ' and pressed Enter' : '';
         // Date and time pickers get their value set rather than typed.
         if (info && info.valueSet) {
-          return textResult(`Set ${label(info, ref)} to ${JSON.stringify(String(info.value || ''))}${enter}\nURL: ${urlOf(wc)}`);
+          return textResult(say(on, `Set ${label(info, ref)} to ${JSON.stringify(String(info.value || ''))}${enter}\nURL: ${urlOf(page)}`));
         }
         const count = `${text.length} character${text.length === 1 ? '' : 's'}`;
-        return textResult(`Typed ${count} into ${label(info, ref)}${enter}\nURL: ${urlOf(wc)}`);
+        return textResult(say(on, `Typed ${count} into ${label(info, ref)}${enter}\nURL: ${urlOf(page)}`));
       }),
 
     tool('press_key',
@@ -743,16 +834,17 @@ function createTools(bridge, driver = require('./page-driver')) {
       objectSchema({ tabId: TAB_ID, key: { type: 'string', enum: KEY_NAMES } }, ['tabId', 'key']),
       {},
       async ({ tabId, key }, ctx) => {
-        const { wc, signal } = await useTab(tabId, ctx);
+        const on = await useTab(tabId, ctx);
+        const { page, signal } = on;
         if (key === 'Enter' || key === 'Space') {
           const refused = await askFirst(tabId, ctx, signal, async () => ({
-            text: submitRisk({ action: 'press_key', key, context: await submitContext(wc, null, signal), site: siteOf(wc) }),
+            text: submitRisk({ action: 'press_key', key, context: await submitContext(on, null, signal), site: siteOf(page) }),
           }), keyChange);
           if (refused) return refused;
         }
         bridge.activity(tabId, `Pressing ${key}`);
-        await driver.pressKey(wc, key, { signal });
-        return textResult(`Pressed ${key}\nURL: ${urlOf(wc)}`);
+        await on.driver.pressKey(page, key, { signal });
+        return textResult(say(on, `Pressed ${key}\nURL: ${urlOf(page)}`));
       },
       (args) => {
         // Accept "enter" for "Enter"; the enum check then sees the canonical name.
@@ -770,11 +862,11 @@ function createTools(bridge, driver = require('./page-driver')) {
       }, ['tabId', 'ref', 'value']),
       {},
       async ({ tabId, ref, value }, ctx) => {
-        const { wc, signal } = await useTab(tabId, ctx);
+        const on = await useTab(tabId, ctx);
         bridge.activity(tabId, `Choosing "${short(value, 30)}" in ${ref}`);
-        const res = await driver.selectOption(wc, ref, value, { signal });
+        const res = await on.driver.selectOption(on.page, ref, value, { signal: on.signal });
         const chosen = res && res.label != null ? res.label : value;
-        return textResult(`Selected ${JSON.stringify(chosen)} in ${label(res, ref)}`);
+        return textResult(say(on, `Selected ${JSON.stringify(chosen)} in ${label(res, ref)}`));
       }),
 
     tool('scroll',
@@ -786,16 +878,16 @@ function createTools(bridge, driver = require('./page-driver')) {
       }, ['tabId', 'direction']),
       {},
       async ({ tabId, direction, amount = 1 }, ctx) => {
-        const { wc, signal } = await useTab(tabId, ctx);
+        const on = await useTab(tabId, ctx);
         bridge.activity(tabId, `Scrolling ${direction}`);
-        const res = (await driver.scroll(wc, direction, amount, { signal })) || {};
+        const res = (await on.driver.scroll(on.page, direction, amount, { signal: on.signal })) || {};
         const what = res.container ? 'the main panel' : 'the page';
         const edge = res.atBottom ? ' (at the bottom)' : res.atTop ? ' (at the top)' : '';
         if (res.moved === false) {
-          return textResult(`Could not scroll ${direction}: ${what} is already at the ${direction === 'up' ? 'top' : 'bottom'}.`);
+          return textResult(say(on, `Could not scroll ${direction}: ${what} is already at the ${direction === 'up' ? 'top' : 'bottom'}.`));
         }
         const pos = Number.isFinite(res.scrollY) ? `; now ${res.scrollY} px from the top${edge}` : edge;
-        return textResult(`Scrolled ${what} ${direction}${pos}.`);
+        return textResult(say(on, `Scrolled ${what} ${direction}${pos}.`));
       }),
 
     tool('read_page',
@@ -806,9 +898,9 @@ function createTools(bridge, driver = require('./page-driver')) {
       }, ['tabId']),
       { readOnlyHint: true },
       async ({ tabId, maxChars = 20000 }, ctx) => {
-        const { wc, signal } = await useTab(tabId, ctx);
+        const on = await useTab(tabId, ctx);
         bridge.activity(tabId, 'Reading the page');
-        return textResult(formatPageText(await driver.readText(wc, { maxChars, signal })));
+        return textResult(say(on, formatPageText(await on.driver.readText(on.page, { maxChars, signal: on.signal }))));
       }),
 
     tool('wait_for',
@@ -821,17 +913,17 @@ function createTools(bridge, driver = require('./page-driver')) {
       }, ['tabId']),
       { readOnlyHint: true },
       async ({ tabId, text, timeoutMs = 10000 }, ctx) => {
-        const { wc, signal } = await useTab(tabId, ctx);
+        const on = await useTab(tabId, ctx);
         bridge.activity(tabId, text ? `Waiting for "${short(text, 30)}"` : 'Waiting');
-        const res = (await driver.waitFor(wc, { text, timeoutMs, signal })) || {};
+        const res = (await on.driver.waitFor(on.page, { text, timeoutMs, signal: on.signal })) || {};
         const seconds = (ms) => `${Math.round((Number(ms) || 0) / 100) / 10} s`;
-        if (!text) return textResult(`Waited ${seconds(timeoutMs)}.`);
+        if (!text) return textResult(say(on, `Waited ${seconds(timeoutMs)}.`));
         if (!res.found && res.loading) {
           throw new Error(`The page was still loading after ${seconds(timeoutMs)}, so ${JSON.stringify(text)} could not be looked for. `
             + 'Call wait_for again, or reload the page with navigate {action: "reload"}.');
         }
         if (!res.found) throw new Error(`${JSON.stringify(text)} did not appear within ${seconds(timeoutMs)}.`);
-        return textResult(`Found ${JSON.stringify(text)} after ${seconds(res.elapsedMs)}.`);
+        return textResult(say(on, `Found ${JSON.stringify(text)} after ${seconds(res.elapsedMs)}.`));
       }),
 
     tool('screenshot',
@@ -840,23 +932,34 @@ function createTools(bridge, driver = require('./page-driver')) {
       objectSchema({ tabId: TAB_ID }, ['tabId']),
       { readOnlyHint: true },
       async ({ tabId }, ctx) => {
-        const { wc, signal } = await useTab(tabId, ctx);
+        const on = await useTab(tabId, ctx);
         bridge.activity(tabId, 'Taking a screenshot');
-        const shot = await driver.screenshot(wc, { signal });
+        const shot = await on.driver.screenshot(on.page, { signal: on.signal });
         const content = [{ type: 'image', data: shot.data, mimeType: 'image/jpeg' }];
         const note = formatHidden(shot.hidden);
-        if (note) content.push({ type: 'text', text: note });
+        if (on.kind === 'background') {
+          const first = `Tab ${tabId} (background), drawn by the local engine; some pages look a little different from Chromium.`;
+          content.push({ type: 'text', text: note ? `${first}\n${note}` : first });
+        } else if (note) {
+          content.push({ type: 'text', text: note });
+        }
         return { content };
       }),
 
     tool('release_tab',
-      'Give the tab back to the person when you are done with it. You cannot use it again unless they hand it over.',
+      'Give the tab back to the person when you are done with it. You cannot use it again unless they hand it over. '
+      + 'A background tab is closed.',
       objectSchema({ tabId: TAB_ID }, ['tabId']),
       {},
       async ({ tabId }, ctx) => {
-        const { tab } = await useTab(tabId, ctx);
+        const on = await useTab(tabId, ctx);
+        if (on.kind === 'background') {
+          bridge.activity(tabId, 'Closing the background tab', 'access');
+          bridge.takeBack({ id: tabId, kind: 'background' }, 'agent');
+          return textResult(`Tab ${tabId} (background) is closed. You can no longer use it.`);
+        }
         bridge.activity(tabId, 'Giving the tab back', 'access');
-        bridge.takeBack(tab, 'agent');
+        bridge.takeBack(on.tab, 'agent');
         return textResult(`Tab ${tabId} is back with the person. You can no longer use it.`);
       }),
   ];

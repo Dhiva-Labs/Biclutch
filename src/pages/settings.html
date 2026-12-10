@@ -97,8 +97,15 @@
         </div>
         <label class="switch"><input type="checkbox" id="agentConfirmRisky" checked><span class="knob"></span></label>
       </div>
+      <div class="row agents-only" hidden>
+        <div class="grow">
+          <div class="label">Background engine</div>
+          <div class="sub multiline">Lets your agent work on a site in a hidden page, with your sign-in for that one site copied in.</div>
+          <div class="sub status" id="agentBgEngine">Checking</div>
+        </div>
+      </div>
       <div class="row">
-        <div class="grow"><div class="label">Agent activity</div><div class="sub">What your agent did in your tabs, newest first</div></div>
+        <div class="grow"><div class="label">Agent activity</div><div class="sub">Your agent's background tabs, and what it did in your tabs</div></div>
         <button type="button" id="agentActivity" class="small">View agent activity</button>
       </div>
       <div class="row">

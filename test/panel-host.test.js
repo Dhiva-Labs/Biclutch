@@ -773,7 +773,7 @@ describe('bridge: stdio connection details and Claude Desktop config', () => {
 
   test('statePayload reports running and error', () => {
     const st = makeBridge({ mode: 'browse' }).statePayload();
-    assert.deepStrictEqual(st, { mode: 'browse', running: false, error: '', tabs: {}, pending: null });
+    assert.deepStrictEqual(st, { mode: 'browse', running: false, error: '', tabs: {}, pending: null, background: [] });
   });
 
   test('desktop install and remove use BICLUTCH_CLAUDE_DESKTOP_CONFIG and keep other servers', () => {

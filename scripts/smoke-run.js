@@ -240,6 +240,11 @@ module.exports = async function smoke(ctx) {
 
   await require('./smoke-agents')(ctx, { t, w, settle, waitLoad, shot });
   await require('./smoke-assistant')(ctx, { t, w, settle, waitLoad, shot });
+  // Background mode needs the Obscura engine (BICLUTCH_OBSCURA_BIN); it skips itself without one.
+  // A packaged build may leave the script out.
+  if (fs.existsSync(path.join(__dirname, 'smoke-background.js'))) {
+    await require('./smoke-background')(ctx, { t, w, settle, waitLoad, shot });
+  }
 
   console.log(`[smoke] done: ${passed} passed, ${failed} failed`);
   return failed ? 1 : 0;

@@ -238,6 +238,19 @@ svg { display: block; }
   border-radius: 50%; background: var(--warn); box-shadow: 0 0 0 2px var(--bg-toolbar);
 }
 #toolbar > #btn-agent.warn:not(.shared) { color: var(--warn); }
+/* "N in background": the agent's background tabs (pages in the Obscura
+   engine), which have no tab in the strip. Amber while one waits for an answer. */
+#toolbar > #btn-agent-bg {
+  width: auto; height: 24px; padding: 0 10px 0 8px; margin: 0 4px; border-radius: 12px; gap: 6px;
+  font-size: 11.5px; font-weight: 600; white-space: nowrap;
+  background: var(--agent-soft); color: var(--agent);
+}
+#toolbar > #btn-agent-bg:hover:not(:disabled) { background: color-mix(in srgb, var(--agent) 26%, transparent); color: var(--agent); }
+#agent-bg-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: currentColor; }
+#btn-agent-bg.busy #agent-bg-dot { animation: agent-pulse 1.2s ease-out infinite; }
+#toolbar > #btn-agent-bg.ask,
+#toolbar > #btn-agent-bg.ask:hover:not(:disabled) { background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn); }
+#btn-agent-bg.ask #agent-bg-dot { animation: agent-ask-pulse 1s ease-out infinite; }
 #toolbar > #btn-assistant.open,
 #toolbar > #btn-assistant.open:hover:not(:disabled) { background: var(--agent-soft); color: var(--agent); }
 

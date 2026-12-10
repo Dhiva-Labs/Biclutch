@@ -90,6 +90,20 @@ function locationOp() {
   return { url: location.href, title: document.title || '' };
 }
 
+// tools.js's submitContextOp (the field a ref names, or the focused element,
+// and its form's submit buttons; what Enter would submit), wrapped in the
+// (lib, args) form the ops run in. Built from its source the first time.
+let submitContextOp = null;
+function submitContextPageOp() {
+  if (!submitContextOp) {
+    const source = require('../tools').submitContextOp.toString();
+    submitContextOp = vm.runInThisContext(`(function submitContextPageOp(lib, args) { return (${source})(args.ref); })`);
+  }
+  return submitContextOp;
+}
+// How long the page gets to answer that before tools.js asks the person anyway.
+const SUBMIT_CONTEXT_TIMEOUT_MS = 3000;
+
 // CDP key events for the documented key names (page-driver's KEY_NAMES).
 const CDP_KEYS = {
   Enter: { key: 'Enter', code: 'Enter', keyCode: 13, text: '\r' },
@@ -849,6 +863,17 @@ try {
     };
   }
 
+  /**
+   * For tools.js's approval check before Enter (type with submit, press_key):
+   * { field, form, submits } for the field `ref` names, or the focused
+   * element when `ref` is empty; { gone: true, ... } for a ref that is gone.
+   * Rejects when the page cannot answer; tools.js then asks the person anyway.
+   */
+  async function submitContext(tab, ref, { signal } = {}) {
+    if (tab && tab.loading) throw new Error('The page is still loading.');
+    return run(tab, submitContextPageOp(), { ref: ref ? String(ref) : '' }, { signal, timeoutMs: SUBMIT_CONTEXT_TIMEOUT_MS });
+  }
+
   async function click(tab, ref, { signal, settleMs = 800 } = {}) {
     const at = await elementCenter(tab, ref, { signal });
     throwIfAborted(signal);
@@ -1118,7 +1143,10 @@ try {
       const history = await send(tab, 'Page.getNavigationHistory', {}, { signal });
       const entries = Array.isArray(history.entries) ? history.entries : [];
       const entry = entries[Number(history.currentIndex) + (action === 'back' ? -1 : 1)];
-      if (!entry) throw new Error(action === 'back' ? 'There is no page to go back to.' : 'There is no page to go forward to.');
+      // The blank page every background tab starts on is not a page to go back to.
+      if (!entry || entry.url === 'about:blank') {
+        throw new Error(action === 'back' ? 'There is no page to go back to.' : 'There is no page to go forward to.');
+      }
       const check = policy.checkAgentUrl(entry.url, blockedHosts());
       if (!check.ok) throw new Error(`The ${action === 'back' ? 'previous' : 'next'} page is one agents cannot use. ${check.reason}`);
       await send(tab, 'Page.navigateToHistoryEntry', { entryId: entry.id }, { signal, timeoutMs: NAV_TIMEOUT_MS });
@@ -1260,6 +1288,7 @@ try {
     tabs: () => [...tabs.values()],
     snapshot,
     elementCenter,
+    submitContext,
     click,
     typeText,
     pressKey,

@@ -206,6 +206,19 @@ describe('tool definitions', () => {
     assert.deepStrictEqual(readOnly, ['list_tabs', 'snapshot', 'read_page', 'wait_for', 'screenshot']);
     assert.deepStrictEqual(openWorld, ['open_tab', 'navigate']);
   });
+
+  test('open_tab takes an optional background boolean, false by default, and says what it does', () => {
+    const { byName } = setup();
+    const schema = byName.open_tab.inputSchema;
+    assert.deepStrictEqual(Object.keys(schema.properties), ['url', 'background']);
+    assert.deepStrictEqual(schema.required, ['url']);
+    assert.equal(schema.properties.background.type, 'boolean');
+    assert.equal(schema.properties.background.default, false);
+    assert.ok(byName.open_tab.description.includes('Set background to true to work in a hidden local engine without opening '
+      + 'a visible tab; the site\'s sign-in is copied in. Some sites (video, live chat, heavy web apps) may not work there.'));
+    assert.match(byName.list_tabs.description, /background/);
+    assert.match(byName.release_tab.description, /background tab is closed/);
+  });
 });
 
 describe('tab access', () => {
@@ -306,7 +319,8 @@ describe('argument validation', () => {
     ['navigate', { tabId: 7, action: 'home' }, '"action" must be one of: back, forward, reload.'],
     ['navigate', { tabId: 7, url: 42 }, '"url" must be a string.'],
     ['open_tab', {}, 'Missing required argument "url".'],
-    ['open_tab', { url: 'https://example.com/', tabId: 7 }, 'Unknown argument "tabId". This tool takes: url.'],
+    ['open_tab', { url: 'https://example.com/', tabId: 7 }, 'Unknown argument "tabId". This tool takes: url, background.'],
+    ['open_tab', { url: 'https://example.com/', background: 'yes' }, '"background" must be true or false.'],
     ['release_tab', { tabId: 7, reason: 'done' }, 'Unknown argument "reason". This tool takes: tabId.'],
   ];
 
@@ -418,6 +432,20 @@ describe('results', () => {
     assert.equal(calls[0].name, 'settle');
     assert.equal(calls[0].args[0], opened.wc);
     assert.equal(text, 'Opened tabId 9: https://example.com/\nTitle: Example');
+  });
+
+  test('open_tab with background: false opens a normal tab, as without it', async () => {
+    const { log, call } = setup();
+    const text = textOf(await call('open_tab', { url: 'https://example.com/', background: false }));
+    assert.deepStrictEqual(log.find((e) => e[0] === 'openTab'), ['openTab', 'https://example.com/']);
+    assert.equal(text, 'Opened tabId 9: https://example.com/\nTitle: Example');
+  });
+
+  test('a requireTab target with kind "tab" and its own wc works like the plain { tab, win, signal } form', async () => {
+    const { bridge, wc, tab, ac, calls, call } = setup();
+    bridge.requireTab = () => ({ kind: 'tab', win: { id: 1 }, tab, wc, signal: ac.signal });
+    assert.equal(textOf(await call('read_page', { tabId: 7 })), formatPageText({ title: 'Example', url: 'https://example.com/', text: 'Hello', truncated: false }));
+    assert.equal(calls[0].args[0], wc);
   });
 
   test('navigate loads the normalized URL through the tab and waits for it', async () => {

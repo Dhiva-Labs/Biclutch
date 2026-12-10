@@ -189,7 +189,9 @@ if (page === 'panel') {
     const where = typeof a.url === 'string' ? hostOf(a.url) || a.url : '';
     switch (name) {
       case 'list_tabs': return 'Checking which tabs it can use';
-      case 'open_tab': return where ? `Opening ${where}` : 'Opening a tab';
+      case 'open_tab':
+        if (a.background === true) return where ? `Opening ${where} in the background` : 'Opening a background tab';
+        return where ? `Opening ${where}` : 'Opening a tab';
       case 'navigate':
         if (a.action === 'back') return 'Going back';
         if (a.action === 'forward') return 'Going forward';
@@ -715,7 +717,19 @@ if (page === 'settings') {
     if (on) { panel.set(info); refreshDesktop(); }
     $('asModeRow').hidden = on;
     renderRisky(info);
+    renderBgEngine(info);
     renderBlocked();
+  }
+
+  // connectionInfo().backgroundEngine: whether the Obscura engine that runs
+  // background tabs is there. Without it the row says it can't tell.
+  function renderBgEngine(info) {
+    const engine = info && info.backgroundEngine && typeof info.backgroundEngine === 'object' ? info.backgroundEngine : null;
+    const known = !!engine && typeof engine.installed === 'boolean';
+    const status = $('agentBgEngine');
+    status.classList.toggle('ok', known && engine.installed);
+    status.textContent = !known ? 'Unknown'
+      : engine.installed ? 'Installed' : 'Not installed — background mode is unavailable';
   }
 
   /* ask before risky actions, agent activity */
@@ -755,11 +769,15 @@ if (page === 'settings') {
     // Adding or removing would then only fail after the person confirmed, so
     // both buttons stay hidden until the file is fixed.
     const configError = supported && typeof st.error === 'string' ? st.error : '';
+    // Why it can't be added here (for example from inside a Snap), when the main process says.
+    const whyNot = st && !supported ? [st.reason, st.error].find((v) => typeof v === 'string' && v.trim()) || '' : '';
     const bad = errorText || configError;
     status.classList.toggle('ok', !bad && supported && !!st.installed);
     status.classList.toggle('bad', !!bad);
     if (errorText) status.textContent = errorText;
     else if (!st) status.textContent = 'Checking';
+    // The line under it already offers the JSON to add by hand.
+    else if (!supported && whyNot) status.textContent = whyNot.trim().replace(/\.?$/, '.');
     else if (!supported) status.textContent = 'Claude Desktop isn\'t available for this system. Other MCP clients can use the JSON below.';
     else if (configError) status.textContent = st.path ? `${configError} Config: ${st.path}` : configError;
     else if (st.installed) status.textContent = `Added. Restart Claude Desktop to connect. Config: ${st.path}`;

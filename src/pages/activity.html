@@ -18,12 +18,26 @@
     .act-kind.approval { background: var(--agent-soft); color: var(--agent); }
     .act-kind.denied { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
     .act-kind.access { background: var(--accent-soft); color: var(--accent); }
+    .bg-row .grow > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .bg-title { font-weight: 500; }
+    .bg-host, .bg-last { font-size: 12.5px; color: var(--fg-dim); }
+    .bg-last { user-select: text; }
+    .bg-ask { font-size: 12.5px; color: var(--warn); font-weight: 600; }
+    .bg-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--input-bg); border: 2px solid var(--agent); }
+    .bg-dot.busy { background: var(--agent); animation: bg-pulse 1.2s ease-out infinite; }
+    .bg-dot.ask { background: var(--warn); border-color: var(--warn); }
+    @keyframes bg-pulse { from { box-shadow: 0 0 0 0 var(--agent); } to { box-shadow: 0 0 0 6px transparent; } }
+    .bg-empty { color: var(--fg-dim); font-size: 13px; padding: 16px 18px; }
+    @media (prefers-reduced-motion: reduce) { .bg-dot.busy { animation: none; } }
   </style>
 </head>
 <body data-page="activity">
   <div class="wrap">
     <h1>Agent activity <span class="count" id="count"></span></h1>
     <p class="act-note" id="note">Kept in memory only; cleared when Biclutch quits.</p>
+    <h2>Background tabs <span id="bg-count"></span></h2>
+    <div class="card" id="bg-list"></div>
+    <h2>Log</h2>
     <div class="card" id="list"></div>
   </div>
   <script src="/activity.js"></script>

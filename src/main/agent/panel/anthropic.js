@@ -159,6 +159,8 @@ function errorMessage(err) {
   // An abort the person did not ask for (their stops never get here).
   if (err instanceof Anthropic.APIUserAbortError) return NO_REPLY_TEXT;
   if (err instanceof Anthropic.APIError) {
+    // The conversation outgrew the model: say so instead of a bare status code.
+    if (err.status === 413 || (err.status === 400 && /prompt is too long|context.{0,20}(window|length|limit)|maximum context|too many (input )?tokens/i.test(String(err.message || '')))) return CONTEXT_FULL_TEXT;
     if (Number.isInteger(err.status)) return `Anthropic error ${err.status}.`;
     // An error event in the middle of a stream has no HTTP status, only a type.
     const body = err.error;

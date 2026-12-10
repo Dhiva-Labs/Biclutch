@@ -13,6 +13,8 @@ const findInput = $('find-input');
 const shieldPanel = $('shield-panel');
 const toastEl = $('toast');
 const agentBtn = $('btn-agent');
+const agentBgBtn = $('btn-agent-bg');
+const agentBgText = $('agent-bg-text');
 const agentBar = $('agentbar');
 const agentText = $('agentbar-text');
 const allowBtn = $('agentbar-allow');
@@ -28,9 +30,11 @@ let activeId = null;
 let incognito = false;
 // Latest agent:state from the main process; tabs is keyed by tab id.
 // running is false when no outside agent can connect, with the reason in error.
-let agentState = { mode: null, tabs: {}, running: true, error: '' };
-// The approval question showing in the agent bar ({ id, tabId, text }), and
-// the ids of questions this window has already seen.
+// background lists the agent's background tabs (see cleanBackground).
+let agentState = { mode: null, tabs: {}, running: true, error: '', pending: null, background: [] };
+// The approval question showing in the agent bar ({ id, tabId, text }, plus
+// background: true and host for a background tab's), and the ids of
+// questions this window has already seen.
 let shownAsk = null;
 let allowTimer = null;
 const seenAsks = new Set();
@@ -69,6 +73,7 @@ function syncOverlay() {
 /* ---------- tabs (keyed: elements are reused across updates) ---------- */
 const tabEls = new Map(); // id -> { el, fav, title, audio, pill, close, last }
 let tabOrder = [];
+let tabList = []; // the last tabs:update
 
 function hostOf(url) {
   try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return ''; }
@@ -182,6 +187,7 @@ function renderTabs(tabs) {
     if (!seen.has(id)) { entry.el.remove(); tabEls.delete(id); }
   }
   tabOrder = tabs.map((t) => t.id);
+  tabList = tabs;
   renderAgentBadges();
   fitTabs();
   const activeEl = tabsEl.querySelector('.tab.active');
@@ -324,6 +330,64 @@ function askOf(id) {
   return null;
 }
 
+/**
+ * agent:state.background, checked: [{ tabId, url, title, busy, last, pending }],
+ * pending being { id, tabId, text, background: true, host } or null.
+ */
+function cleanBackground(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const b of list) {
+    if (!b || typeof b !== 'object' || !Number.isInteger(b.tabId)) continue;
+    const url = typeof b.url === 'string' ? b.url : '';
+    const p = b.pending;
+    out.push({
+      tabId: b.tabId,
+      url,
+      title: typeof b.title === 'string' ? b.title : '',
+      busy: b.busy === true,
+      last: typeof b.last === 'string' ? b.last : '',
+      pending: p && typeof p === 'object' && typeof p.id === 'string' && p.id
+        ? { id: p.id, tabId: b.tabId, text: String(p.text || ''), background: true, host: hostOf(url) }
+        : null,
+    });
+  }
+  return out;
+}
+
+/** Background tabs come from the normal session, so private windows never show them. */
+function backgroundTabs() {
+  return incognito ? [] : agentState.background;
+}
+
+/** Questions from background tabs: every normal window shows them, whatever tab is active. */
+function backgroundAsks() {
+  return backgroundTabs().filter((b) => b.pending).map((b) => b.pending);
+}
+
+function askText(ask) {
+  return ask.background ? `Your agent (background: ${ask.host || 'a page'}) wants to ${ask.text}`
+    : `Your agent wants to ${ask.text}`;
+}
+
+function renderBackgroundChip() {
+  const list = backgroundTabs();
+  agentBgBtn.hidden = !list.length;
+  agentBgBtn.classList.toggle('busy', list.some((b) => b.busy));
+  agentBgBtn.classList.toggle('ask', list.some((b) => b.pending));
+  if (!list.length) return;
+  agentBgText.textContent = `${list.length} in background`;
+  const lines = list.map((b) => (hostOf(b.url) || 'a page') + (b.pending ? ' (waiting for your answer)' : ''));
+  agentBgBtn.title = `Your agent is working in the background on:\n${lines.join('\n')}\nClick to see or stop them in Agent activity`;
+}
+
+/** Shows biclutch://activity: the window's tab already showing it, or a new one. */
+function openActivity() {
+  const open = tabList.find((t) => typeof t.url === 'string' && /^biclutch:\/\/activity\/?(?:[?#]|$)/.test(t.url));
+  if (open) biclutch.send('tabs:activate', open.id);
+  else biclutch.send('tabs:new', 'biclutch://activity');
+}
+
 function renderAgentBadges() {
   for (const [id, { el }] of tabEls) {
     const a = agentTab(id);
@@ -364,16 +428,20 @@ function renderAgent() {
     : web ? 'Hand this tab to your agent' : 'Agents can only use web pages';
   agentBtn.title = down ? `${downText}\n${action}` : action;
 
-  agentBar.hidden = !cur;
+  // The active tab's question first, then the background tabs' ones in turn.
+  // The bar shows for a background tab's question even when the active tab
+  // was never handed over (the main process makes room for it the same way).
+  const ask = (cur ? askOf(activeId) : null) || backgroundAsks()[0] || null;
+  agentBar.hidden = !cur && !ask;
   agentBar.classList.toggle('busy', !!(cur && cur.busy));
   agentBar.classList.toggle('warn', down);
-  const ask = cur ? askOf(activeId) : null;
   renderAsk(ask);
   const detail = down ? downText : cur && cur.last;
-  const text = ask ? `Your agent wants to ${ask.text}`
+  const text = ask ? askText(ask)
     : detail ? `Your agent can use this tab · ${detail}` : 'Your agent can use this tab';
   agentText.textContent = text;
   agentText.title = text;
+  renderBackgroundChip();
   renderAssistantBtn();
 }
 
@@ -410,6 +478,7 @@ function renderAssistantBtn() {
 }
 
 agentBtn.addEventListener('click', () => biclutch.send('agent:toggle-share'));
+agentBgBtn.addEventListener('click', openActivity);
 assistantBtn.addEventListener('click', () => biclutch.send('panel:toggle'));
 takeBackBtn.addEventListener('click', () => {
   if (activeId != null) biclutch.send('agent:take-back', activeId);
@@ -684,6 +753,7 @@ biclutch.on('agent:state', (state) => {
     running: state.running !== false,
     error: typeof state.error === 'string' ? state.error : '',
     pending: state.pending && typeof state.pending === 'object' ? state.pending : null,
+    background: cleanBackground(state.background),
   };
   renderAgent();
   renderAgentBadges();

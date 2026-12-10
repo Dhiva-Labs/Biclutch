@@ -112,24 +112,33 @@ function stdioCommand() {
   return { command: stableCommand(), args };
 }
 
+// SNAP and APPIMAGE are inherited by every program started from a snap or an
+// AppImage (an editor's terminal, say): they describe this install only when
+// this executable lives in that snap or AppImage mount. Compare resolved
+// paths: process.execPath comes from /proc/self/exe, while the AppImage
+// runtime builds APPDIR from TMPDIR as given (a symlink, or "/tmp/" giving
+// "/tmp//.mount_...").
+function realPath(p) {
+  try { return fs.realpathSync(p); } catch { return path.resolve(p); }
+}
+
+/** True when this executable lives inside `dir` (an absolute path). */
+function execInside(dir) {
+  return !!dir && path.isAbsolute(dir)
+    && realPath(process.execPath).startsWith(`${realPath(dir).replace(/\/+$/, '')}/`);
+}
+
+/** True when this Biclutch is the snap's own (a snap has its own home folder). */
+function runningInSnap() {
+  return process.platform === 'linux' && execInside(process.env.SNAP);
+}
+
 /** The executable path that keeps working after Biclutch updates. */
 function stableCommand() {
   if (!app.isPackaged || process.platform !== 'linux') return process.execPath;
-  // SNAP and APPIMAGE are inherited by every program started from a snap or
-  // an AppImage (an editor's terminal, say): they describe this install only
-  // when this executable lives in that snap or AppImage mount. Compare
-  // resolved paths: process.execPath comes from /proc/self/exe, while the
-  // AppImage runtime builds APPDIR from TMPDIR as given (a symlink, or
-  // "/tmp/" giving "/tmp//.mount_...").
-  const real = (p) => {
-    try { return fs.realpathSync(p); } catch { return path.resolve(p); }
-  };
-  const exe = real(process.execPath);
-  const contains = (dir) => !!dir && path.isAbsolute(dir)
-    && exe.startsWith(`${real(dir).replace(/\/+$/, '')}/`);
   // A snap runs from a folder named after its revision; /snap/bin has the
   // command that starts the installed revision.
-  if (contains(process.env.SNAP)) {
+  if (execInside(process.env.SNAP)) {
     const instance = process.env.SNAP_INSTANCE_NAME;
     return `/snap/bin/${/^biclutch(_[a-z0-9]{1,10})?$/.test(instance || '') ? instance : 'biclutch'}`;
   }
@@ -138,7 +147,7 @@ function stableCommand() {
   // sets APPDIR to that mount point.
   const appImage = process.env.APPIMAGE;
   if (appImage && path.isAbsolute(appImage) && fs.existsSync(appImage)
-    && contains(process.env.APPDIR)) return appImage;
+    && execInside(process.env.APPDIR)) return appImage;
   return process.execPath;
 }
 
@@ -159,6 +168,7 @@ function boot() {
 
   const ctx = {};
   ctx.stdioCommand = stdioCommand;
+  ctx.runningInSnap = runningInSnap;
 
   app.on('second-instance', (event, argv2) => {
     const w = ctx.wm && ctx.wm.focused();
@@ -270,6 +280,10 @@ function boot() {
     };
 
     ctx.prepareSession(session.defaultSession, {});
+    // Background tabs copy the site's sign-in from the default session (never
+    // a private window's) and give the engine the same user agent.
+    ctx.defaultSession = session.defaultSession;
+    ctx.userAgent = ua;
 
     const wm = new WindowManager(ctx);
     ctx.wm = wm;
@@ -315,7 +329,12 @@ function boot() {
     app.quit();
   });
 
-  app.on('before-quit', () => flushAll(ctx));
+  app.on('before-quit', () => {
+    flushAll(ctx);
+    // Background tabs close and the Obscura engine stops (a process exit
+    // hook kills it anyway if Biclutch exits first).
+    if (ctx.agents) ctx.agents.shutdownBackground('quit').catch(() => { });
+  });
 }
 
 function saveStats(ctx) {

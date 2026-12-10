@@ -8,8 +8,15 @@
 // an http(s) URL, a host that is not blocked. Leaving an allowed page, closing
 // the tab, switching to "Just browse" or pressing Take back all end access and
 // abort the tool calls in flight.
+//
+// Background tabs (open_tab with background: true) are pages in the local
+// Obscura engine, not Chromium tabs. They have ids from BACKGROUND_ID_BASE up,
+// access 'agent', and live in their own registry. The engine starts with the
+// first one and stops BACKGROUND_IDLE_MS after the last one closes, on
+// "Just browse" and when Biclutch quits.
 
 const crypto = require('crypto');
+const fs = require('fs');
 const { McpServer } = require('./mcp-server');
 const { createTools } = require('./tools');
 const driver = require('./page-driver');
@@ -35,11 +42,58 @@ const APPROVAL_TIMEOUT_MS = 45000;
 // action itself, and is not shown at all with less than APPROVAL_MIN_MS left.
 const APPROVAL_MARGIN_MS = 10000;
 const APPROVAL_MIN_MS = 10000;
+// Background tab ids sit far above webContents ids, so the two never collide.
+const BACKGROUND_ID_BASE = 1000000;
+// The engine stops this long after its last background tab closed.
+const BACKGROUND_IDLE_MS = 2 * 60 * 1000;
+const ENGINE_MISSING = 'Background mode needs the Obscura engine, which is not installed.';
+
+/**
+ * The real background engine: an ObscuraProcess and a background driver,
+ * loaded the first time a background tab is asked for. Tests pass their own
+ * as ctx.backgroundEngine ({ installed(), create(options) }).
+ */
+const OBSCURA_ENGINE = {
+  installed() {
+    const { findBinary } = require('./background/obscura-process');
+    const file = findBinary();
+    return !!file && fs.existsSync(file);
+  },
+  create({ userAgent, allowPrivateNetwork, getBlockedHosts }) {
+    const { ObscuraProcess } = require('./background/obscura-process');
+    const { createBackgroundDriver } = require('./background/background-driver');
+    const obscura = new ObscuraProcess({ userAgent, allowPrivateNetwork });
+    // The bridge stops the engine itself, BACKGROUND_IDLE_MS after the last tab.
+    const driver = createBackgroundDriver({ obscura, getBlockedHosts, stopWhenIdle: false });
+    return { obscura, driver };
+  },
+};
+
+function closedOf(handle) {
+  try {
+    return typeof handle.isDestroyed === 'function' ? handle.isDestroyed() === true : !!handle.closed;
+  } catch {
+    return true;
+  }
+}
+
+function urlOfHandle(handle) {
+  try { return String(handle.getURL() || ''); } catch { return ''; }
+}
+
+function titleOfHandle(handle) {
+  try { return String(handle.getTitle() || ''); } catch { return ''; }
+}
+
+function originOf(url) {
+  try { return new URL(url).origin; } catch { return ''; }
+}
 
 const INSTRUCTIONS = [
   'You are connected to Biclutch, a web browser that a person uses themselves.',
   'They sign in to sites; you continue in those signed-in tabs without ever seeing passwords or cookies.',
   'You can use only tabs the person handed to you, or tabs you opened with open_tab.',
+  'open_tab with background: true works in a hidden local engine instead of a visible tab.',
   'Start with list_tabs, then snapshot to see the page and its element refs (e1, e2, ...).',
   'Refs change after the page navigates: take a new snapshot.',
   'Password and payment fields are for the person: ask them to fill those in.',
@@ -80,6 +134,15 @@ class AgentBridge {
     this._busyTimer = null;
     this._pending = Promise.resolve();
     this._approvals = new Map(); // tabId -> { current: request | null, queue: request[] }
+    // Background tabs: tabId -> { id, handle, url, title, last, lastAt, controller, off }
+    this.background = new Map();
+    this._nextBackgroundId = BACKGROUND_ID_BASE;
+    this._engine = null; // { obscura, driver }, made the first time a background tab is asked for
+    this._engineIdle = null;
+    this._backgroundOpening = 0;
+    // Aborts background tabs still opening when the mode changes or Biclutch quits.
+    this._backgroundAbort = new AbortController();
+    this._backgroundGeneration = 0;
   }
 
   get settings() { return this.ctx.stores.settings.get(); }
@@ -146,6 +209,7 @@ class AgentBridge {
       this.error = '';
       this.notice = '';
       for (const id of [...this.access.keys()]) this._end(id, 'mode');
+      await this.shutdownBackground('mode');
     }
     this.broadcast();
   }
@@ -155,7 +219,7 @@ class AgentBridge {
     let port = this.ensurePort();
     this.ensureToken();
     let err = await this._listen(port);
-    if (err && err.code === 'EADDRINUSE') {
+    if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
       // Agents send the token to whatever listens on the port, so a program
       // holding it may have collected the token. Replace the token and move.
       const busy = port;
@@ -243,6 +307,7 @@ class AgentBridge {
       desktopJson: stdio.command
         ? JSON.stringify({ mcpServers: { biclutch: { command: stdio.command, args: stdio.args } } }, null, 2)
         : '',
+      backgroundEngine: { installed: this.backgroundEngineInstalled() },
     };
   }
 
@@ -313,6 +378,9 @@ class AgentBridge {
       const found = this.findTab(id);
       if (!found || !this._allowed(found.tab, found.win)) this._end(id, 'blocked');
     }
+    for (const [id, entry] of [...this.background]) {
+      if (!policy.checkAgentUrl(urlOfHandle(entry.handle), this.blockedHosts()).ok) this._endBackground(id, 'blocked');
+    }
     this.broadcast();
     return this.connectionInfo();
   }
@@ -368,6 +436,15 @@ class AgentBridge {
   }
 
   takeBack(tab, reason = 'person') {
+    const bgId = this._backgroundIdOf(tab);
+    if (bgId) {
+      // Taking back a background tab closes it: there is nothing to hand back.
+      if (reason === 'person') this._record(bgId, 'You stopped this background tab', 'access');
+      this._endBackground(bgId, reason);
+      this.broadcast();
+      return true;
+    }
+    if (!tab || typeof tab !== 'object') return false;
     const found = this.findTab(tab.id);
     if (!this.access.has(tab.id)) return false;
     // release_tab records its own line, as the agent's action.
@@ -438,16 +515,28 @@ class AgentBridge {
         title: pending ? found.tab.pendingTitle : found.tab.wc.getTitle(),
         url: found.tab.currentUrl(),
         access: entry.access,
+        kind: 'tab',
       });
+    }
+    if (this.settings.mode !== 'agents') return out;
+    for (const [id, entry] of this.background) {
+      if (closedOf(entry.handle)) continue;
+      out.push({ tabId: id, title: titleOfHandle(entry.handle), url: urlOfHandle(entry.handle) || entry.url, access: 'agent', kind: 'background' });
     }
     return out;
   }
 
-  /** For tools: the tab plus an AbortSignal that fires on take-back. Throws readable errors. */
+  /**
+   * For tools: the target a tool works on, with an AbortSignal that fires on
+   * take-back. Chromium tabs: { kind: 'tab', win, tab, wc, signal };
+   * background tabs: { kind: 'background', handle, signal }, handle being the
+   * background driver's tab. Throws readable errors.
+   */
   requireTab(tabId) {
     if (this.settings.mode !== 'agents') throw new Error('Agent mode is off in Biclutch.');
     const id = Number(tabId);
     if (!Number.isInteger(id)) throw new Error('tabId must be a number from list_tabs.');
+    if (this.background.has(id) || id >= BACKGROUND_ID_BASE) return this._requireBackground(id);
     const found = this.findTab(id);
     const entry = this.access.get(id);
     if (!found) throw new Error(`There is no tab ${id}. Call list_tabs.`);
@@ -458,12 +547,31 @@ class AgentBridge {
       throw new Error(`Tab ${id} can no longer be used: it left the website it was handed over on.`);
     }
     if (found.tab.pendingUrl) found.tab.wake();
-    return { win: found.win, tab: found.tab, signal: entry.controller.signal };
+    return { kind: 'tab', win: found.win, tab: found.tab, wc: found.tab.wc, signal: entry.controller.signal };
+  }
+
+  _requireBackground(id) {
+    const entry = this.background.get(id);
+    if (!entry) throw new Error(`There is no tab ${id}. Background tabs close when released or stopped; call list_tabs.`);
+    const handle = entry.handle;
+    if (closedOf(handle)) {
+      const why = String(handle.closedReason || 'The background tab was closed.');
+      this._endBackground(id, 'closed', why);
+      this.broadcast();
+      throw new Error(`Background tab ${id} is gone: ${why.charAt(0).toLowerCase()}${why.slice(1)}`);
+    }
+    if (handle.blockedReason) {
+      this._endBackground(id, 'blocked');
+      this.broadcast();
+      throw new Error(`Tab ${id} can no longer be used: it went to a page agents cannot use.`);
+    }
+    return { kind: 'background', handle, signal: entry.controller.signal };
   }
 
   /** Records what the agent is doing on a tab and shows it in the agent bar. `kind` as in the log. */
   activity(tabId, text, kind = 'action') {
-    const entry = this.access.get(Number(tabId));
+    const id = Number(tabId);
+    const entry = this.access.get(id) || this.background.get(id);
     if (!entry) return;
     entry.last = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 140);
     entry.lastAt = Date.now();
@@ -510,7 +618,7 @@ class AgentBridge {
   approval(tabId, text, { signal, timeoutMs = APPROVAL_TIMEOUT_MS, deadline } = {}) {
     if (!this.confirmRisky) return Promise.resolve({ allow: true, reason: 'off' });
     const id = Number(tabId);
-    if ((signal && signal.aborted) || !this.access.has(id)) return Promise.resolve({ allow: false, reason: 'stopped' });
+    if ((signal && signal.aborted) || !this._hasAccess(id)) return Promise.resolve({ allow: false, reason: 'stopped' });
     const ms = Number(timeoutMs);
     const end = Number(deadline);
     return new Promise((resolve) => {
@@ -546,14 +654,16 @@ class AgentBridge {
 
   /**
    * The person's answer from the agent bar (`agent:approve`). With `win`, the
-   * question must be for a tab in that window. True when it was answered.
+   * question must be for a tab in that window; a question for a background
+   * tab shows in every window, so any window may answer it. True when it was
+   * answered.
    */
   approve(id, allow, win) {
     if (typeof id !== 'string' || !id) return false;
     for (const slot of this._approvals.values()) {
       const req = slot.current;
       if (!req || req.id !== id) continue;
-      if (win) {
+      if (win && !this.background.has(req.tabId)) {
         const found = this.findTab(req.tabId);
         if (!found || found.win !== win) return false;
       }
@@ -711,12 +821,259 @@ class AgentBridge {
     tab.wc.once('destroyed', () => this.onTabClosed(tabId));
   }
 
+  // ---------- background tabs (Obscura) ----------
+
+  _hasAccess(id) {
+    return this.access.has(id) || this.background.has(id);
+  }
+
+  _engineSource() {
+    const given = this.ctx.backgroundEngine;
+    return given && typeof given.create === 'function' ? given : OBSCURA_ENGINE;
+  }
+
+  /** True when the Obscura engine binary can be found (connectionInfo().backgroundEngine.installed). */
+  backgroundEngineInstalled() {
+    try {
+      const source = this._engineSource();
+      return typeof source.installed === 'function' ? source.installed() === true : true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** { installed, running, pid } of the engine; for the smoke test and diagnostics. */
+  backgroundEngineState() {
+    const obscura = this._engine && this._engine.obscura;
+    return {
+      installed: this.backgroundEngineInstalled(),
+      running: !!(obscura && obscura.running),
+      pid: (obscura && obscura.pid) || null,
+    };
+  }
+
+  /** The background driver tools route background tabs to, or null before the first background tab. */
+  backgroundDriver() {
+    return this._engine ? this._engine.driver : null;
+  }
+
+  _ensureEngine() {
+    if (this._engine) return this._engine;
+    const session = this.ctx.defaultSession || null;
+    let userAgent = this.ctx.userAgent || '';
+    if (!userAgent && session && typeof session.getUserAgent === 'function') {
+      try { userAgent = session.getUserAgent() || ''; } catch { userAgent = ''; }
+    }
+    this._engine = this._engineSource().create({
+      // Sites see the same browser as in the person's tabs.
+      userAgent,
+      // Pages in the engine cannot reach loopback or LAN addresses, except in
+      // the smoke test, whose pages are on 127.0.0.1.
+      allowPrivateNetwork: process.env.BICLUTCH_OBSCURA_ALLOW_PRIVATE === '1',
+      getBlockedHosts: () => this.blockedHosts(),
+    });
+    return this._engine;
+  }
+
+  /** The webContents of an accessible Chromium tab showing `url`'s origin, for its localStorage, or null. */
+  _sameOriginTab(url) {
+    const origin = originOf(url);
+    if (!origin) return null;
+    for (const [id] of this.access) {
+      const found = this.findTab(id);
+      if (!found || found.win.incognito || found.tab.pendingUrl || !this._allowed(found.tab, found.win)) continue;
+      if (originOf(found.tab.currentUrl()) === origin && found.tab.wc) return found.tab.wc;
+    }
+    return null;
+  }
+
+  /**
+   * Opens `url` in a new background tab, with the site's cookies (and, when an
+   * accessible Chromium tab shows the same origin, that origin's
+   * localStorage) copied from Biclutch's default session; never from a
+   * private window's. Resolves { tabId, url, title }. Throws readable errors.
+   */
+  async openBackgroundTab(url, { signal } = {}) {
+    if (this.settings.mode !== 'agents') throw new Error('Agent mode is off in Biclutch.');
+    const check = policy.checkAgentUrl(url, this.blockedHosts());
+    if (!check.ok) throw new Error(check.reason);
+    if (!this.backgroundEngineInstalled()) throw new Error(ENGINE_MISSING);
+    const generation = this._backgroundGeneration;
+    const stop = this._backgroundAbort.signal;
+    const both = signal ? AbortSignal.any([signal, stop]) : stop;
+    clearTimeout(this._engineIdle);
+    this._engineIdle = null;
+    this._backgroundOpening++;
+    let handle = null;
+    try {
+      const { driver } = this._ensureEngine();
+      const session = this.ctx.defaultSession || null;
+      const sessionFrom = session ? { session, url: check.url, webContents: this._sameOriginTab(check.url) } : undefined;
+      handle = await driver.openTab({ url: check.url, sessionFrom, signal: both });
+      if (!handle) throw new Error('The background tab could not be opened.');
+      if (generation !== this._backgroundGeneration || this.settings.mode !== 'agents') throw new Error('Agent mode was turned off.');
+      if (closedOf(handle)) throw new Error(String(handle.closedReason || 'The background tab was closed.'));
+      const id = this._register(handle);
+      handle = null;
+      const entry = this.background.get(id);
+      return { tabId: id, url: entry.url, title: entry.title };
+    } catch (err) {
+      if (stop.aborted && !(signal && signal.aborted)) {
+        throw stop.reason instanceof Error ? stop.reason : new Error('Agent mode was turned off.');
+      }
+      throw err;
+    } finally {
+      if (handle && this._engine) this._engine.driver.closeTab(handle).catch(() => { });
+      this._backgroundOpening--;
+      this._armIdleStop();
+    }
+  }
+
+  _register(handle) {
+    const id = this._nextBackgroundId++;
+    const entry = {
+      id, handle, url: urlOfHandle(handle), title: titleOfHandle(handle), last: '', lastAt: 0, controller: new AbortController(), off: null,
+    };
+    const onNavigated = (url) => {
+      if (this.background.get(id) !== entry) return;
+      entry.url = typeof url === 'string' ? url : urlOfHandle(handle);
+      entry.title = titleOfHandle(handle);
+      // The driver refuses every later call on a tab that reached a page
+      // agents may not use; access ends with it, as for a Chromium tab.
+      if (handle.blockedReason) this._endBackground(id, 'blocked');
+      this.broadcast();
+    };
+    const onClosed = (reason) => {
+      if (this.background.get(id) !== entry) return;
+      this._endBackground(id, 'closed', typeof reason === 'string' ? reason : '');
+      this.broadcast();
+    };
+    if (typeof handle.on === 'function') {
+      handle.on('navigated', onNavigated);
+      handle.on('closed', onClosed);
+      entry.off = () => {
+        handle.removeListener('navigated', onNavigated);
+        handle.removeListener('closed', onClosed);
+      };
+    }
+    this.background.set(id, entry);
+    this.broadcast();
+    return id;
+  }
+
+  /** The registry id of a background tab given as an id, a { id } object, or the driver's tab itself; else 0. */
+  _backgroundIdOf(tab) {
+    if (typeof tab === 'number' || typeof tab === 'string') {
+      const id = Number(tab);
+      return this.background.has(id) ? id : 0;
+    }
+    if (!tab || typeof tab !== 'object') return 0;
+    // The driver's own tab: matched by identity, never by its id, which is the driver's.
+    if (tab.targetId !== undefined || typeof tab.getURL === 'function') {
+      for (const [id, entry] of this.background) if (entry.handle === tab) return id;
+      return 0;
+    }
+    const id = Number(tab.id);
+    return this.background.has(id) ? id : 0;
+  }
+
+  /** Ends a background tab: aborts its calls, answers its questions no, and closes its page. */
+  _endBackground(id, reason, detail = '') {
+    const entry = this.background.get(id);
+    if (!entry) return false;
+    this.background.delete(id);
+    if (entry.off) entry.off();
+    const msg = reason === 'agent' ? 'The agent closed this background tab.'
+      : reason === 'mode' ? 'Agent mode was turned off.'
+        : reason === 'quit' ? 'Biclutch is quitting.'
+          : reason === 'closed' ? (detail || 'The background tab was closed.')
+            : reason === 'blocked' ? 'The background tab went to a page agents cannot use.'
+              : 'The person stopped this background tab.';
+    // release_tab and Stop record their own lines.
+    if (reason !== 'agent' && reason !== 'person') {
+      this._record(id, `Access ended: ${msg.charAt(0).toLowerCase()}${msg.slice(1).replace(/\.$/, '')}`, 'access');
+    }
+    entry.controller.abort(new Error(msg));
+    this._cancelApprovals(id);
+    const engine = this._engine;
+    if (engine && !closedOf(entry.handle)) engine.driver.closeTab(entry.handle).catch(() => { });
+    this._armIdleStop();
+    return true;
+  }
+
+  /** Stop (the chrome's and the pages' Stop button): closes the background tab. True when there was one. */
+  stopBackground(tabId) {
+    const id = Number(tabId);
+    if (!Number.isInteger(id) || !this.background.has(id)) return false;
+    return this.takeBack(id, 'person');
+  }
+
+  /**
+   * The background tabs for agent:state and pages:agent-background:
+   * [{ tabId, url, title, busy, last, pending: { id, text } | null }].
+   */
+  backgroundList() {
+    const now = Date.now();
+    const out = [];
+    for (const [id, entry] of this.background) {
+      if (closedOf(entry.handle)) continue;
+      const ask = this.pendingApproval(id);
+      out.push({
+        tabId: id,
+        url: urlOfHandle(entry.handle) || entry.url,
+        title: titleOfHandle(entry.handle) || entry.title,
+        busy: now - entry.lastAt < BUSY_MS,
+        last: entry.last,
+        pending: ask ? { id: ask.id, text: ask.text } : null,
+      });
+    }
+    return out;
+  }
+
+  /** Stops the engine BACKGROUND_IDLE_MS after the last background tab closed. */
+  _armIdleStop() {
+    clearTimeout(this._engineIdle);
+    this._engineIdle = null;
+    if (!this._engine || this.background.size || this._backgroundOpening) return;
+    this._engineIdle = setTimeout(() => {
+      this._engineIdle = null;
+      if (!this.background.size && !this._backgroundOpening) this._stopEngine().catch(() => { });
+    }, BACKGROUND_IDLE_MS);
+    if (this._engineIdle.unref) this._engineIdle.unref();
+  }
+
+  async _stopEngine() {
+    clearTimeout(this._engineIdle);
+    this._engineIdle = null;
+    const engine = this._engine;
+    // The driver stays: the next background tab starts the engine again.
+    if (engine) await Promise.resolve().then(() => engine.driver.shutdown()).catch(() => { });
+  }
+
+  /**
+   * Closes every background tab and stops the engine: on "Just browse"
+   * (reason 'mode') and when Biclutch quits ('quit'). Background tabs still
+   * opening are aborted.
+   */
+  async shutdownBackground(reason = 'quit') {
+    this._backgroundGeneration++;
+    this._backgroundAbort.abort(new Error(reason === 'mode' ? 'Agent mode was turned off.' : 'Biclutch is quitting.'));
+    this._backgroundAbort = new AbortController();
+    let ended = false;
+    for (const id of [...this.background.keys()]) ended = this._endBackground(id, reason) || ended;
+    await this._stopEngine();
+    if (ended && reason !== 'quit') this.broadcast();
+  }
+
   // ---------- chrome UI ----------
 
   /**
    * agent:state for a chrome view. Each tab carries the question showing for
    * it (pending: { id, tabId, text } | null); `pending` at the top is the one
    * for `win`'s tabs, its active tab's first (null without `win`).
+   * `background` lists the background tabs (backgroundList()), the same in
+   * every window, each with its question: a background tab has no window, so
+   * every window shows it, whatever tab is active.
    */
   statePayload(win) {
     const tabs = {};
@@ -731,7 +1088,9 @@ class AgentBridge {
       if (ask && win && found.win === win && (!pending || (active && active.id === id))) pending = ask;
     }
     // running and error let the chrome say when no agent can connect.
-    return { mode: this.settings.mode, running: !!this.server, error: this.error, tabs, pending };
+    return {
+      mode: this.settings.mode, running: !!this.server, error: this.error, tabs, pending, background: this.backgroundList(),
+    };
   }
 
   broadcast() {
@@ -744,4 +1103,5 @@ class AgentBridge {
 
 module.exports = {
   AgentBridge, PORT_MIN, PORT_MAX, APPROVAL_TIMEOUT_MS, APPROVAL_MARGIN_MS, APPROVAL_MIN_MS, ACTIVITY_LOG_CAP,
+  BACKGROUND_ID_BASE, BACKGROUND_IDLE_MS, ENGINE_MISSING,
 };

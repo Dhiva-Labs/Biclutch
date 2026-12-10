@@ -186,6 +186,11 @@ function registerIpc(ctx) {
     const { id, allow } = arg && typeof arg === 'object' ? arg : {};
     if (typeof id === 'string') agents.approve(id, allow === true, w);
   });
+  // Stop on a background tab (agent:state.background): closes its page.
+  ipcMain.on('agent:background-stop', (event, tabId) => {
+    requireChrome(event);
+    agents.stopBackground(Number(tabId));
+  });
 
   ipcMain.on('win:ctl', (event, op) => {
     const w = requireChrome(event);
@@ -278,11 +283,35 @@ function registerIpc(ctx) {
   });
   // biclutch://activity: newest first, from memory only.
   ipcMain.handle('pages:agent-activity', (event) => { requirePages(event); return agents.activityLog(); });
+  // Background tabs, as in agent:state.background; Stop closes one and returns the list.
+  ipcMain.handle('pages:agent-background', (event) => { requirePages(event); return agents.backgroundList(); });
+  ipcMain.handle('pages:agent-background-stop', (event, tabId) => {
+    requirePages(event);
+    agents.stopBackground(Number(tabId));
+    return agents.backgroundList();
+  });
 
   // Claude Desktop's config (docs/assistant.md). The page asks the person first.
-  ipcMain.handle('pages:agents-desktop-status', (event) => { requirePages(event); return agents.desktopStatus(); });
-  ipcMain.handle('pages:agents-desktop-install', (event) => { requirePages(event); return agents.installDesktop(); });
-  ipcMain.handle('pages:agents-desktop-remove', (event) => { requirePages(event); return agents.removeDesktop(); });
+  // A snap has its own home folder, so the config it would write is not the
+  // one Claude Desktop reads: the button is not offered there.
+  const SNAP_DESKTOP = 'Biclutch runs as a Snap, which can\'t change Claude Desktop\'s settings. '
+    + 'Add the Claude Desktop JSON to its config file yourself.';
+  const inSnap = () => typeof ctx.runningInSnap === 'function' && ctx.runningInSnap() === true;
+  ipcMain.handle('pages:agents-desktop-status', (event) => {
+    requirePages(event);
+    const st = agents.desktopStatus();
+    return inSnap() ? { ...st, supported: false, reason: SNAP_DESKTOP } : st;
+  });
+  ipcMain.handle('pages:agents-desktop-install', (event) => {
+    requirePages(event);
+    if (inSnap()) throw new Error(SNAP_DESKTOP);
+    return agents.installDesktop();
+  });
+  ipcMain.handle('pages:agents-desktop-remove', (event) => {
+    requirePages(event);
+    if (inSnap()) throw new Error(SNAP_DESKTOP);
+    return agents.removeDesktop();
+  });
 
   // ---------- assistant panel (biclutch://panel) ----------
 

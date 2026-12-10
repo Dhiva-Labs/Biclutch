@@ -22,6 +22,7 @@ const INVOKE = new Set([
   'pages:agents-info', 'pages:set-mode', 'pages:agents-regenerate-token', 'pages:agents-blocked',
   'pages:agents-desktop-status', 'pages:agents-desktop-install', 'pages:agents-desktop-remove',
   'pages:agents-confirm-risky', 'pages:agent-activity',
+  'pages:agent-background', 'pages:agent-background-stop',
   // assistant panel (biclutch://panel)
   'pages:assistant-state', 'pages:assistant-send', 'pages:assistant-stop', 'pages:assistant-reset',
   'pages:assistant-handoff', 'pages:assistant-open-settings',
