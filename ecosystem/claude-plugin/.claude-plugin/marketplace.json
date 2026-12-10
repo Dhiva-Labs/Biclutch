@@ -1,0 +1,17 @@
+{
+  "name": "biclutch",
+  "description": "Claude Code plugins for Biclutch, the browser where you sign in and your agents continue in your tabs",
+  "owner": {
+    "name": "Dhiva Labs",
+    "url": "https://github.com/Dhiva-Labs"
+  },
+  "plugins": [
+    {
+      "name": "biclutch",
+      "source": "./plugins/biclutch",
+      "description": "Work in the tabs you hand over in Biclutch: read pages, click, type and fill forms in your signed-in sessions, without ever seeing your passwords or cookies",
+      "category": "browser",
+      "tags": ["browser", "mcp", "automation", "web"]
+    }
+  ]
+}

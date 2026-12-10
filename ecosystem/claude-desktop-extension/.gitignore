@@ -1,0 +1,3 @@
+# Written by build.js from ecosystem/biclutch-mcp.
+server/
+*.mcpb

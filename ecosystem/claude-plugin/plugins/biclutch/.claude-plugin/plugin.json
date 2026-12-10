@@ -1,0 +1,17 @@
+{
+  "name": "biclutch",
+  "displayName": "Biclutch",
+  "version": "0.1.0",
+  "description": "Work in the tabs you hand over in Biclutch: read pages, click, type and fill forms in your signed-in sessions, without ever seeing your passwords or cookies",
+  "author": {
+    "name": "Dhiva Labs",
+    "url": "https://github.com/Dhiva-Labs"
+  },
+  "homepage": "https://github.com/Dhiva-Labs/Biclutch",
+  "repository": "https://github.com/Dhiva-Labs/biclutch-plugins",
+  "license": "MIT",
+  "keywords": ["biclutch", "browser", "mcp", "automation", "web"],
+  "network": {
+    "hosts": ["127.0.0.1", "registry.npmjs.org"]
+  }
+}

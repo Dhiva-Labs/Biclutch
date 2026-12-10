@@ -1,0 +1,6 @@
+# mcpb pack adds every file in this folder except its built-in exclusions
+# (.gitignore, .mcpbignore, *.mcpb and others) and these. The bundle holds
+# manifest.json, icon.png, LICENSE and server/ only.
+build.js
+README.md
+test/

@@ -1,0 +1,97 @@
+{
+  "name": "biclutch",
+  "displayName": "Biclutch",
+  "description": "Let agents in your editor work in the browser tabs you hand over in Biclutch, through Biclutch's local MCP server.",
+  "version": "0.1.0",
+  "publisher": "dhiva-labs",
+  "license": "MIT",
+  "author": "Dhiva Labs",
+  "icon": "media/icon.png",
+  "homepage": "https://github.com/Dhiva-Labs/Biclutch/tree/main/ecosystem/vscode-extension#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Dhiva-Labs/Biclutch.git",
+    "directory": "ecosystem/vscode-extension"
+  },
+  "bugs": {
+    "url": "https://github.com/Dhiva-Labs/Biclutch/issues"
+  },
+  "engines": {
+    "vscode": "^1.101.0"
+  },
+  "categories": [
+    "AI",
+    "Chat"
+  ],
+  "keywords": [
+    "mcp",
+    "model context protocol",
+    "browser",
+    "agent",
+    "agent mode",
+    "biclutch"
+  ],
+  "extensionKind": [
+    "ui"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": true
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "biclutch",
+        "label": "Biclutch"
+      }
+    ],
+    "commands": [
+      {
+        "command": "biclutch.showSetupHelp",
+        "title": "Show setup help",
+        "category": "Biclutch"
+      },
+      {
+        "command": "biclutch.checkConnection",
+        "title": "Check connection",
+        "category": "Biclutch"
+      }
+    ],
+    "configuration": {
+      "title": "Biclutch",
+      "properties": {
+        "biclutch.command": {
+          "type": "string",
+          "default": "npx",
+          "scope": "application",
+          "markdownDescription": "The program that starts Biclutch's stdio bridge. The default, `npx`, runs the `biclutch-mcp` package (needs Node.js 18 or later). To use the Biclutch app instead, give the full path to it, for example `/snap/bin/biclutch`, `/Applications/Biclutch.app/Contents/MacOS/Biclutch` or `C:\\Users\\you\\AppData\\Local\\Programs\\Biclutch\\Biclutch.exe`. Only your user settings can change this, never a workspace."
+        },
+        "biclutch.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "application",
+          "markdownDescription": "Arguments for `#biclutch.command#`. Leave the list empty to pick them for you: `-y biclutch-mcp` for `npx`, `--mcp-stdio` for the Biclutch app, nothing for any other program. With the Biclutch app and a custom profile, set them yourself, for example `[\"--mcp-stdio\", \"--profile-dir=/path/to/profile\"]`. On Linux, if Biclutch only runs with `--no-sandbox` (an AppImage on Ubuntu 24.04, for example), the bridge needs it too: `[\"--mcp-stdio\", \"--no-sandbox\"]`."
+        },
+        "biclutch.settingsFile": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "markdownDescription": "Where Biclutch keeps its `settings.json`, when it is not in the usual place (you start Biclutch with `--profile-dir`). Passed to `biclutch-mcp` as `BICLUTCH_SETTINGS`. The Biclutch app ignores it: give it `--profile-dir` in `#biclutch.args#` instead. Leave empty for the usual place. This extension never opens the file; only the bridge reads it."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test",
+    "package": "npx --yes @vscode/vsce package --no-dependencies --out ../../.tmp/"
+  }
+}

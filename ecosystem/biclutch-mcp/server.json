@@ -1,0 +1,23 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Dhiva-Labs/biclutch",
+  "title": "Biclutch",
+  "description": "Connect AI apps to the Biclutch browser: agents continue in tabs you hand over, without passwords.",
+  "repository": {
+    "url": "https://github.com/Dhiva-Labs/biclutch-mcp",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "biclutch-mcp",
+      "version": "0.1.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

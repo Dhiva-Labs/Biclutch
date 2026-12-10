@@ -1,0 +1,40 @@
+{
+  "name": "biclutch-mcp",
+  "version": "0.1.0",
+  "description": "Connect AI apps to the Biclutch browser over MCP (stdio): agents continue in tabs you hand over, without your passwords.",
+  "mcpName": "io.github.Dhiva-Labs/biclutch",
+  "license": "MIT",
+  "author": "Dhiva Labs",
+  "homepage": "https://github.com/Dhiva-Labs/biclutch-mcp#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Dhiva-Labs/biclutch-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Dhiva-Labs/biclutch-mcp/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "browser",
+    "agent",
+    "biclutch"
+  ],
+  "bin": {
+    "biclutch-mcp": "bin/biclutch-mcp.js"
+  },
+  "files": [
+    "bin/",
+    "lib/"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test",
+    "sync": "node scripts/sync.js",
+    "check-sync": "node scripts/sync.js --check",
+    "check-name": "node scripts/check-name.js",
+    "prepublishOnly": "node scripts/sync.js --check && node scripts/check-name.js && node --test"
+  }
+}

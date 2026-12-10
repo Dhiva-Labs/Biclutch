@@ -1,0 +1,102 @@
+{
+  "manifest_version": "0.3",
+  "name": "biclutch",
+  "display_name": "Biclutch",
+  "version": "0.1.0",
+  "description": "Let Claude work in the Biclutch browser tabs you hand over, signed in as you, without your passwords.",
+  "long_description": "Biclutch is a desktop browser where you browse and sign in yourself, then hand tabs to AI agents. This extension connects Claude Desktop to the Biclutch running on your computer.\n\n**Requirements:** Biclutch installed and running in **Browse with agents** mode (the Browse | Agents switch in the toolbar, or Ctrl+Shift+M, Cmd+Shift+M on macOS).\n\n- Claude sees only the tabs you hand over (the two-rings button in the toolbar, \"Hand this tab to your agent\") and the tabs it opens itself.\n- A click or key press that would buy, pay, send, post, delete or agree to something asks you in Biclutch first, unless you turned off **Ask before risky actions** in Biclutch's Settings > Agents.\n- Claude never types into password, one-time-code or payment card fields, and their values are hidden from it.\n- The extension talks only to Biclutch on 127.0.0.1. It reads Biclutch's connection details from Biclutch's own settings each time, so no token is stored in Claude Desktop.",
+  "author": {
+    "name": "Dhiva Labs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Dhiva-Labs/biclutch-mcp"
+  },
+  "homepage": "https://github.com/Dhiva-Labs/biclutch-mcp#readme",
+  "support": "https://github.com/Dhiva-Labs/biclutch-mcp/issues",
+  "icon": "icon.png",
+  "server": {
+    "type": "node",
+    "entry_point": "server/bin/biclutch-mcp.js",
+    "mcp_config": {
+      "command": "node",
+      "args": [
+        "${__dirname}/server/bin/biclutch-mcp.js"
+      ]
+    }
+  },
+  "tools": [
+    {
+      "name": "list_tabs",
+      "description": "List the tabs you handed over and the tabs Claude opened."
+    },
+    {
+      "name": "open_tab",
+      "description": "Open a web page in a new tab in your browser session, or in a hidden background engine."
+    },
+    {
+      "name": "navigate",
+      "description": "Load a web address in a tab, or go back, forward or reload."
+    },
+    {
+      "name": "snapshot",
+      "description": "Describe the page's interactive elements and visible text."
+    },
+    {
+      "name": "click",
+      "description": "Click an element; clicks that buy, pay, send, post, delete or agree ask you first."
+    },
+    {
+      "name": "type",
+      "description": "Type into a text field; password, one-time-code and payment fields are refused."
+    },
+    {
+      "name": "press_key",
+      "description": "Press a key; Enter or Space that would buy, pay, send, post or delete asks you first."
+    },
+    {
+      "name": "select_option",
+      "description": "Choose an option in a dropdown list."
+    },
+    {
+      "name": "scroll",
+      "description": "Scroll the page up or down."
+    },
+    {
+      "name": "read_page",
+      "description": "Read the page's visible text, title and address."
+    },
+    {
+      "name": "wait_for",
+      "description": "Wait until text appears on the page, or for a set time."
+    },
+    {
+      "name": "screenshot",
+      "description": "Take a screenshot of the tab, with sensitive fields blacked out."
+    },
+    {
+      "name": "release_tab",
+      "description": "Give a tab back to you when Claude is done with it."
+    }
+  ],
+  "keywords": [
+    "browser",
+    "web",
+    "tabs",
+    "automation",
+    "agent",
+    "biclutch"
+  ],
+  "license": "MIT",
+  "compatibility": {
+    "claude_desktop": ">=0.10.0",
+    "platforms": [
+      "darwin",
+      "win32",
+      "linux"
+    ],
+    "runtimes": {
+      "node": ">=18.0.0"
+    }
+  }
+}
