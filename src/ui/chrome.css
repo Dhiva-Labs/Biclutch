@@ -11,13 +11,16 @@
   --omni-bg: #e8eaee;
   --omni-hover: #e1e4e9;
   --omni-focus: #ffffff;
-  --accent: #e8702a;
-  --accent-soft: rgba(232, 112, 42, 0.15);
+  --accent: #14a37f;
+  --accent-soft: rgba(20, 163, 127, 0.15);
   --secure: #2f9150;
   --pop-bg: #ffffff;
   --pop-shadow: 0 12px 32px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.08);
   --danger: #d64545;
   --switch-off: #c9ced6;
+  --agent: #7c6cf0;
+  --agent-soft: rgba(124, 108, 240, 0.16);
+  --agent-on: #ffffff;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -36,6 +39,9 @@
     --pop-bg: #2a2e35;
     --pop-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.3);
     --switch-off: #474c55;
+    --agent: #a99cff;
+    --agent-soft: rgba(169, 156, 255, 0.18);
+    --agent-on: #17142b;
   }
 }
 body.incognito {
@@ -137,6 +143,20 @@ svg { display: block; }
 .tab .close svg { width: 10px; height: 10px; }
 .tab:hover .close, .tab.active .close { opacity: 1; }
 .tab .close:hover { background: rgba(128, 128, 128, 0.25); color: var(--fg); }
+/* Agent badge: a ring over the favicon's corner. The margins add up to
+   minus one flex gap, so showing it never moves the title or the close button. */
+.tab .agent-ring {
+  display: none; width: 9px; height: 9px; flex: none; border-radius: 50%;
+  border: 2px solid var(--agent); background: var(--bg);
+  margin: 0 -3px 0 -13px; transform: translateY(6px); pointer-events: none;
+}
+.tab.active .agent-ring { background: var(--tab-active); }
+.tab.agent .agent-ring { display: block; }
+.tab.agent-busy .agent-ring { animation: agent-pulse 1.2s ease-out infinite; }
+@keyframes agent-pulse {
+  from { box-shadow: 0 0 0 0 var(--agent); }
+  to { box-shadow: 0 0 0 6px transparent; }
+}
 /* narrow tabs: keep only the favicon (and close on the active tab) */
 .tab.narrow { padding: 0 6px; justify-content: center; }
 .tab.narrow .title, .tab.narrow .blocked-pill, .tab.narrow:not(.active) .close { display: none; }
@@ -208,17 +228,19 @@ svg { display: block; }
 #btn-star.starred { color: var(--accent); }
 #btn-star.starred #star-path { fill: var(--accent); }
 
+#toolbar > #btn-agent.shared,
+#toolbar > #btn-agent.shared:hover:not(:disabled) { background: var(--agent-soft); color: var(--agent); }
+
 #btn-shield .shield-check { opacity: 0; }
 #btn-shield.on { color: var(--accent); }
 #btn-shield.on .shield-check { opacity: 1; }
 #btn-shield.off { opacity: 0.55; }
-#shield-count, #grab-count {
+#shield-count {
   position: absolute; top: 0; right: -1px;
   font-size: 9px; font-weight: 700; line-height: 14px; color: #fff; background: var(--accent);
   border-radius: 7px; padding: 0 4px; min-width: 14px; text-align: center;
   box-shadow: 0 0 0 2px var(--bg-toolbar);
 }
-#btn-grabber.active { color: var(--accent); }
 #dl-dot {
   position: absolute; top: 5px; right: 6px; width: 8px; height: 8px;
   border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--bg-toolbar);
@@ -232,6 +254,24 @@ svg { display: block; }
   animation: sweep 1.1s ease-in-out infinite;
 }
 @keyframes sweep { from { left: -35%; } to { left: 100%; } }
+
+/* ---- agent bar: in flow under the toolbar, so the overlay below moves down
+   with it while the main process makes the view 30px taller ---- */
+#agentbar {
+  height: 30px; display: flex; align-items: center; gap: 8px; padding: 0 6px 0 12px;
+  background: color-mix(in srgb, var(--agent) 14%, var(--bg-toolbar));
+  border-bottom: 1px solid color-mix(in srgb, var(--agent) 32%, var(--bg-toolbar));
+  font-size: 12.5px; color: var(--fg);
+}
+#agentbar svg { width: 16px; height: 16px; flex: none; color: var(--agent); }
+#agentbar.busy svg { animation: agent-blink 1.2s ease-in-out infinite; }
+@keyframes agent-blink { 50% { opacity: 0.35; } }
+#agentbar-text { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#agentbar-takeback {
+  flex: none; height: 22px; padding: 0 12px; border-radius: 11px;
+  font-size: 12px; font-weight: 600; background: var(--agent); color: var(--agent-on);
+}
+#agentbar-takeback:hover { filter: brightness(1.08); }
 
 /* ---- overlay (suggestions / find bar / shield panel / toast) ---- */
 #overlay { position: relative; }

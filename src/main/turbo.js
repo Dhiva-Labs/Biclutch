@@ -15,7 +15,7 @@ class TurboDownload extends EventEmitter {
     super();
     this.url = url;
     this.destPath = destPath;
-    this.metaPath = destPath + '.flintdl';
+    this.metaPath = destPath + '.biclutchdl';
     this.headers = opts.headers || {};
     this.maxSegments = Math.max(1, Math.min(16, opts.segments || 6));
     this.state = 'pending'; // running | paused | done | cancelled | error

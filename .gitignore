@@ -1,9 +1,6 @@
 node_modules/
 dist/
-src/edition-config.json
 *.log
 .tmp/
 smoke-out/
-packaging/ppa/build/
-*.snap
-packaging/flatpak/tree/
+.tmp/

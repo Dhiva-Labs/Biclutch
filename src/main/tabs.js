@@ -83,20 +83,33 @@ class Tab {
     const wc = this.wc;
     const sync = () => this.win.tabs.sync(this);
 
+    // Websites (and agents clicking links on them) may not open internal
+    // pages: Settings holds the agent token and the blocked-sites list.
+    const internalFromWeb = (url) => /^biclutch:/i.test(url || '') && !/^biclutch:/i.test(wc.getURL() || '');
+
     wc.setWindowOpenHandler(({ url, disposition }) => {
-      if (url && /^magnet:/i.test(url)) {
-        this.win.appCtx.handleMagnet(url, this.win);
-      } else if (url && /^(https?|flint):/i.test(url)) {
-        this.win.tabs.create(url, { background: disposition === 'background-tab' });
+      if (url && /^(https?|biclutch):/i.test(url) && !internalFromWeb(url)) {
+        // A link the agent clicked opens behind the person's current tab,
+        // and the agent may use the new tab.
+        const agents = this.win.appCtx.agents;
+        const byAgent = !!(agents && agents.isAgentActing(this, this.win));
+        const tab = this.win.tabs.create(url, { background: byAgent || disposition === 'background-tab' });
+        if (byAgent) agents.adoptPopup(this, tab, url);
       }
       return { action: 'deny' };
     });
 
     wc.on('will-navigate', (e, url) => {
-      if (/^magnet:/i.test(url)) {
-        e.preventDefault();
-        this.win.appCtx.handleMagnet(url, this.win);
-      }
+      if (internalFromWeb(url)) e.preventDefault();
+    });
+    wc.on('will-frame-navigate', (details) => {
+      if (!details.isMainFrame && /^biclutch:/i.test(details.url || '')) details.preventDefault();
+    });
+    // will-navigate sees only where a navigation starts. No server or service
+    // worker redirect may land on an internal page, in any frame, whatever
+    // page started it.
+    wc.on('will-redirect', (details, url) => {
+      if (/^biclutch:/i.test((details && details.url) || url || '')) details.preventDefault();
     });
 
     wc.on('did-start-loading', sync);
@@ -179,7 +192,7 @@ class Tab {
     const pending = !!this.pendingUrl;
     const { canBack, canFwd } = pending ? { canBack: false, canFwd: false } : navState(this.wc);
     let title = pending ? this.pendingTitle : this.wc.getTitle();
-    if (!title || title === url) title = url.startsWith('flint://') || !url ? 'New Tab' : url.replace(/^https?:\/\/(www\.)?/, '');
+    if (!title || title === url) title = url.startsWith('biclutch://') || !url ? 'New Tab' : url.replace(/^https?:\/\/(www\.)?/, '');
     return {
       id: this.id,
       title,
@@ -191,8 +204,8 @@ class Tab {
       canBack,
       canFwd,
       starred: bookmarks.has(url),
-      secure: /^(https|flint):/.test(url),
-      internal: url.startsWith('flint://'),
+      secure: /^(https|biclutch):/.test(url),
+      internal: url.startsWith('biclutch://'),
       pending,
       // true/false: blocking on/off for this site; null: not a web page
       shield: /^https?:/.test(url) ? this.win.appCtx.blocker.activeFor(url) : null,
@@ -218,9 +231,12 @@ class TabManager {
   get active() { return this.tabs.find((t) => t.id === this.activeId) || null; }
 
   create(url, { background = false, lazy = false, title = '' } = {}) {
-    const tab = new Tab(this.win, url || 'flint://home', { lazy: lazy && background, title });
+    const tab = new Tab(this.win, url || 'biclutch://home', { lazy: lazy && background, title });
     this.tabs.push(tab);
     this.win.win.contentView.addChildView(tab.view);
+    // Background tabs need a real size too: an agent can work in one, and a
+    // 0x0 page cannot be clicked, scrolled or captured.
+    tab.view.setBounds(this.win.tabBounds());
     tab.view.setVisible(false);
     this.win.keepChromeOnTop();
     // A lazily restored tab is never auto-activated: the window activates its
@@ -246,7 +262,7 @@ class TabManager {
     if (idx < 0) return;
     const tab = this.tabs[idx];
     const url = tab.currentUrl();
-    if (url && url !== 'flint://home' && !this.win.incognito) {
+    if (url && url !== 'biclutch://home' && !this.win.incognito) {
       this.closedStack.push(url);
       if (this.closedStack.length > 25) this.closedStack.shift();
     }
@@ -278,6 +294,15 @@ class TabManager {
   reopen() {
     const url = this.closedStack.pop();
     if (url) this.create(url);
+  }
+
+  /** Shows the tab already at `url` (a restored one included), or opens it. */
+  openOrActivate(url) {
+    // Chromium adds a trailing slash to biclutch://welcome once it loads.
+    const bare = (u) => String(u || '').replace(/\/$/, '');
+    const tab = this.tabs.find((t) => bare(t.currentUrl()) === bare(url));
+    if (tab) this.activate(tab.id);
+    else this.create(url);
   }
 
   cycle(dir) {

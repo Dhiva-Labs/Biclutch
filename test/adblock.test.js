@@ -56,7 +56,7 @@ test('no cosmetics when blocking is off, allowlisted, or not a web page', () => 
   assert.equal(blocker({ adblockAllowlist: ['youtube.com'] }).cosmetics(WATCH, WATCH), null);
   // An iframe inherits its top-level page's allowlisting.
   assert.equal(blocker({ adblockAllowlist: ['example.com'] }).cosmetics(WATCH, 'https://example.com/'), null);
-  assert.equal(blocker().cosmetics('flint://home', 'flint://home'), null);
+  assert.equal(blocker().cosmetics('biclutch://home', 'biclutch://home'), null);
   assert.equal(blocker({ adblockEnabled: false }).domStyles('https://example.com/', 'https://example.com/', { ids: ['ad_banner'] }), '');
 });
 
@@ -69,11 +69,11 @@ test('youtube host matching covers subdomains and embeds only', () => {
   }
 });
 
-test('redirect stand-ins are served from flint-res:// with their real bytes', () => {
+test('redirect stand-ins are served from biclutch-res:// with their real bytes', () => {
   const b = blocker();
   const js = b.stubUrl('data:application/javascript,window.google_ad_status%20%3D%201%3B');
   assert.equal(js, b.stubUrl('data:application/javascript,window.google_ad_status%20%3D%201%3B'), 'stable id');
-  assert.match(js, /^flint-res:\/\/stub\/\d+$/);
+  assert.match(js, /^biclutch-res:\/\/stub\/\d+$/);
   const gif = b.stubUrl('data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7');
   assert.notEqual(gif, js);
   assert.equal(b.stubUrl('not a data url'), null);

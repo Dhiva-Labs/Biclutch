@@ -1,6 +1,6 @@
 'use strict';
 
-// Download manager: tracks Chromium-native downloads and Flint's own
+// Download manager: tracks Chromium-native downloads and Biclutch's own
 // multi-connection Turbo downloads in one records list.
 
 const fs = require('fs');
@@ -17,12 +17,12 @@ function sanitizeFilename(name) {
 
 function dedupePath(dir, name) {
   let file = path.join(dir, name);
-  if (!fs.existsSync(file) && !fs.existsSync(file + '.flintdl')) return file;
+  if (!fs.existsSync(file) && !fs.existsSync(file + '.biclutchdl')) return file;
   const ext = path.extname(name);
   const base = name.slice(0, name.length - ext.length);
   for (let i = 1; i < 1000; i++) {
     file = path.join(dir, `${base} (${i})${ext}`);
-    if (!fs.existsSync(file) && !fs.existsSync(file + '.flintdl')) return file;
+    if (!fs.existsSync(file) && !fs.existsSync(file + '.biclutchdl')) return file;
   }
   return path.join(dir, `${base}-${Date.now()}${ext}`);
 }
@@ -87,16 +87,6 @@ class DownloadManager {
 
   attach(ses) {
     ses.on('will-download', (event, item) => {
-      // Route .torrent files to the torrent engine instead of saving them.
-      if (this.onTorrentFile) {
-        const isTorrent = /\.torrent($|\?)/i.test(item.getURL())
-          || item.getMimeType() === 'application/x-bittorrent';
-        if (isTorrent) {
-          event.preventDefault();
-          this.onTorrentFile(item.getURL());
-          return;
-        }
-      }
       const id = this._nextId++;
       const file = dedupePath(this.dir(), sanitizeFilename(item.getFilename()));
       item.setSavePath(file);
@@ -159,7 +149,7 @@ class DownloadManager {
   }
 
   _runTurbo(rec, cookieHeader, ses) {
-    const headers = { 'User-Agent': ses ? ses.getUserAgent() : 'FlintBrowser' };
+    const headers = { 'User-Agent': ses ? ses.getUserAgent() : 'Biclutch' };
     if (cookieHeader) headers.Cookie = cookieHeader;
     const turbo = new TurboDownload(rec.url, rec.path, {
       headers,
@@ -202,7 +192,7 @@ class DownloadManager {
         else if (live?.turbo) await live.turbo.cancel();
         else if (rec.state === 'paused') {
           try { fs.unlinkSync(rec.path); } catch { /* gone */ }
-          try { fs.unlinkSync(rec.path + '.flintdl'); } catch { /* gone */ }
+          try { fs.unlinkSync(rec.path + '.biclutchdl'); } catch { /* gone */ }
           rec.state = 'cancelled';
         }
         this._notify();

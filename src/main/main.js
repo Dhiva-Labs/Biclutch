@@ -1,6 +1,6 @@
 'use strict';
 
-// Flint Browser — main process entry.
+// Biclutch — main process entry.
 
 const path = require('path');
 const fs = require('fs');
@@ -9,13 +9,14 @@ const { app, session, nativeTheme } = require('electron');
 const pages = require('./pages');
 const doh = require('./doh');
 const reader = require('./reader');
-const { edition } = require('./edition');
+const { product } = require('./product');
 const { createStores } = require('./state');
 const { AdBlocker } = require('./adblock');
 const { DownloadManager } = require('./downloads');
 const { WindowManager } = require('./windows');
 const { buildMenus } = require('./menus');
 const { registerIpc } = require('./ipc');
+const { AgentBridge } = require('./agent/bridge');
 
 const argv = process.argv.slice(app.isPackaged ? 1 : 2);
 const SMOKE = argv.includes('--smoke');
@@ -25,7 +26,7 @@ if (profileArg) {
 }
 
 function extractUrls(args) {
-  return args.filter((a) => /^(https?|flint):\/\//i.test(a) || (a.endsWith('.html') && fs.existsSync(a)));
+  return args.filter((a) => /^(https?|biclutch):\/\//i.test(a) || (a.endsWith('.html') && fs.existsSync(a)));
 }
 
 pages.registerScheme();
@@ -42,7 +43,6 @@ function boot() {
   app.on('second-instance', (event, argv2) => {
     const w = ctx.wm && ctx.wm.focused();
     if (!w) return;
-    for (const u of argv2.slice(1)) if (/^magnet:/i.test(u) && ctx.handleMagnet) ctx.handleMagnet(u, w);
     const urls = extractUrls(argv2.slice(1));
     for (const u of urls) w.tabs.create(u);
     if (w.win.isMinimized()) w.win.restore();
@@ -84,34 +84,10 @@ function boot() {
     const dl = new DownloadManager(stores.downloads, stores.settings);
     ctx.dl = dl;
 
-    ctx.edition = edition;
+    ctx.product = product;
     ctx.doh = doh;
     ctx.reader = reader;
 
-    // ---- Flint Plus features (loaded only when the edition enables them) ----
-    if (edition.features.mediaGrabber) {
-      const { MediaGrabber } = require('./grabber');
-      ctx.grabber = new MediaGrabber();
-      ctx.grabber.onFound = (wcId, count) => {
-        if (!ctx.wm) return;
-        for (const w of ctx.wm.windows) {
-          const tab = w.tabs.byWebContentsId(wcId);
-          if (tab && tab.id === w.tabs.activeId) w.sendChrome('grabber:badge', { count });
-        }
-      };
-    }
-    if (edition.features.torrents) {
-      const { TorrentEngine } = require('./torrents');
-      ctx.torrents = new TorrentEngine(stores.torrents, () => dl.dir());
-      ctx.torrents.onChange = () => { if (ctx.wm) ctx.wm.broadcast('torrents:badge', ctx.torrents.summary()); };
-      dl.onTorrentFile = (url) => ctx.torrents.add(url);
-    }
-
-    ctx.handleMagnet = (url, win) => {
-      if (!ctx.torrents) return;
-      ctx.torrents.add(url);
-      (win || ctx.wm.focused()).tabs.create('flint://torrents');
-    };
     ctx.iconPath = path.join(__dirname, '..', '..', 'build', 'icons', '512x512.png');
     ctx.darkTheme = () => nativeTheme.shouldUseDarkColors;
 
@@ -136,7 +112,6 @@ function boot() {
       pages.attach(ses);
       blocker.attach(ses);
       dl.attach(ses);
-      if (ctx.grabber) ctx.grabber.attach(ses);
 
       ses.setPermissionRequestHandler((wc, permission, callback, details) => {
         const autoAllow = new Set(['fullscreen', 'pointerLock', 'clipboard-sanitized-write', 'mediaKeySystem']);
@@ -182,6 +157,8 @@ function boot() {
     const menus = buildMenus(ctx);
     ctx.menus = menus;
 
+    ctx.agents = new AgentBridge(ctx);
+
     dl.onChange = (summary) => wm.broadcast('downloads:badge', summary);
 
     registerIpc(ctx);
@@ -193,11 +170,22 @@ function boot() {
         .then((code) => { flushAll(ctx); app.exit(code); })
         .catch((err) => { console.error('[smoke] fatal:', err); app.exit(2); });
     } else {
-      wm.restore();
+      ctx.agents.applyMode();
+      if (stores.settings.get().mode == null) {
+        // Not chosen yet: the person picks "Just browse" or "Browse with
+        // agents". Tabs from earlier launches come back too, or closing this
+        // window would overwrite them in session.json.
+        if (wm.hasSavedSession()) {
+          wm.restore();
+          wm.focused().tabs.openOrActivate('biclutch://welcome');
+        } else {
+          wm.create({ urls: ['biclutch://welcome'] });
+        }
+      } else {
+        wm.restore();
+      }
       const w = wm.focused();
       if (w && initialUrls.length) for (const u of initialUrls) w.tabs.create(u);
-      if (ctx.torrents) ctx.torrents.restore();
-      for (const u of process.argv) if (/^magnet:/i.test(u) && ctx.torrents) ctx.handleMagnet(u, wm.focused());
     }
   });
 
@@ -225,7 +213,6 @@ function flushAll(ctx) {
     ctx.stores.history.flush();
     ctx.stores.bookmarks.flush();
     ctx.stores.session.flush();
-    ctx.stores.torrents.flush();
     ctx.dl.flush();
   } catch { /* shutting down */ }
 }

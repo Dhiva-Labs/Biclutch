@@ -40,7 +40,7 @@ const COSMETIC_CACHE_MAX = 64;
 // resource loaded neither break nor detect the blocker. Chromium refuses to
 // redirect web requests to data: URLs (ERR_UNSAFE_REDIRECT), so the stand-ins
 // are served from this privileged scheme instead (registered in pages.js).
-const STUB_SCHEME = 'flint-res';
+const STUB_SCHEME = 'biclutch-res';
 
 /** Parse a `data:` URL into a body and content type. */
 function decodeDataUrl(dataUrl) {
@@ -68,7 +68,7 @@ class AdBlocker {
     this._stubs = [];
   }
 
-  /** The flint-res:// URL serving a redirect resource. */
+  /** The biclutch-res:// URL serving a redirect resource. */
   stubUrl(dataUrl) {
     let id = this._stubIds.get(dataUrl);
     if (id === undefined) {

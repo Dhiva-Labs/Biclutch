@@ -27,9 +27,9 @@ function resolveOmniInput(raw, engineId) {
   const text = String(raw || '').trim();
   if (!text) return null;
 
-  if (/^flint:/i.test(text)) {
-    const page = text.replace(/^flint:\/*/i, '').replace(/\/+$/, '') || 'home';
-    return { url: `flint://${page}`, kind: 'internal' };
+  if (/^biclutch:/i.test(text)) {
+    const page = text.replace(/^biclutch:\/*/i, '').replace(/\/+$/, '') || 'home';
+    return { url: `biclutch://${page}`, kind: 'internal' };
   }
   if (/^about:blank$/i.test(text)) return { url: 'about:blank', kind: 'url' };
 

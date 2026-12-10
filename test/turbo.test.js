@@ -46,7 +46,7 @@ function makeServer(data, { ranges = true, throttle = 0 } = {}) {
   });
 }
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'flint-turbo-'));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'biclutch-turbo-'));
 
 test('segmented download is byte-identical', async () => {
   const data = crypto.randomBytes(9 * 1024 * 1024);
@@ -85,12 +85,12 @@ test('pause and resume completes with identical bytes', async () => {
   await paused;
   await run1;
   assert.equal(dl1.state, 'paused');
-  assert.ok(fs.existsSync(dest + '.flintdl'), 'resume metadata missing');
+  assert.ok(fs.existsSync(dest + '.biclutchdl'), 'resume metadata missing');
 
   const dl2 = new TurboDownload(`http://127.0.0.1:${port}/f`, dest, { segments: 4 });
   const state = await dl2.start();
   server.close();
   assert.equal(state, 'done');
   assert.ok(fs.readFileSync(dest).equals(data), 'bytes differ after resume');
-  assert.ok(!fs.existsSync(dest + '.flintdl'), 'metadata not cleaned up');
+  assert.ok(!fs.existsSync(dest + '.biclutchdl'), 'metadata not cleaned up');
 });

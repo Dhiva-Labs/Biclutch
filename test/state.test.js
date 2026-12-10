@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { JsonStore, HistoryStore, BookmarkStore } = require('../src/main/state');
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'flint-state-'));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'biclutch-state-'));
 
 test('JsonStore persists and reloads with defaults merged', () => {
   const file = path.join(tmp, 's.json');
@@ -25,7 +25,7 @@ test('HistoryStore records, queries, suggests and clears', () => {
   h.record('https://example.com/', 'Example Domain');
   h.record('https://example.com/', 'Example Domain');
   h.record('https://github.com/Dhiva-Labs', 'Dhiva Labs');
-  h.record('flint://settings', 'ignored'); // non-http ignored
+  h.record('biclutch://settings', 'ignored'); // non-http ignored
 
   const q = h.query('example');
   assert.equal(q.length, 1);

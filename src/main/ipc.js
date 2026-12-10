@@ -2,7 +2,7 @@
 
 // All IPC between the chrome UI / internal pages and the main process.
 // Chrome channels are only honoured for registered chrome views; page
-// channels are only honoured for flint:// senders.
+// channels are only honoured for biclutch:// senders.
 
 const { ipcMain, app, dialog, nativeTheme, shell } = require('electron');
 const { resolveOmniInput, SEARCH_ENGINES } = require('./omni');
@@ -10,7 +10,7 @@ const { PROVIDERS } = require('./doh');
 const { clearSiteData } = require('./sitedata');
 
 function registerIpc(ctx) {
-  const { wm, stores, blocker, dl, menus, reader, doh } = ctx;
+  const { wm, stores, blocker, dl, menus, reader, doh, agents } = ctx;
 
   const chromeWin = (event) => wm.byChromeWebContents(event.sender);
   const requireChrome = (event) => {
@@ -19,8 +19,11 @@ function registerIpc(ctx) {
     return w;
   };
   const requirePages = (event) => {
-    const url = (event.senderFrame && event.senderFrame.url) || '';
-    if (!url.startsWith('flint://')) throw new Error('not an internal page');
+    const frame = event.senderFrame;
+    const url = (frame && frame.url) || '';
+    const top = (frame && frame.top && frame.top.url) || '';
+    // Both the calling frame and its top-level page must be internal.
+    if (!url.startsWith('biclutch://') || !top.startsWith('biclutch://')) throw new Error('not an internal page');
     return url;
   };
 
@@ -70,7 +73,7 @@ function registerIpc(ctx) {
 
   ipcMain.on('tabs:new', (event, url) => {
     const w = requireChrome(event);
-    w.tabs.create(url || 'flint://home');
+    w.tabs.create(url || 'biclutch://home');
     if (!url) w.focusOmni();
   });
   ipcMain.on('tabs:close', (event, id) => requireChrome(event).tabs.close(id));
@@ -97,7 +100,7 @@ function registerIpc(ctx) {
       else if (dir === 'forward') t.wc.navigationHistory.goForward();
       else if (dir === 'reload') t.wc.reload();
       else if (dir === 'stop') t.wc.stop();
-      else if (dir === 'home') t.load('flint://home');
+      else if (dir === 'home') t.load('biclutch://home');
     } catch { /* no history */ }
   });
 
@@ -160,6 +163,15 @@ function registerIpc(ctx) {
 
   ipcMain.on('chrome:overlay', (event, px) => requireChrome(event).setOverlay(px));
 
+  // ---------- agent hand-off (docs/agent-mode.md) ----------
+
+  ipcMain.on('agent:toggle-share', (event) => agents.toggleShare(requireChrome(event)));
+  ipcMain.on('agent:take-back', (event, tabId) => {
+    const w = requireChrome(event);
+    const tab = w.tabs.byWebContentsId(Number(tabId));
+    if (tab) agents.takeBack(tab, 'person');
+  });
+
   ipcMain.on('win:ctl', (event, op) => {
     const w = requireChrome(event);
     if (op === 'min') w.win.minimize();
@@ -168,15 +180,8 @@ function registerIpc(ctx) {
   });
 
   ipcMain.on('menu:popup', (event) => menus.hamburgerMenu(requireChrome(event)));
-  ipcMain.on('settings:open', (event) => requireChrome(event).tabs.create('flint://settings'));
-  ipcMain.on('downloads:open', (event) => requireChrome(event).tabs.create('flint://downloads'));
-  ipcMain.on('grabber:popup', (event) => menus.grabberMenu(requireChrome(event)));
-
-  ipcMain.handle('grabber:count', (event) => {
-    const w = requireChrome(event);
-    const t = w.tabs.active;
-    return ctx.grabber && t ? ctx.grabber.count(t.id) : 0;
-  });
+  ipcMain.on('settings:open', (event) => requireChrome(event).tabs.create('biclutch://settings'));
+  ipcMain.on('downloads:open', (event) => requireChrome(event).tabs.create('biclutch://downloads'));
 
   // ---------- web pages (cosmetic blocking, see preload-pages.js) ----------
 
@@ -212,7 +217,8 @@ function registerIpc(ctx) {
     requirePages(event);
     const s = stores.settings.get();
     return {
-      settings: s,
+      // The agent token is fetched only through pages:agents-info.
+      settings: { ...s, agents: { ...s.agents, token: undefined } },
       searchEngines: Object.entries(SEARCH_ENGINES).map(([id, e]) => ({ id, name: e.name })),
       dohProviders: Object.entries(PROVIDERS).map(([id, p]) => ({ id, name: p.name })),
       versions: {
@@ -223,9 +229,7 @@ function registerIpc(ctx) {
       },
       adblockReady: blocker.ready,
       downloadDir: dl.dir(),
-      edition: ctx.edition.id,
-      productName: ctx.edition.productName,
-      features: ctx.edition.features,
+      productName: ctx.product.name,
     };
   });
 
@@ -240,6 +244,18 @@ function registerIpc(ctx) {
     if ('theme' in clean) nativeTheme.themeSource = s.theme === 'system' ? 'system' : s.theme;
     return s;
   });
+
+  ipcMain.handle('pages:agents-info', (event) => { requirePages(event); return agents.connectionInfo(); });
+  ipcMain.handle('pages:set-mode', async (event, mode) => {
+    requirePages(event);
+    if (mode !== 'browse' && mode !== 'agents') throw new Error('unknown mode');
+    stores.settings.set({ mode });
+    stores.settings.flush();
+    await agents.applyMode();
+    return agents.connectionInfo();
+  });
+  ipcMain.handle('pages:agents-regenerate-token', (event) => { requirePages(event); return agents.regenerateToken(); });
+  ipcMain.handle('pages:agents-blocked', (event, list) => { requirePages(event); return agents.setBlockedHosts(list); });
 
   ipcMain.handle('pages:history', (event, q) => { requirePages(event); return stores.history.query(q, 300); });
   ipcMain.handle('pages:history-delete', (event, url) => { requirePages(event); stores.history.remove(url); return true; });
@@ -258,24 +274,9 @@ function registerIpc(ctx) {
     return { blockedTotal: blocker.totalBlocked, adblockEnabled: stores.settings.get().adblockEnabled };
   });
 
-  ipcMain.handle('pages:torrents', (event) => {
-    requirePages(event);
-    if (!ctx.torrents) return { available: false, torrents: [] };
-    return { available: ctx.torrents.available, error: ctx.torrents.error, torrents: ctx.torrents.list() };
-  });
-  ipcMain.handle('pages:torrent-add', (event, source) => {
-    requirePages(event);
-    if (!ctx.torrents) return { ok: false, error: 'Not available in this edition' };
-    return ctx.torrents.add(source);
-  });
-  ipcMain.handle('pages:torrent-action', (event, { infoHash, action }) => {
-    requirePages(event);
-    return ctx.torrents ? ctx.torrents.action(infoHash, action) : false;
-  });
-
   ipcMain.handle('pages:navigate', (event, input) => {
     requirePages(event);
-    const resolved = typeof input === 'string' && /^(https?|flint):/i.test(input)
+    const resolved = typeof input === 'string' && /^(https?|biclutch):/i.test(input)
       ? { url: input }
       : resolveOmniInput(String(input || ''), stores.settings.get().searchEngine);
     if (resolved) event.sender.loadURL(resolved.url).catch(() => { });

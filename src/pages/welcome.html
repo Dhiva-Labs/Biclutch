@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:;">
+  <title>Welcome</title>
+  <link rel="stylesheet" href="/pages.css">
+</head>
+<body data-page="welcome">
+  <div class="welcome-wrap">
+    <div class="brand">
+      <svg viewBox="0 0 64 64"><circle cx="25" cy="32" r="14" fill="none" stroke="#14a37f" stroke-width="5.5"/><circle cx="39" cy="32" r="14" fill="none" stroke="#7c6cf0" stroke-width="5.5"/></svg>
+      <div class="name"><span class="product-name">Biclutch</span><b>.</b></div>
+    </div>
+
+    <section id="step-choose">
+      <h1 class="welcome-title">How do you want to use <span class="product-name">Biclutch</span>?</h1>
+      <div class="choices">
+        <button type="button" class="choice" id="choose-browse">
+          <svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M3 10h14M10 3c-4.5 4.7-4.5 9.3 0 14 4.5-4.7 4.5-9.3 0-14z" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+          <span class="choice-title">Just browse</span>
+          <span class="choice-text">A fast, private browser. Agents stay off and nothing listens on your computer.</span>
+        </button>
+        <button type="button" class="choice agents" id="choose-agents">
+          <svg viewBox="0 0 20 20"><circle cx="7.5" cy="10" r="4.6" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12.5" cy="10" r="4.6" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+          <span class="choice-title">Browse with agents</span>
+          <span class="choice-text">You browse and sign in. When you want, hand a tab to your AI agent and it continues in your session. It never sees your passwords.</span>
+        </button>
+      </div>
+      <div class="welcome-error" id="choose-error" hidden></div>
+    </section>
+
+    <section id="step-connect" hidden>
+      <h1 class="welcome-title">Connect your agent</h1>
+      <div class="card">
+        <div class="row">
+          <div class="grow"><div class="label">Status</div><div class="sub status" id="w-status"></div></div>
+        </div>
+        <div class="row">
+          <div class="grow"><div class="label">Endpoint</div><div class="sub mono" id="w-endpoint"></div></div>
+        </div>
+        <div class="row">
+          <div class="grow"><div class="label">Token</div><div class="sub mono" id="w-token"></div></div>
+          <div class="actions">
+            <button type="button" class="small" id="w-token-reveal">Reveal</button>
+            <button type="button" class="small" id="w-token-copy">Copy</button>
+          </div>
+        </div>
+      </div>
+
+      <h2>Claude Code</h2>
+      <div class="code-block">
+        <pre id="w-command"></pre>
+        <button type="button" class="small" id="w-command-copy">Copy</button>
+      </div>
+
+      <h2>Other MCP clients</h2>
+      <div class="code-block">
+        <pre id="w-json"></pre>
+        <button type="button" class="small" id="w-json-copy">Copy</button>
+      </div>
+
+      <h2>How hand-off works</h2>
+      <ol class="steps">
+        <li>Sign in to the site yourself.</li>
+        <li>Click the two-rings button in the toolbar to hand the tab to your agent.</li>
+        <li>Take it back any time from the violet bar.</li>
+      </ol>
+
+      <p class="notice">A built-in AI panel is coming in a later update.</p>
+      <div class="welcome-actions"><button type="button" class="primary" id="start-browsing">Start browsing</button></div>
+    </section>
+
+    <p class="welcome-foot">You can change this any time in Settings.</p>
+  </div>
+  <script src="/pages.js"></script>
+</body>
+</html>

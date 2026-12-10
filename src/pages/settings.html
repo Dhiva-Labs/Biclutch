@@ -10,6 +10,51 @@
   <div class="wrap">
     <h1>Settings</h1>
 
+    <h2>Agents</h2>
+    <div class="card" id="agentsCard">
+      <div class="row">
+        <div class="grow"><div class="label">Mode</div><div class="sub" id="agentModeSub"></div></div>
+        <select id="agentMode">
+          <option value="" disabled hidden>Not chosen</option>
+          <option value="browse">Just browse</option>
+          <option value="agents">Browse with agents</option>
+        </select>
+      </div>
+      <div class="row agents-only" hidden>
+        <div class="grow"><div class="label">Status</div><div class="sub status" id="agentStatus"></div></div>
+      </div>
+      <div class="row agents-only" hidden>
+        <div class="grow"><div class="label">Endpoint</div><div class="sub mono" id="agentEndpoint"></div></div>
+      </div>
+      <div class="row agents-only" hidden>
+        <div class="grow"><div class="label">Token</div><div class="sub mono" id="agentToken"></div></div>
+        <div class="actions">
+          <button type="button" id="agentTokenReveal" class="small">Reveal</button>
+          <button type="button" id="agentTokenCopy" class="small">Copy</button>
+          <button type="button" id="agentTokenRegen" class="small">Regenerate</button>
+        </div>
+      </div>
+      <div class="row agents-only" hidden>
+        <div class="grow"><div class="label">Claude Code</div><pre class="code" id="agentCommand"></pre></div>
+        <button type="button" id="agentCommandCopy" class="small">Copy</button>
+      </div>
+      <div class="row agents-only" hidden>
+        <div class="grow">
+          <div class="label">Blocked sites</div>
+          <div class="sub">Agents can never use these sites or their subdomains</div>
+          <div class="chips" id="blockedList"></div>
+          <form class="inline-form" id="blockedForm">
+            <input type="text" id="blockedInput" placeholder="example.com" spellcheck="false" autocomplete="off">
+            <button type="submit" class="small">Add</button>
+            <span class="hint" id="blockedHint"></span>
+          </form>
+        </div>
+      </div>
+      <div class="row">
+        <div class="grow"><div class="sub multiline">Agents can never type into password or payment fields, and never see your cookies.</div></div>
+      </div>
+    </div>
+
     <h2>General</h2>
     <div class="card">
       <div class="row">
@@ -29,7 +74,7 @@
         <label class="switch"><input type="checkbox" id="restoreSession"><span class="knob"></span></label>
       </div>
       <div class="row">
-        <div class="grow"><div class="label">Default browser</div><div class="sub">Open web links with Flint</div></div>
+        <div class="grow"><div class="label">Default browser</div><div class="sub">Open web links with Biclutch</div></div>
         <button id="setDefault" class="small">Set as default</button>
       </div>
     </div>

@@ -1,6 +1,6 @@
 # Third-party notices
 
-Flint Browser bundles or builds upon the following open-source software:
+Biclutch bundles or builds upon the following open-source software:
 
 | Component | License | Use |
 |---|---|---|
@@ -11,13 +11,13 @@ Flint Browser bundles or builds upon the following open-source software:
 | [uBlock Origin filters (uAssets)](https://github.com/uBlockOrigin/uAssets) | GPLv3 | Ad, privacy and anti-breakage filter lists, incl. YouTube rules (bundled as compiled engine) |
 | [uBlock Origin resources](https://github.com/gorhill/uBlock) | GPLv3 | Scriptlets and redirect resources run by those filters (bundled as compiled engine) |
 | [@mozilla/readability](https://github.com/mozilla/readability) | Apache-2.0 | Reader mode article extraction |
-| [WebTorrent](https://github.com/webtorrent/webtorrent) | MIT | BitTorrent client (Flint Plus only) |
+| [Flint Browser](https://github.com/Dhiva-Labs/FlintBrowser) | MIT | The browser Biclutch is built on (Dhiva Labs) |
 
 Full license texts ship with the respective packages in `node_modules` of the
 source tree and inside the application bundle.
 
 EasyList and EasyPrivacy are maintained by The EasyList Authors, and the uBlock
 Origin lists and resources by Raymond Hill and the uBlock Origin contributors.
-Flint bundles a compiled snapshot (`build/adblock-engine.bin`) built by
+Biclutch bundles a compiled snapshot (`build/adblock-engine.bin`) built by
 `scripts/build-adblock.js` from Ghostery's mirror of these lists, refreshed on
 each release.

@@ -1,5 +1,5 @@
 'use strict';
-/* global flint */
+/* global biclutch */
 
 const $ = (id) => document.getElementById(id);
 const tabsEl = $('tabs');
@@ -12,8 +12,15 @@ const findbar = $('findbar');
 const findInput = $('find-input');
 const shieldPanel = $('shield-panel');
 const toastEl = $('toast');
+const agentBtn = $('btn-agent');
+const agentBar = $('agentbar');
+const agentText = $('agentbar-text');
 
 let activeInfo = null;
+let activeId = null;
+let incognito = false;
+// Latest agent:state from the main process; tabs is keyed by tab id.
+let agentState = { mode: null, tabs: {} };
 let suggestions = [];
 let sugSel = 0;
 let sugQuery = '';
@@ -23,7 +30,7 @@ let toastTimer = null;
 const ICONS = {
   lock: '<svg viewBox="0 0 20 20"><rect x="4.5" y="9" width="11" height="8" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M7 9V6.5a3 3 0 0 1 6 0V9" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
   globe: '<svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M3 10h14M10 3c-4.5 4.7-4.5 9.3 0 14 4.5-4.7 4.5-9.3 0-14z" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>',
-  flame: '<svg viewBox="0 0 20 20"><path d="M10 2.5c1.6 2.6 4.5 4.4 4.5 7.8A4.6 4.6 0 0 1 10 15a4.6 4.6 0 0 1-4.5-4.7c0-1.9.9-3.2 1.9-4.4-.1 1.4.4 2.2 1.2 2.6-.4-1.7 0-4 1.4-6z" fill="currentColor"/></svg>',
+  logo: '<svg viewBox="0 0 20 20"><circle cx="7.5" cy="10" r="4.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12.5" cy="10" r="4.6" fill="none" stroke="currentColor" stroke-width="1.8" opacity=".65"/></svg>',
   warn: '<svg viewBox="0 0 20 20"><path d="M10 3.5l7.5 13h-15z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M10 8.5v3.5m0 2v.5" stroke="currentColor" stroke-width="1.5"/></svg>',
   search: '<svg viewBox="0 0 20 20"><circle cx="8.8" cy="8.8" r="5.3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12.8 12.8l4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
   history: '<svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="6.8" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 6.3V10l2.6 1.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
@@ -41,7 +48,7 @@ function syncOverlay() {
   if (!findbar.hidden) h = Math.max(h, findbar.offsetHeight + 12);
   if (!shieldPanel.hidden) h = Math.max(h, shieldPanel.offsetHeight + 14);
   if (!toastEl.hidden) h = Math.max(h, toastEl.offsetHeight + 16);
-  flint.send('chrome:overlay', h);
+  biclutch.send('chrome:overlay', h);
 }
 
 /* ---------- tabs (keyed: elements are reused across updates) ---------- */
@@ -61,7 +68,7 @@ function makeFav(t) {
   if (t.internal) {
     const d = document.createElement('div');
     d.className = 'fav internal';
-    d.innerHTML = ICONS.flame;
+    d.innerHTML = ICONS.logo;
     return d;
   }
   if (t.favicon) {
@@ -92,7 +99,7 @@ function createTabEl(id) {
   audio.className = 'audio';
   audio.hidden = true;
   audio.addEventListener('mousedown', (e) => e.stopPropagation());
-  audio.addEventListener('click', (e) => { e.stopPropagation(); flint.send('tabs:mute', id); });
+  audio.addEventListener('click', (e) => { e.stopPropagation(); biclutch.send('tabs:mute', id); });
   const pill = document.createElement('span');
   pill.className = 'blocked-pill';
   pill.hidden = true;
@@ -101,13 +108,15 @@ function createTabEl(id) {
   close.title = 'Close tab (Ctrl+W)';
   close.innerHTML = ICONS.close;
   close.addEventListener('mousedown', (e) => e.stopPropagation());
-  close.addEventListener('click', (e) => { e.stopPropagation(); flint.send('tabs:close', id); });
+  close.addEventListener('click', (e) => { e.stopPropagation(); biclutch.send('tabs:close', id); });
   const fav = document.createElement('div');
   fav.className = 'fav';
-  el.append(fav, title, audio, pill, close);
+  const ring = document.createElement('span');
+  ring.className = 'agent-ring';
+  el.append(fav, ring, title, audio, pill, close);
 
-  el.addEventListener('mousedown', (e) => { if (e.button === 0) flint.send('tabs:activate', id); });
-  el.addEventListener('auxclick', (e) => { if (e.button === 1) flint.send('tabs:close', id); });
+  el.addEventListener('mousedown', (e) => { if (e.button === 0) biclutch.send('tabs:activate', id); });
+  el.addEventListener('auxclick', (e) => { if (e.button === 1) biclutch.send('tabs:close', id); });
   wireDrag(el, id);
   const entry = { el, fav, title, audio, pill, close, last: {} };
   tabEls.set(id, entry);
@@ -158,6 +167,7 @@ function renderTabs(tabs) {
     if (!seen.has(id)) { entry.el.remove(); tabEls.delete(id); }
   }
   tabOrder = tabs.map((t) => t.id);
+  renderAgentBadges();
   fitTabs();
   const activeEl = tabsEl.querySelector('.tab.active');
   if (activeEl) activeEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -201,14 +211,14 @@ function wireDrag(el, id) {
     const from = tabOrder.indexOf(dragId);
     let to = tabOrder.indexOf(id) + (after ? 1 : 0);
     if (from < to) to -= 1; // index after the dragged tab is taken out
-    flint.send('tabs:move', { id: dragId, index: to });
+    biclutch.send('tabs:move', { id: dragId, index: to });
     clearDropMarks();
   });
 }
 
 /* ---------- active tab / omnibox ---------- */
 function displayUrl(url) {
-  if (!url || url === 'flint://home' || url === 'flint://home/') return '';
+  if (!url || url === 'biclutch://home' || url === 'biclutch://home/') return '';
   return url;
 }
 
@@ -248,6 +258,7 @@ function renderOmniDisplay() {
 
 function renderActive(info) {
   activeInfo = info;
+  activeId = info.id;
   $('btn-back').disabled = !info.canBack;
   $('btn-fwd').disabled = !info.canFwd;
   $('ic-reload').hidden = info.loading;
@@ -265,7 +276,7 @@ function renderActive(info) {
   if (!omniEditing) omni.value = displayUrl(info.url);
   renderOmniDisplay();
 
-  if (info.internal) { omniIcon.innerHTML = ICONS.flame; omniIcon.className = 'internal'; omniIcon.title = 'Flint page'; }
+  if (info.internal) { omniIcon.innerHTML = ICONS.logo; omniIcon.className = 'internal'; omniIcon.title = 'Biclutch page'; }
   else if (info.url.startsWith('https:')) { omniIcon.innerHTML = ICONS.lock; omniIcon.className = 'secure'; omniIcon.title = 'Connection is secure'; }
   else if (info.url.startsWith('http:')) { omniIcon.innerHTML = ICONS.warn; omniIcon.className = 'insecure'; omniIcon.title = 'Not secure'; }
   else { omniIcon.innerHTML = ICONS.globe; omniIcon.className = ''; omniIcon.title = ''; }
@@ -277,7 +288,44 @@ function renderActive(info) {
   count.hidden = !(info.blocked > 0) || info.shield === false;
   count.textContent = info.blocked > 99 ? '99+' : String(info.blocked);
   if (!shieldPanel.hidden) $('sp-count').textContent = String(info.blocked || 0);
+  renderAgent();
 }
+
+/* ---------- agent hand-off ---------- */
+function agentTab(id) {
+  const tabs = agentState.tabs;
+  return id != null && Object.prototype.hasOwnProperty.call(tabs, id) ? tabs[id] : null;
+}
+
+function renderAgentBadges() {
+  for (const [id, { el }] of tabEls) {
+    const a = agentTab(id);
+    el.classList.toggle('agent', !!a);
+    el.classList.toggle('agent-busy', !!(a && a.busy));
+  }
+}
+
+function renderAgent() {
+  const cur = agentTab(activeId);
+  // Private-window tabs can never be handed over, so the button would do nothing there.
+  agentBtn.hidden = agentState.mode !== 'agents' || incognito;
+  agentBtn.classList.toggle('shared', !!cur);
+  const web = !!activeInfo && /^https?:/.test(activeInfo.url);
+  agentBtn.disabled = !cur && !web;
+  agentBtn.title = cur ? 'Take back this tab'
+    : web ? 'Hand this tab to your agent' : 'Agents can only use web pages';
+
+  agentBar.hidden = !cur;
+  agentBar.classList.toggle('busy', !!(cur && cur.busy));
+  const text = cur && cur.last ? `Your agent can use this tab · ${cur.last}` : 'Your agent can use this tab';
+  agentText.textContent = text;
+  agentText.title = text;
+}
+
+agentBtn.addEventListener('click', () => biclutch.send('agent:toggle-share'));
+$('agentbar-takeback').addEventListener('click', () => {
+  if (activeId != null) biclutch.send('agent:take-back', activeId);
+});
 
 /* ---------- suggestions ---------- */
 function highlight(target, text, query) {
@@ -337,8 +385,8 @@ function acceptSuggestion(i) {
   omniEditing = false;
   omni.blur();
   if (!s) return;
-  if (s.url) flint.send('omni:navigate', s.url);
-  else flint.send('omni:resolve', s.query || omni.value);
+  if (s.url) biclutch.send('omni:navigate', s.url);
+  else biclutch.send('omni:resolve', s.query || omni.value);
 }
 
 let sugTimer = null;
@@ -350,7 +398,7 @@ omni.addEventListener('input', () => {
   if (!text.trim()) { closeSuggestions(); return; }
   sugTimer = setTimeout(async () => {
     try {
-      const rows = await flint.invoke('omni:suggest', text);
+      const rows = await biclutch.invoke('omni:suggest', text);
       if (omni.value !== text) return; // stale
       suggestions = rows;
       sugQuery = text;
@@ -369,7 +417,7 @@ omni.addEventListener('keydown', (e) => {
       omniEditing = false;
       omni.blur();
       closeSuggestions();
-      flint.send('omni:resolve', v);
+      biclutch.send('omni:resolve', v);
     }
   } else if (e.key === 'ArrowDown' && suggestions.length) {
     e.preventDefault(); sugSel = (sugSel + 1) % suggestions.length; renderSuggestions();
@@ -380,7 +428,7 @@ omni.addEventListener('keydown', (e) => {
     omniEditing = false;
     omni.value = activeInfo ? displayUrl(activeInfo.url) : '';
     omni.blur();
-    flint.send('find:stop', true); // refocuses the page
+    biclutch.send('find:stop', true); // refocuses the page
   }
 });
 
@@ -417,32 +465,32 @@ function closeFind() {
   findOpen = false;
   findbar.hidden = true;
   syncOverlay();
-  flint.send('find:stop', false);
+  biclutch.send('find:stop', false);
 }
 findInput.addEventListener('input', () => {
-  if (findInput.value) flint.send('find:start', { text: findInput.value, forward: true, first: true });
+  if (findInput.value) biclutch.send('find:start', { text: findInput.value, forward: true, first: true });
   else $('find-count').textContent = '';
 });
 findInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') flint.send('find:start', { text: findInput.value, forward: !e.shiftKey, first: false });
+  if (e.key === 'Enter') biclutch.send('find:start', { text: findInput.value, forward: !e.shiftKey, first: false });
   if (e.key === 'Escape') closeFind();
 });
-$('find-prev').addEventListener('click', () => flint.send('find:start', { text: findInput.value, forward: false, first: false }));
-$('find-next').addEventListener('click', () => flint.send('find:start', { text: findInput.value, forward: true, first: false }));
+$('find-prev').addEventListener('click', () => biclutch.send('find:start', { text: findInput.value, forward: false, first: false }));
+$('find-next').addEventListener('click', () => biclutch.send('find:start', { text: findInput.value, forward: true, first: false }));
 $('find-close').addEventListener('click', closeFind);
 
 /* ---------- shield panel ---------- */
 async function openShieldPanel() {
-  const info = await flint.invoke('shield:info');
+  const info = await biclutch.invoke('shield:info');
   closeSuggestions();
-  $('sp-host').textContent = info.host || 'Flint page';
+  $('sp-host').textContent = info.host || 'Biclutch page';
   $('sp-count').textContent = String(info.count || 0);
   const toggle = $('sp-toggle');
   const row = $('sp-toggle-row');
   toggle.checked = info.enabled && !info.siteAllowed;
   toggle.disabled = !info.enabled || !info.host;
   row.hidden = !info.host;
-  $('sp-note').textContent = !info.host ? 'Flint’s own pages never load ads or trackers.'
+  $('sp-note').textContent = !info.host ? 'Biclutch’s own pages never load ads or trackers.'
     : !info.enabled ? 'Blocking is turned off for all sites in Settings.' : '';
   $('sp-total').textContent = `${Number(info.total || 0).toLocaleString()} blocked in total`;
   const clear = $('sp-clear');
@@ -463,7 +511,7 @@ function closeShieldPanel() {
   syncOverlay();
 }
 $('sp-toggle').addEventListener('change', async () => {
-  const allowed = await flint.invoke('shield:toggle-site');
+  const allowed = await biclutch.invoke('shield:toggle-site');
   if (allowed === null) return;
   $('sp-toggle').checked = !allowed;
   $('sp-note').textContent = allowed ? 'Blocking paused on this site. Reloading…' : 'Blocking on. Reloading…';
@@ -480,35 +528,35 @@ $('sp-clear').addEventListener('click', async () => {
     return;
   }
   btn.disabled = true;
-  const site = await flint.invoke('shield:clear-site');
+  const site = await biclutch.invoke('shield:clear-site');
   btn.classList.remove('confirm');
   btn.textContent = site ? `Cleared ${site}. Reloading…` : 'Nothing to clear here';
 });
-$('sp-settings').addEventListener('click', () => { closeShieldPanel(); flint.send('settings:open'); });
+$('sp-settings').addEventListener('click', () => { closeShieldPanel(); biclutch.send('settings:open'); });
 document.addEventListener('mousedown', (e) => {
   if (!shieldPanel.hidden && !shieldPanel.contains(e.target) && !$('btn-shield').contains(e.target)) closeShieldPanel();
 });
 
 /* ---------- toolbar buttons ---------- */
-$('btn-back').addEventListener('click', () => flint.send('nav:go', 'back'));
-$('btn-fwd').addEventListener('click', () => flint.send('nav:go', 'forward'));
-$('btn-reload').addEventListener('click', () => flint.send('nav:go', activeInfo && activeInfo.loading ? 'stop' : 'reload'));
-$('btn-home').addEventListener('click', () => flint.send('nav:go', 'home'));
-$('btn-newtab').addEventListener('click', () => flint.send('tabs:new'));
-$('btn-menu').addEventListener('click', () => { closeShieldPanel(); flint.send('menu:popup'); });
-$('btn-downloads').addEventListener('click', () => flint.send('downloads:open'));
-$('btn-zoom').addEventListener('click', () => flint.send('tabs:zoom-reset'));
+$('btn-back').addEventListener('click', () => biclutch.send('nav:go', 'back'));
+$('btn-fwd').addEventListener('click', () => biclutch.send('nav:go', 'forward'));
+$('btn-reload').addEventListener('click', () => biclutch.send('nav:go', activeInfo && activeInfo.loading ? 'stop' : 'reload'));
+$('btn-home').addEventListener('click', () => biclutch.send('nav:go', 'home'));
+$('btn-newtab').addEventListener('click', () => biclutch.send('tabs:new'));
+$('btn-menu').addEventListener('click', () => { closeShieldPanel(); biclutch.send('menu:popup'); });
+$('btn-downloads').addEventListener('click', () => biclutch.send('downloads:open'));
+$('btn-zoom').addEventListener('click', () => biclutch.send('tabs:zoom-reset'));
 $('btn-star').addEventListener('click', async () => {
-  const starred = await flint.invoke('tab:star');
+  const starred = await biclutch.invoke('tab:star');
   showToast(starred ? 'Bookmark added' : 'Bookmark removed');
 });
 $('btn-shield').addEventListener('click', () => {
   if (shieldPanel.hidden) openShieldPanel();
   else closeShieldPanel();
 });
-$('win-min').addEventListener('click', () => flint.send('win:ctl', 'min'));
-$('win-max').addEventListener('click', () => flint.send('win:ctl', 'max'));
-$('win-close').addEventListener('click', () => flint.send('win:ctl', 'close'));
+$('win-min').addEventListener('click', () => biclutch.send('win:ctl', 'min'));
+$('win-max').addEventListener('click', () => biclutch.send('win:ctl', 'max'));
+$('win-close').addEventListener('click', () => biclutch.send('win:ctl', 'close'));
 
 /* ---------- toast ---------- */
 function showToast(text) {
@@ -520,33 +568,30 @@ function showToast(text) {
 }
 
 /* ---------- main -> chrome events ---------- */
-let features = {};
-flint.on('chrome:init', (init) => {
-  document.body.classList.toggle('incognito', !!init.incognito);
-  $('incog-badge').hidden = !init.incognito;
-  features = init.features || {};
-  // Grabber button exists only in editions with the media grabber.
-  $('btn-grabber').hidden = !features.mediaGrabber;
+biclutch.on('chrome:init', (init) => {
+  incognito = !!init.incognito;
+  document.body.classList.toggle('incognito', incognito);
+  $('incog-badge').hidden = !incognito;
+  renderAgent();
 });
 
-$('btn-grabber').addEventListener('click', () => flint.send('grabber:popup'));
-flint.on('grabber:badge', ({ count }) => {
-  const el = $('grab-count');
-  $('btn-grabber').classList.toggle('active', count > 0);
-  el.hidden = !count;
-  el.textContent = count > 9 ? '9+' : String(count);
-});
-flint.on('torrents:badge', () => { /* reserved for future toolbar indicator */ });
-flint.on('tabs:update', renderTabs);
-flint.on('active:update', renderActive);
-flint.on('chrome:focus-omni', () => { omniEditing = true; omni.focus(); omni.select(); });
-flint.on('chrome:blur-omni', () => { omniEditing = false; closeSuggestions(); closeShieldPanel(); renderOmniDisplay(); });
-flint.on('chrome:find-open', openFind);
-flint.on('find:result', ({ matches, active }) => {
+biclutch.on('tabs:update', renderTabs);
+biclutch.on('active:update', renderActive);
+biclutch.on('chrome:focus-omni', () => { omniEditing = true; omni.focus(); omni.select(); });
+biclutch.on('chrome:blur-omni', () => { omniEditing = false; closeSuggestions(); closeShieldPanel(); renderOmniDisplay(); });
+biclutch.on('chrome:find-open', openFind);
+biclutch.on('find:result', ({ matches, active }) => {
   $('find-count').textContent = matches ? `${active}/${matches}` : '0/0';
 });
-flint.on('downloads:badge', ({ active }) => { $('dl-dot').hidden = !active; });
-flint.on('toast', ({ text }) => showToast(text));
+biclutch.on('downloads:badge', ({ active }) => { $('dl-dot').hidden = !active; });
+biclutch.on('toast', ({ text }) => showToast(text));
+biclutch.on('agent:state', (state) => {
+  if (!state || typeof state !== 'object') return;
+  const tabs = state.tabs && typeof state.tabs === 'object' ? state.tabs : {};
+  agentState = { mode: state.mode || null, tabs };
+  renderAgentBadges();
+  renderAgent();
+});
 
 window.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;

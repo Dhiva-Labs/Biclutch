@@ -5,8 +5,8 @@
 // * Web pages: applies cosmetic ad blocking at document start — scriptlets
 //   run in the page's main world before any page script, hiding CSS goes in
 //   as a user stylesheet, and generic hiding rules follow the DOM as it grows.
-// * flint:// pages: exposes the internal-pages API. The main process also
-//   rejects every one of these calls unless the sender frame is a flint://
+// * biclutch:// pages: exposes the internal-pages API. The main process also
+//   rejects every one of these calls unless the sender frame is a biclutch://
 //   page, so ordinary sites never see the bridge.
 
 const { contextBridge, ipcRenderer, webFrame } = require('electron');
@@ -18,11 +18,12 @@ const INVOKE = new Set([
   'pages:downloads', 'pages:download-action', 'pages:downloads-clear',
   'pages:top-sites', 'pages:navigate', 'pages:reader-get',
   'pages:set-default', 'pages:clear-data', 'pages:choose-download-dir',
-  'pages:torrents', 'pages:torrent-add', 'pages:torrent-action', 'pages:stats',
+  'pages:stats',
+  'pages:agents-info', 'pages:set-mode', 'pages:agents-regenerate-token', 'pages:agents-blocked',
 ]);
 
-if (location.protocol === 'flint:') {
-  contextBridge.exposeInMainWorld('flintPages', {
+if (location.protocol === 'biclutch:') {
+  contextBridge.exposeInMainWorld('biclutchPages', {
     invoke: (channel, ...args) => (INVOKE.has(channel)
       ? ipcRenderer.invoke(channel, ...args)
       : Promise.reject(new Error('channel not allowed'))),

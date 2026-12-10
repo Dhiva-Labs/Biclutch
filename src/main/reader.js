@@ -1,7 +1,7 @@
 'use strict';
 
 // Reader mode: run Mozilla Readability inside the page, cache the extracted
-// article and show it on flint://reader. The reader page has a strict CSP so
+// article and show it on biclutch://reader. The reader page has a strict CSP so
 // article HTML cannot execute scripts.
 
 const fs = require('fs');

@@ -18,12 +18,27 @@ const SETTINGS_DEFAULTS = {
   restoreSession: true,
   homePins: [],
   sitePermissions: {},
+  // Agent mode (docs/agent-mode.md). null until the person picks on first launch.
+  mode: null, // null | 'browse' | 'agents'
+  agents: {
+    // 0 until agents mode first starts. The bridge then picks a random port,
+    // so there is no well-known port for another program to wait on.
+    port: 0,
+    token: '',
+    // Password-manager web vaults; an entry also covers its subdomains.
+    blockedHosts: [
+      '1password.com', '1password.eu', '1password.ca', 'bitwarden.com', 'bitwarden.eu',
+      'lastpass.com', 'lastpass.eu', 'dashlane.com', 'passwords.google.com', 'passwords.google',
+      'pass.proton.me', 'keepersecurity.com', 'keepersecurity.eu', 'nordpass.com',
+    ],
+  },
 };
 
 class JsonStore {
-  constructor(file, defaults) {
+  constructor(file, defaults, { fileMode } = {}) {
     this.file = file;
     this.defaults = defaults;
+    this.fileMode = fileMode; // e.g. 0o600 for files holding secrets
     this.data = this._load();
     this._timer = null;
   }
@@ -61,8 +76,9 @@ class JsonStore {
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       const tmp = this.file + '.tmp';
-      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 1));
+      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 1), this.fileMode ? { mode: this.fileMode } : undefined);
       fs.renameSync(tmp, this.file);
+      if (this.fileMode && process.platform !== 'win32') fs.chmodSync(this.file, this.fileMode);
     } catch (err) {
       console.error('[state] flush failed for', this.file, err.message);
     }
@@ -219,13 +235,13 @@ class BookmarkStore {
 function createStores(baseDir) {
   fs.mkdirSync(baseDir, { recursive: true });
   return {
-    settings: new JsonStore(path.join(baseDir, 'settings.json'), SETTINGS_DEFAULTS),
+    // Holds the agent connection token, so only the user's account may read it.
+    settings: new JsonStore(path.join(baseDir, 'settings.json'), SETTINGS_DEFAULTS, { fileMode: 0o600 }),
     history: new HistoryStore(path.join(baseDir, 'history.json')),
     bookmarks: new BookmarkStore(path.join(baseDir, 'bookmarks.json')),
     downloads: new JsonStore(path.join(baseDir, 'downloads.json'), { items: [] }),
     session: new JsonStore(path.join(baseDir, 'session.json'), { windows: [] }),
     stats: new JsonStore(path.join(baseDir, 'stats.json'), { blockedTotal: 0 }),
-    torrents: new JsonStore(path.join(baseDir, 'torrents.json'), { magnets: [] }),
   };
 }
 

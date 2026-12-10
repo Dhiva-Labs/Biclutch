@@ -12,7 +12,7 @@ const os = require('os');
 
 module.exports = async function smoke(ctx) {
   const { app } = require('electron');
-  const outDir = process.env.FLINT_SMOKE_OUT || path.join(os.tmpdir(), 'flint-smoke');
+  const outDir = process.env.BICLUTCH_SMOKE_OUT || path.join(os.tmpdir(), 'biclutch-smoke');
   fs.mkdirSync(outDir, { recursive: true });
 
   let failed = 0;
@@ -39,7 +39,7 @@ module.exports = async function smoke(ctx) {
     fs.writeFileSync(path.join(outDir, name), img.toPNG());
   };
 
-  console.log('[smoke] starting, edition:', ctx.edition.id, '— output:', outDir);
+  console.log('[smoke] starting', ctx.product.name, ctx.product.version, '— output:', outDir);
   const w = ctx.wm.create({});
   await settle(1500);
 
@@ -74,7 +74,7 @@ module.exports = async function smoke(ctx) {
   await t('cosmetic blocking hides ad elements, in iframes too', async () => {
     // uBlock exempts localhost/127.0.0.1 from element hiding, so serve the
     // test page under a public-looking (reserved .example) hostname.
-    const host = 'cosmetic.flint.example';
+    const host = 'cosmetic.biclutch.example';
     const frame = '<div id="ad_banner">ad</div><div id="ok">content</div>';
     const page = `<div id="ok">content</div><iframe src="http://${host}/frame"></iframe>
       <script>setTimeout(() => { const d = document.createElement('div'); d.className = 'sponsored-post'; d.textContent = 'ad'; document.body.appendChild(d); }, 300);</script>`;
@@ -94,7 +94,7 @@ module.exports = async function smoke(ctx) {
       const top = await tab.wc.executeJavaScript(`({
         ad: getComputedStyle(document.querySelector('.sponsored-post')).display,
         ok: getComputedStyle(document.getElementById('ok')).display,
-        bridge: typeof window.flintPages,
+        bridge: typeof window.biclutchPages,
       })`);
       if (top.ad !== 'none') throw new Error('late-added ad element still visible');
       if (top.ok === 'none') throw new Error('content element hidden');
@@ -112,7 +112,7 @@ module.exports = async function smoke(ctx) {
     // YouTube's ad_status.js check and gpt.js/analytics.js callers expect the
     // neutered resource to load; a failed request breaks pages or flags the
     // blocker.
-    const host = 'stubs.flint.example';
+    const host = 'stubs.biclutch.example';
     const page = `<script>
       window.results = {};
       const s = document.createElement('script');
@@ -147,16 +147,16 @@ module.exports = async function smoke(ctx) {
   await t('clearing one site removes its cookies and keeps other sites', async () => {
     const { clearSiteData } = require('../src/main/sitedata');
     const ses = w.tabs.active.wc.session;
-    await ses.cookies.set({ url: 'https://a.reset.flint.example/', name: 'host_only', value: '1' });
-    await ses.cookies.set({ url: 'https://reset.flint.example/', domain: '.reset.flint.example', name: 'whole_site', value: '1', secure: true });
-    await ses.cookies.set({ url: 'https://keep.flint-other.example/', name: 'keep', value: '1' });
-    const site = await clearSiteData(ses, 'https://a.reset.flint.example/watch?v=1');
-    if (site !== 'flint.example' && site !== 'reset.flint.example') throw new Error('unexpected site: ' + site);
+    await ses.cookies.set({ url: 'https://a.reset.biclutch.example/', name: 'host_only', value: '1' });
+    await ses.cookies.set({ url: 'https://reset.biclutch.example/', domain: '.reset.biclutch.example', name: 'whole_site', value: '1', secure: true });
+    await ses.cookies.set({ url: 'https://keep.biclutch-other.example/', name: 'keep', value: '1' });
+    const site = await clearSiteData(ses, 'https://a.reset.biclutch.example/watch?v=1');
+    if (site !== 'biclutch.example' && site !== 'reset.biclutch.example') throw new Error('unexpected site: ' + site);
     const left = (await ses.cookies.get({})).map((c) => c.name);
     if (left.includes('host_only') || left.includes('whole_site')) throw new Error('site cookies survived: ' + left);
     if (!left.includes('keep')) throw new Error('another site lost its cookie');
-    if (await clearSiteData(ses, 'flint://settings') !== null) throw new Error('cleared an internal page');
-    await ses.cookies.remove('https://keep.flint-other.example/', 'keep');
+    if (await clearSiteData(ses, 'biclutch://settings') !== null) throw new Error('cleared an internal page');
+    await ses.cookies.remove('https://keep.biclutch-other.example/', 'keep');
   });
 
   await t('history recorded the visit', async () => {
@@ -183,12 +183,12 @@ module.exports = async function smoke(ctx) {
   });
 
   await t('internal pages load (settings, home)', async () => {
-    const tabS = w.tabs.create('flint://settings');
+    const tabS = w.tabs.create('biclutch://settings');
     await settle(300);
     await waitLoad(tabS.wc);
     await settle(500);
     await shot('content-settings.png', tabS.wc);
-    const tabH = w.tabs.create('flint://home');
+    const tabH = w.tabs.create('biclutch://home');
     await settle(300);
     await waitLoad(tabH.wc);
     await settle(500);
@@ -238,102 +238,7 @@ module.exports = async function smoke(ctx) {
     ctx.doh.apply(app, ctx.stores.settings.get().doh);
   });
 
-  // ---- Flint Plus features ----
-  if (ctx.edition.features.mediaGrabber) {
-    await t('grabber sniffs a direct media file', async () => {
-      const media = crypto.randomBytes(200 * 1024);
-      const server = http.createServer((req, res) => {
-        if (req.url === '/clip.mp4') {
-          res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': media.length });
-          res.end(media);
-        } else {
-          res.writeHead(200, { 'Content-Type': 'text/html' });
-          res.end('<!doctype html><meta charset=utf8><body>media page<script>fetch("/clip.mp4")</script>');
-        }
-      });
-      await new Promise((r) => server.listen(0, '127.0.0.1', r));
-      const port = server.address().port;
-      const tab = w.tabs.create(`http://127.0.0.1:${port}/`);
-      await settle(400);
-      await waitLoad(tab.wc);
-      await settle(1200);
-      server.close();
-      const found = ctx.grabber.list(tab.id);
-      if (!found.some((m) => m.url.endsWith('/clip.mp4') && m.kind === 'video')) {
-        throw new Error('media not detected: ' + JSON.stringify(found));
-      }
-    });
-
-    await t('grabber refuses blocklisted streaming services', async () => {
-      const { classify } = require('../src/main/grabber');
-      if (classify('https://rr3---sn-abc.googlevideo.com/videoplayback?x=1', 'video/mp4', 5e6) !== null) {
-        throw new Error('googlevideo should be blocklisted');
-      }
-      if (classify('https://cdn.example.com/movie.mp4', 'video/mp4', 5e6) === null) {
-        throw new Error('plain direct mp4 should be grabbable');
-      }
-    });
-  } else {
-    await t('standard edition has no media grabber', async () => {
-      if (ctx.grabber) throw new Error('grabber should not exist in standard edition');
-    });
-  }
-
-  if (ctx.edition.features.torrents) {
-    await t('torrent client transfers over a loopback tracker', async () => {
-      const { Server } = require('bittorrent-tracker');
-      const WebTorrent = require('webtorrent');
-      const tracker = new Server({ udp: false, ws: false, http: true, stats: false });
-      await new Promise((r) => tracker.listen(0, '127.0.0.1', r));
-      const announce = `http://127.0.0.1:${tracker.http.address().port}/announce`;
-      const data = crypto.randomBytes(512 * 1024);
-      const leechDir = path.join(outDir, 'torrent-leech');
-      fs.mkdirSync(leechDir, { recursive: true });
-      const leech = new WebTorrent({ dht: false, lsd: false });
-
-      try {
-        await new Promise((resolve, reject) => {
-          const to = setTimeout(() => reject(new Error('transfer timed out')), 40000);
-          ctx.torrents.seed(data, { name: 'flint-selftest.bin', announce: [announce] }, (err, seeded) => {
-            if (err) { clearTimeout(to); return reject(err); }
-            leech.add(seeded.torrentFile, { path: leechDir, announce: [announce] }, (lt) => {
-              lt.on('error', (e) => { clearTimeout(to); reject(e); });
-              lt.on('done', () => {
-                clearTimeout(to);
-                try {
-                  const got = fs.readFileSync(path.join(lt.path, lt.files[0].path));
-                  if (!got.equals(data)) return reject(new Error('bytes differ after transfer'));
-                  resolve();
-                } catch (e) { reject(e); }
-              });
-            });
-          });
-        });
-      } finally {
-        await new Promise((r) => leech.destroy(r));
-        await new Promise((r) => tracker.close(r));
-      }
-    });
-
-    await t('flint://torrents page loads', async () => {
-      const tt = w.tabs.create('flint://torrents');
-      await settle(300);
-      await waitLoad(tt.wc);
-      await settle(500);
-      await shot('content-torrents.png', tt.wc);
-    });
-
-    // Close the app's own torrent client (and its uTP socket) before the process
-    // exits. Left open, app.exit() ended in a segfault on Windows (x64, arm64)
-    // and Linux arm64 even though every test above had passed.
-    await t('torrent client shuts down', async () => {
-      if (ctx.torrents.client) await new Promise((r) => ctx.torrents.destroy(r));
-    });
-  } else {
-    await t('standard edition has no torrent engine', async () => {
-      if (ctx.torrents) throw new Error('torrents should not exist in standard edition');
-    });
-  }
+  await require('./smoke-agents')(ctx, { t, w, settle, waitLoad, shot });
 
   console.log(`[smoke] done: ${passed} passed, ${failed} failed`);
   return failed ? 1 : 0;

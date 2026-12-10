@@ -1,0 +1,397 @@
+'use strict';
+
+// Smoke tests for agent mode (docs/agent-mode.md), run inside the app by
+// scripts/smoke-run.js. They drive the real MCP endpoint over HTTP against a
+// local test page, the way an outside agent would.
+
+const http = require('http');
+const net = require('net');
+const fs = require('fs');
+const path = require('path');
+
+const FORM_PAGE = `<!doctype html><meta charset="utf-8"><title>Agent test</title>
+<h1>Agent test</h1>
+<label>Your name <input id="name"></label>
+<input id="pw" type="password" aria-label="Password" value="secret-pw-123">
+<input id="card" autocomplete="cc-number" aria-label="Card number" value="4111111111111111">
+<select id="color" aria-label="Color"><option value="r">Red</option><option value="b">Blue</option></select>
+<button id="go" onclick="document.getElementById('out').textContent='Hello ' + document.getElementById('name').value">Greet</button>
+<div id="out"></div>
+<a href="/two">Next page</a>`;
+
+const PAGE_TWO = '<!doctype html><meta charset="utf-8"><title>Page two</title><p>Second page reached</p>';
+
+// Secret fields with neither type=password nor an autocomplete token.
+const SECRETS_PAGE = `<!doctype html><meta charset="utf-8"><title>Secrets</title>
+<input id="cvc" type="tel" autocomplete="off" name="stripe-card-cvc" placeholder="CVC" value="737">
+<input id="word" type="text" autocomplete="off" aria-label="Memorable word" style="-webkit-text-security:disc" value="tulip42">
+<div id="otp">${[5, 3, 9, 1, 7, 2].map((d, i) => `<input maxlength="1" inputmode="numeric" aria-label="Digit ${i + 1}"${i ? '' : ' autocomplete="one-time-code"'} value="${d}">`).join('')}</div>
+<select name="exp_month" aria-label="Expiry month"><option value="01">01</option><option value="07" selected>07</option></select>`;
+
+// /r answers with a redirect to an internal page.
+const LINKS_PAGE = `<!doctype html><meta charset="utf-8"><title>Links</title>
+<a href="/r">Redirect link</a>
+<a href="/two" target="_blank">New tab link</a>`;
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.once('error', reject);
+    s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
+  });
+}
+
+module.exports = async function agentSmoke(ctx, { t, w, settle, waitLoad, shot }) {
+  const agents = ctx.agents;
+  const settings = ctx.stores.settings;
+
+  const site = http.createServer((req, res) => {
+    if (req.url.startsWith('/r')) {
+      res.writeHead(302, { Location: 'biclutch://settings' });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    const pages = { '/two': PAGE_TWO, '/secrets': SECRETS_PAGE, '/links': LINKS_PAGE };
+    res.end(pages[req.url.split('?')[0]] || FORM_PAGE);
+  });
+  await new Promise((r) => site.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${site.address().port}`;
+
+  const mcpPort = await freePort();
+  settings.set({ mode: 'agents', agents: { port: mcpPort } });
+  await agents.applyMode();
+  const endpoint = `http://127.0.0.1:${mcpPort}/mcp`;
+  const token = () => settings.get().agents.token;
+
+  let rpcId = 0;
+  const post = (body, headers = {}) => fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...headers },
+    body: JSON.stringify(body),
+  });
+  const rpc = async (method, params) => {
+    const res = await post({ jsonrpc: '2.0', id: ++rpcId, method, params }, { Authorization: `Bearer ${token()}` });
+    const json = await res.json();
+    if (json.error) throw new Error(`${method}: ${json.error.message}`);
+    return json.result;
+  };
+  const call = async (name, args = {}) => rpc('tools/call', { name, arguments: args });
+  const text = (result) => (result.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+  const callOk = async (name, args) => {
+    const r = await call(name, args);
+    if (r.isError) throw new Error(`${name} failed: ${text(r)}`);
+    return r;
+  };
+  const refOf = (snapshotText, pattern) => {
+    const line = snapshotText.split('\n').find((l) => pattern.test(l));
+    const m = line && line.match(/\[(e\d+)\]/);
+    if (!m) throw new Error(`no element matching ${pattern} in snapshot:\n${snapshotText}`);
+    return m[1];
+  };
+
+  await t('agents: server starts in agents mode', async () => {
+    const st = agents.status();
+    if (!st.running) throw new Error('not running: ' + st.error);
+    if (!/^[0-9a-f]{64}$/.test(token())) throw new Error('token not generated');
+  });
+
+  await t('agents: settings.json is private to the user', async () => {
+    settings.flush();
+    if (process.platform === 'win32') return;
+    const mode = fs.statSync(path.join(require('electron').app.getPath('userData'), 'settings.json')).mode & 0o777;
+    if (mode !== 0o600) throw new Error('mode is ' + mode.toString(8));
+  });
+
+  await t('agents: requests without the token, from a web origin, or for another host are refused', async () => {
+    const init = { jsonrpc: '2.0', id: 1, method: 'ping' };
+    const noAuth = await post(init);
+    if (noAuth.status !== 401) throw new Error('no token: ' + noAuth.status);
+    const wrong = await post(init, { Authorization: 'Bearer ' + 'f'.repeat(64) });
+    if (wrong.status !== 401) throw new Error('wrong token: ' + wrong.status);
+    const origin = await post(init, { Authorization: `Bearer ${token()}`, Origin: 'https://evil.example' });
+    if (origin.status !== 403) throw new Error('origin: ' + origin.status);
+    const host = await new Promise((resolve) => {
+      const req = http.request({ host: '127.0.0.1', port: mcpPort, path: '/mcp', method: 'POST',
+        headers: { Host: 'evil.example', Authorization: `Bearer ${token()}`, 'Content-Type': 'application/json' } },
+      (res) => { res.resume(); resolve(res.statusCode); });
+      req.end(JSON.stringify(init));
+    });
+    if (host !== 403) throw new Error('host: ' + host);
+  });
+
+  await t('agents: MCP initialize and tools/list', async () => {
+    const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '1' } });
+    if (init.serverInfo.name !== 'biclutch') throw new Error('serverInfo: ' + JSON.stringify(init.serverInfo));
+    if (init.protocolVersion !== '2025-06-18') throw new Error('version: ' + init.protocolVersion);
+    const { tools } = await rpc('tools/list', {});
+    const names = tools.map((x) => x.name).sort().join(',');
+    const want = 'click,list_tabs,navigate,open_tab,press_key,read_page,release_tab,screenshot,scroll,select_option,snapshot,type,wait_for';
+    if (names !== want) throw new Error('tools: ' + names);
+  });
+
+  await t('agents: nothing is shared until the person hands a tab over', async () => {
+    const r = await callOk('list_tabs');
+    if (!/hand|open_tab/i.test(text(r))) throw new Error('no hint: ' + text(r));
+  });
+
+  const tab = w.tabs.create(base + '/');
+  await settle(300);
+  await waitLoad(tab.wc);
+  await settle(300);
+  const tabId = tab.id;
+
+  await t('agents: an unshared tab is refused', async () => {
+    const r = await call('snapshot', { tabId });
+    if (!r.isError || !/not shared/i.test(text(r))) throw new Error('expected refusal: ' + text(r));
+  });
+
+  await t('agents: hand the tab over', async () => {
+    if (!agents.share(tab, w)) throw new Error('share refused');
+    const state = agents.statePayload();
+    if (!state.tabs[tabId] || state.tabs[tabId].access !== 'shared') throw new Error('state: ' + JSON.stringify(state));
+    await settle(400);
+    await shot('agent-shared-tab.png', w.chromeView.webContents);
+  });
+
+  let snap = '';
+  await t('agents: snapshot lists elements and hides password and card values', async () => {
+    snap = text(await callOk('snapshot', { tabId }));
+    if (!/textbox "Your name"/.test(snap)) throw new Error('name field missing:\n' + snap);
+    if (/secret-pw-123|4111111111111111/.test(snap)) throw new Error('sensitive value leaked:\n' + snap);
+    if (!/Password.*\[hidden\]/.test(snap) || !/Card number.*\[hidden\]/.test(snap)) throw new Error('not redacted:\n' + snap);
+  });
+
+  await t('agents: type and click with trusted input', async () => {
+    await callOk('type', { tabId, ref: refOf(snap, /textbox "Your name"/), text: 'Ada' });
+    await callOk('click', { tabId, ref: refOf(snap, /button "Greet"/) });
+    const page = text(await callOk('read_page', { tabId }));
+    if (!/Hello Ada/.test(page)) throw new Error('click had no effect:\n' + page);
+    const trusted = await tab.wc.executeJavaScript('document.getElementById("name").value');
+    if (trusted !== 'Ada') throw new Error('value: ' + trusted);
+  });
+
+  await t('agents: typing into password and card fields is refused', async () => {
+    for (const pattern of [/Password/, /Card number/]) {
+      const r = await call('type', { tabId, ref: refOf(snap, pattern), text: 'x' });
+      if (!r.isError || !/for the person/.test(text(r))) throw new Error('not refused: ' + text(r));
+    }
+    const pw = await tab.wc.executeJavaScript('document.getElementById("pw").value');
+    if (pw !== 'secret-pw-123') throw new Error('password changed');
+  });
+
+  await t('agents: select an option', async () => {
+    await callOk('select_option', { tabId, ref: refOf(snap, /Color/), value: 'Blue' });
+    const v = await tab.wc.executeJavaScript('document.getElementById("color").value');
+    if (v !== 'b') throw new Error('value: ' + v);
+  });
+
+  await t('agents: screenshot returns an image', async () => {
+    const r = await callOk('screenshot', { tabId });
+    const img = (r.content || []).find((c) => c.type === 'image');
+    if (!img || img.mimeType !== 'image/jpeg' || img.data.length < 1000) throw new Error('no image');
+  });
+
+  await t('agents: refs go stale after navigation, back works', async () => {
+    const linkRef = refOf(snap, /link "Next page"/);
+    await callOk('click', { tabId, ref: linkRef });
+    await settle(500);
+    if (!tab.wc.getURL().endsWith('/two')) throw new Error('did not navigate: ' + tab.wc.getURL());
+    const stale = await call('click', { tabId, ref: linkRef });
+    if (!stale.isError || !/gone|snapshot/i.test(text(stale))) throw new Error('stale ref accepted: ' + text(stale));
+    await callOk('navigate', { tabId, action: 'back' });
+    await settle(500);
+    if (!tab.wc.getURL().endsWith('/')) throw new Error('back failed: ' + tab.wc.getURL());
+  });
+
+  await t('agents: internal pages and other schemes are refused', async () => {
+    for (const url of ['biclutch://settings', 'file:///etc/passwd', 'javascript:alert(1)']) {
+      const r = await call('navigate', { tabId, url });
+      if (!r.isError) throw new Error('accepted ' + url);
+    }
+  });
+
+  await t('agents: websites cannot navigate to internal pages', async () => {
+    const before = tab.wc.getURL();
+    await tab.wc.executeJavaScript('location.href = "biclutch://settings"; true');
+    await settle(600);
+    if (tab.wc.getURL() !== before) throw new Error('navigated to ' + tab.wc.getURL());
+  });
+
+  await t('agents: secret fields without type=password or autocomplete are hidden and refused', async () => {
+    await callOk('navigate', { tabId, url: base + '/secrets' });
+    const s = text(await callOk('snapshot', { tabId }));
+    // (The URL holds a random port, so only values are matched.)
+    if (/value="(737|07|\d)"|tulip42/.test(s)) throw new Error('secret value leaked:\n' + s);
+    for (const name of ['CVC', 'Memorable word', 'Digit 1', 'Digit 2', 'Digit 6', 'Expiry month']) {
+      const line = s.split('\n').find((l) => l.includes(`"${name}"`));
+      if (!line || !line.includes('value=[hidden]')) throw new Error(`${name} not redacted:\n${s}`);
+    }
+    for (const pattern of [/"CVC"/, /"Memorable word"/, /"Digit 3"/]) {
+      const r = await call('type', { tabId, ref: refOf(s, pattern), text: '1' });
+      if (!r.isError || !/for the person/.test(text(r))) throw new Error('type not refused: ' + text(r));
+    }
+    const sel = await call('select_option', { tabId, ref: refOf(s, /"Expiry month"/), value: '01' });
+    if (!sel.isError || !/for the person/.test(text(sel))) throw new Error('select_option not refused: ' + text(sel));
+    const values = await tab.wc.executeJavaScript('[document.getElementById("cvc").value, document.querySelector("select").value].join()');
+    if (values !== '737,07') throw new Error('values changed: ' + values);
+  });
+
+  await t('agents: redirects cannot land on internal pages (navigate, a clicked link, window.open)', async () => {
+    const internal = (url) => /^biclutch:/i.test(url || '');
+    await call('navigate', { tabId, url: base + '/r' });
+    await settle(500);
+    if (internal(tab.wc.getURL())) throw new Error('navigate followed the redirect to ' + tab.wc.getURL());
+    await callOk('navigate', { tabId, url: base + '/links' });
+    const s = text(await callOk('snapshot', { tabId }));
+    await call('click', { tabId, ref: refOf(s, /link "Redirect link"/) });
+    await settle(800);
+    if (internal(tab.wc.getURL())) throw new Error('a clicked link followed the redirect to ' + tab.wc.getURL());
+    const before = new Set(w.tabs.tabs.map((x) => x.id));
+    await tab.wc.executeJavaScript('window.open("/r"); true', true);
+    await settle(1200);
+    const opened = w.tabs.tabs.filter((x) => !before.has(x.id));
+    const landed = opened.filter((x) => internal(x.wc.getURL()));
+    for (const x of opened) w.tabs.close(x.id);
+    if (landed.length) throw new Error('window.open followed the redirect to an internal page');
+  });
+
+  await t('agents: a target=_blank link the agent clicks opens behind, for the agent', async () => {
+    await callOk('navigate', { tabId, url: base + '/links' });
+    const s = text(await callOk('snapshot', { tabId }));
+    const activeBefore = w.tabs.activeId;
+    const since = Date.now();
+    await callOk('click', { tabId, ref: refOf(s, /link "New tab link"/) });
+    await settle(800);
+    const opened = agents.openedFrom(tabId, since);
+    try {
+      if (opened.length !== 1) throw new Error('opened: ' + JSON.stringify(opened));
+      if (w.tabs.activeId !== activeBefore) throw new Error('the new tab took over the person\'s view');
+      const found = agents.findTab(opened[0]);
+      if (!found || agents.accessOf(found.tab, found.win) !== 'agent') throw new Error('new tab is not the agent\'s');
+      const list = text(await callOk('list_tabs'));
+      if (!list.includes(`tabId ${opened[0]} `)) throw new Error('not in list_tabs:\n' + list);
+    } finally {
+      for (const id of opened) { const f = agents.findTab(id); if (f) f.win.tabs.close(id); }
+    }
+  });
+
+  await t('agents: take back ends access immediately', async () => {
+    agents.takeBack(tab, 'person');
+    const r = await call('snapshot', { tabId });
+    if (!r.isError) throw new Error('still accessible after take back');
+    if (agents.statePayload().tabs[tabId]) throw new Error('still in state');
+  });
+
+  await t('agents: a tab opened with open_tab works in the background', async () => {
+    const opened = text(await callOk('open_tab', { url: base + '/' }));
+    const m = opened.match(/tabId (\d+)/);
+    if (!m) throw new Error('no tab id: ' + opened);
+    const newId = Number(m[1]);
+    const found = agents.findTab(newId);
+    if (!found) throw new Error('tab not found');
+    try {
+      await waitLoad(found.tab.wc);
+      await settle(300);
+      if (found.win.tabs.activeId === newId) throw new Error('opened in the foreground');
+      const s = text(await callOk('snapshot', { tabId: newId }));
+      await callOk('type', { tabId: newId, ref: refOf(s, /textbox "Your name"/), text: 'Bo' });
+      await callOk('click', { tabId: newId, ref: refOf(s, /button "Greet"/) });
+      const page = text(await callOk('read_page', { tabId: newId }));
+      if (!/Hello Bo/.test(page)) throw new Error('click had no effect:\n' + page);
+      if (found.win.tabs.activeId === newId) throw new Error('the agent pulled the tab to the front');
+      const shotRes = await call('screenshot', { tabId: newId });
+      if (!shotRes.isError || !/background/.test(text(shotRes))) throw new Error('background screenshot should be refused with a reason: ' + text(shotRes));
+    } finally {
+      await call('release_tab', { tabId: newId });
+      found.win.tabs.close(newId);
+    }
+  });
+
+  await t('agents: open_tab and release_tab', async () => {
+    const opened = text(await callOk('open_tab', { url: base + '/two' }));
+    const m = opened.match(/\d+/);
+    if (!m) throw new Error('no tab id: ' + opened);
+    const newId = Number(m[0]);
+    const found = agents.findTab(newId);
+    if (!found || agents.accessOf(found.tab, found.win) !== 'agent') throw new Error('not agent-owned');
+    await waitLoad(found.tab.wc);
+    await callOk('release_tab', { tabId: newId });
+    if (agents.access.has(newId)) throw new Error('not released');
+    found.win.tabs.close(newId);
+  });
+
+  await t('agents: blocked hosts are refused', async () => {
+    const saved = agents.blockedHosts();
+    agents.setBlockedHosts(['127.0.0.1']);
+    const r = await call('open_tab', { url: base + '/' });
+    agents.setBlockedHosts(saved);
+    if (!r.isError || !/blocked/i.test(text(r))) throw new Error('not refused: ' + text(r));
+  });
+
+  await t('agents: private windows cannot be handed over', async () => {
+    const pw = ctx.wm.create({ incognito: true, urls: [base + '/'] });
+    await settle(300);
+    await waitLoad(pw.tabs.active.wc);
+    const ok = agents.share(pw.tabs.active, pw);
+    pw.win.close();
+    if (ok) throw new Error('private tab was shared');
+  });
+
+  await t('agents: welcome page renders', async () => {
+    const wt = w.tabs.create('biclutch://welcome');
+    await settle(300);
+    await waitLoad(wt.wc);
+    await settle(600);
+    const hasCards = await wt.wc.executeJavaScript('document.body.innerText.includes("Just browse") && document.body.innerText.includes("Browse with agents")');
+    await shot('agent-welcome.png', wt.wc);
+    if (!hasCards) throw new Error('welcome choices missing');
+  });
+
+  await t('agents: settings shows the Agents section', async () => {
+    const st = w.tabs.create('biclutch://settings');
+    await settle(300);
+    await waitLoad(st.wc);
+    await settle(800);
+    const has = await st.wc.executeJavaScript('document.body.innerText.includes("Agents")');
+    await shot('agent-settings.png', st.wc);
+    if (!has) throw new Error('Agents section missing');
+  });
+
+  await t('agents: "Just browse" stops the server', async () => {
+    settings.set({ mode: 'browse' });
+    await agents.applyMode();
+    if (agents.status().running) throw new Error('still running');
+    let refused = false;
+    try { await post({ jsonrpc: '2.0', id: 1, method: 'ping' }, { Authorization: `Bearer ${token()}` }); } catch { refused = true; }
+    if (!refused) throw new Error('port still answering');
+  });
+
+  await t('agents: a busy port gets a new port and a new token', async () => {
+    const squatter = net.createServer((socket) => socket.destroy());
+    await new Promise((resolve, reject) => { squatter.once('error', reject); squatter.listen(mcpPort, '127.0.0.1', resolve); });
+    const oldToken = token();
+    const pingWith = (url, tok) => fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: `Bearer ${tok}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    }).then((res) => res.status);
+    try {
+      settings.set({ mode: 'agents' });
+      await agents.applyMode();
+      const st = agents.status();
+      if (!st.running) throw new Error('not running: ' + st.error);
+      if (st.port === mcpPort) throw new Error('still on the busy port');
+      if (token() === oldToken) throw new Error('the token that may have leaked is still valid');
+      if (!st.notice.includes(String(mcpPort))) throw new Error('no notice: ' + st.notice);
+      if (await pingWith(st.url, token()) !== 200) throw new Error('new token refused');
+      if (await pingWith(st.url, oldToken) !== 401) throw new Error('old token accepted');
+    } finally {
+      settings.set({ mode: 'browse' });
+      await agents.applyMode();
+      await new Promise((resolve) => squatter.close(resolve));
+    }
+  });
+
+  site.close();
+};

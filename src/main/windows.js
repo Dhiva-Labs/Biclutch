@@ -1,12 +1,15 @@
 'use strict';
 
-// Window management: each FlintWindow is a frameless BaseWindow holding a
+// Window management: each AppWindow is a frameless BaseWindow holding a
 // chrome WebContentsView (tab strip + toolbar, drawn by src/ui) stacked above
 // per-tab WebContentsViews.
 
 const path = require('path');
 const { BaseWindow, WebContentsView, session, nativeTheme } = require('electron');
 const { TabManager, TOP_CHROME } = require('./tabs');
+
+// Height of the violet "your agent can use this tab" bar under the toolbar.
+const AGENT_BAR = 30;
 const pages = require('./pages');
 
 const CHROME_PRELOAD = path.join(__dirname, '..', 'ui', 'preload-chrome.js');
@@ -14,7 +17,7 @@ const CHROME_HTML = path.join(__dirname, '..', 'ui', 'chrome.html');
 
 let nextWindowId = 1;
 
-class FlintWindow {
+class AppWindow {
   constructor(appCtx, { incognito = false } = {}) {
     this.appCtx = appCtx;
     this.incognito = incognito;
@@ -38,7 +41,7 @@ class FlintWindow {
       show: false,
       backgroundColor: incognito ? '#241a30' : (dark ? '#1b1d22' : '#eceff3'),
       icon: appCtx.iconPath,
-      title: incognito ? 'Flint Browser (Private)' : 'Flint Browser',
+      title: incognito ? 'Biclutch (Private)' : 'Biclutch',
     });
 
     this.chromeView = new WebContentsView({
@@ -57,11 +60,11 @@ class FlintWindow {
         incognito: this.incognito,
         dark: appCtx.darkTheme(),
         maximized: this.win.isMaximized(),
-        edition: appCtx.edition.id,
-        features: appCtx.edition.features,
+        productName: appCtx.product.name,
       });
       this.tabs.sync();
       this.sendChrome('downloads:badge', appCtx.dl.summary());
+      if (appCtx.agents) this.sendChrome('agent:state', appCtx.agents.statePayload());
     });
 
     this.tabs = new TabManager(this);
@@ -84,7 +87,17 @@ class FlintWindow {
   }
 
   get chromeHeight() {
-    return this.htmlFullscreen ? 0 : TOP_CHROME;
+    if (this.htmlFullscreen) return 0;
+    const active = this.tabs && this.tabs.active;
+    const agents = this.appCtx.agents;
+    return TOP_CHROME + (active && agents && agents.accessOf(active, this) ? AGENT_BAR : 0);
+  }
+
+  /** Where a tab's page goes: the content area under the chrome. */
+  tabBounds() {
+    const { width, height } = this.win.getContentBounds();
+    const ch = this.chromeHeight;
+    return { x: 0, y: ch, width, height: Math.max(0, height - ch) };
   }
 
   layout() {
@@ -93,9 +106,7 @@ class FlintWindow {
     const chromeTotal = ch === 0 ? 0 : ch + this.overlayHeight;
     this.chromeView.setBounds({ x: 0, y: 0, width, height: Math.min(height, chromeTotal) });
     const active = this.tabs.active;
-    if (active) {
-      active.view.setBounds({ x: 0, y: ch, width, height: height - ch });
-    }
+    if (active) active.view.setBounds(this.tabBounds());
   }
 
   keepChromeOnTop() {
@@ -136,9 +147,9 @@ class WindowManager {
   }
 
   create({ incognito = false, urls = [], activeIndex = 0 } = {}) {
-    const fwin = new FlintWindow(this.appCtx, { incognito });
+    const fwin = new AppWindow(this.appCtx, { incognito });
     this.windows.push(fwin);
-    const list = urls.length ? urls : ['flint://home'];
+    const list = urls.length ? urls : ['biclutch://home'];
     const history = this.appCtx.stores.history;
     list.forEach((u, i) => fwin.tabs.create(u, {
       background: i !== activeIndex,
@@ -185,14 +196,19 @@ class WindowManager {
     this.appCtx.stores.session.replace({ windows: wins });
   }
 
-  restore() {
+  /** True when restore() would bring back tabs from session.json. */
+  hasSavedSession() {
     const saved = this.appCtx.stores.session.get().windows || [];
-    if (this.appCtx.stores.settings.get().restoreSession && saved.length) {
-      for (const w of saved) this.create({ urls: w.tabs, activeIndex: w.active || 0 });
+    return !!this.appCtx.stores.settings.get().restoreSession && saved.length > 0;
+  }
+
+  restore() {
+    if (this.hasSavedSession()) {
+      for (const w of this.appCtx.stores.session.get().windows) this.create({ urls: w.tabs, activeIndex: w.active || 0 });
     } else {
       this.create({});
     }
   }
 }
 
-module.exports = { FlintWindow, WindowManager, TOP_CHROME, pagesModule: pages };
+module.exports = { AppWindow, WindowManager, TOP_CHROME, AGENT_BAR, pagesModule: pages };

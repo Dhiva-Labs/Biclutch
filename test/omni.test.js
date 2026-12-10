@@ -47,10 +47,10 @@ test('explicit https url passes through', () => {
   assert.ok(!r.httpsFallback);
 });
 
-test('flint pages resolve internally', () => {
-  assert.equal(resolveOmniInput('flint://settings', 'ddg').url, 'flint://settings');
-  assert.equal(resolveOmniInput('flint:settings', 'ddg').url, 'flint://settings');
-  assert.equal(resolveOmniInput('flint://settings', 'ddg').kind, 'internal');
+test('internal pages resolve internally', () => {
+  assert.equal(resolveOmniInput('biclutch://settings', 'ddg').url, 'biclutch://settings');
+  assert.equal(resolveOmniInput('biclutch:settings', 'ddg').url, 'biclutch://settings');
+  assert.equal(resolveOmniInput('biclutch://settings', 'ddg').kind, 'internal');
 });
 
 test('question-like input is a search', () => {
