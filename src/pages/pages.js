@@ -161,6 +161,7 @@ if (page === 'welcome') {
     }, () => { });
   });
   $('start-browsing').addEventListener('click', () => go('biclutch://home'));
+  $('w-connect-apps').addEventListener('click', () => go('biclutch://connect'));
 }
 
 /* ================= assistant panel ================= */
@@ -760,6 +761,25 @@ if (page === 'settings') {
 
   $('agentActivity').addEventListener('click', () => go('biclutch://activity'));
 
+  /* AI apps (biclutch://connect) */
+  // How many apps have Biclutch added. Shown whatever the mode, since apps
+  // can be set up before agents are turned on; a failed read leaves a hint.
+  async function refreshApps() {
+    const sub = $('agentApps');
+    try {
+      const list = await call('pages:clients-list');
+      if (!Array.isArray(list)) throw new Error('unexpected answer');
+      const on = list.filter((c) => c && typeof c === 'object' && c.connected === true);
+      sub.textContent = `${on.length} connected`;
+      sub.title = on.map((c) => String(c.name || c.id || '')).filter(Boolean).join(', ');
+    } catch {
+      sub.textContent = 'Add Biclutch to Claude Code, Cursor, VS Code and more';
+      sub.title = '';
+    }
+  }
+  refreshApps();
+  $('agentAppsOpen').addEventListener('click', () => go('biclutch://connect'));
+
   /* Claude Desktop */
   let desktop = null;
 
@@ -839,6 +859,39 @@ if (page === 'settings') {
       sel.disabled = false;
     }
   });
+
+  // The toolbar switch, Ctrl+Shift+M and the menus change the mode too, so
+  // the Agents section follows it while the page is open.
+  let modeSyncing = false;
+  async function syncMode() {
+    const sel = $('agentMode');
+    if (document.hidden || sel.disabled || modeSyncing) return;
+    modeSyncing = true;
+    try {
+      const b = await call('pages:boot');
+      const mode = b && b.settings ? b.settings.mode : undefined;
+      const known = mode === 'agents' || mode === 'browse' ? mode : null;
+      if (mode === undefined || known === agentMode || sel.disabled) return;
+      const info = await call('pages:agents-info').catch(() => null);
+      if (sel.disabled) return; // changed here meanwhile; that change decides
+      blocked = hostsFrom(info, blocked);
+      renderAgents(modeOf(info, mode), info);
+    } catch { /* keep what is shown */ } finally {
+      modeSyncing = false;
+    }
+  }
+  let appsAt = Date.now();
+  const recheck = () => {
+    syncMode();
+    // Counting can run the apps' own commands, so not on every focus.
+    if (Date.now() - appsAt < 2000) return;
+    appsAt = Date.now();
+    refreshApps();
+  };
+  const modeTimer = setInterval(syncMode, 3000);
+  window.addEventListener('beforeunload', () => clearInterval(modeTimer));
+  window.addEventListener('focus', recheck);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) recheck(); });
 
   $('agentTokenRegen').addEventListener('click', async () => {
     const btn = $('agentTokenRegen');

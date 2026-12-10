@@ -16,7 +16,34 @@ implement it. The built-in assistant and the stdio connection are in
 | `'browse'` | Just browse. The agent bridge is stopped and nothing listens on any port. No agent UI is shown. |
 | `'agents'` | Browse with agents. The MCP server runs on `127.0.0.1`, and the hand-off button and banner are shown. |
 
-The user picks the mode on the welcome page and can change it in Settings.
+The user picks the mode on the welcome page and can change it any time with
+the toolbar switch, Ctrl+Shift+M (Cmd+Shift+M on macOS), the menus or Settings.
+
+## Mode switch
+
+- **Toolbar switch** (`#mode-switch`, two halves "Browse" and "Agents", the
+  active one highlighted, Agents in violet): at the start of the right-side
+  toolbar buttons in normal windows, hidden in private windows. It shows
+  `agent:state.mode`.
+- **Ctrl+Shift+M / Cmd+Shift+M** switches to the other mode. The application
+  menu ("Agents") and the hamburger menu have two radio items, "Just browse" and
+  "Browse with agents" (the shortcut sits on the one not checked), and
+  "Connect AI apps…", which opens `biclutch://connect`. The application menu is
+  rebuilt after every mode change, wherever it came from.
+- The chrome sends `mode:set` (`'browse' | 'agents'`). Main checks the value,
+  saves `settings.mode`, awaits `applyMode()`, and the usual `agent:state`
+  broadcast carries the new mode. The menus and the shortcut go through the
+  same function (`ctx.setMode(mode, win)` in `ipc.js`).
+- Switching to Just browse takes back every handed-over tab and stops the
+  background engine, as `applyMode()` always has, and shows the toast
+  "Agents are off. Biclutch is in Just browse mode." Switching to agents shows
+  "Agents are on." (or why the connection could not start).
+- The first time agents are turned on this way while no AI app is connected
+  (`pages:clients-list` shows none connected), `biclutch://connect` opens in a
+  new tab of that window. `settings.agents.connectHubShown` remembers that it
+  was shown; it is never opened again by the switch.
+- `pages:set-mode` (welcome page, Settings) still sets the mode without a toast
+  or the connect hub: the welcome page has its own "Connect your AI apps" button.
 
 ## Settings (`src/main/state.js` defaults)
 
@@ -28,6 +55,8 @@ agents: {
   blockedHosts: [       // agents can never act on these hosts (an entry covers its subdomains)
     '1password.com', 'bitwarden.com', 'lastpass.com', 'dashlane.com', 'passwords.google.com', /* ... */
   ],
+  // connectHubShown: true once the mode switch has opened biclutch://connect
+  // by itself (not in the defaults: absent means it hasn't).
 },
 ```
 
@@ -207,7 +236,9 @@ class AgentBridge {
 - `token`, `blockedHosts`;
 - `stdio`: `{ command, args }`, the command that runs the stdio bridge;
 - `claudeCodeStdioCommand`: `claude mcp add biclutch -- "<command>" <args...>`.
-  No token on the command line, so this is the one to recommend first;
+  No token on the command line, so this is the one to recommend first. Without
+  `--scope` Claude Code adds it for the current folder only; the connect hub
+  and the README use `--scope user`;
 - `claudeCodeCommand`: the HTTP form, with the token in a header;
 - `mcpJson`: generic HTTP MCP client config;
 - `desktopJson`: `{ "mcpServers": { "biclutch": { "command", "args" } } }` for stdio clients.
@@ -308,12 +339,14 @@ Annotations: `readOnlyHint` on `list_tabs`, `snapshot`, `read_page`,
 - **Hand-off button** (`#btn-agent`, toolbar, shown only in agents mode).
   Click: shares the active tab, or takes it back if already shared.
 - **Tab badge**: shared and agent tabs show a small violet ring. A busy tab pulses.
+- **Mode switch** (`#mode-switch`), see "Mode switch" above.
 - **Agent bar** (`#agentbar`, 30 px, under the toolbar, only when the
   active tab is accessible): `Your agent can use this tab · <last action>` and a
   **Take back** button. The window adds 30 px to the chrome height while it shows.
 
 IPC (chrome to main): `agent:toggle-share` (no args, active tab),
-`agent:take-back` (tabId). Main to chrome: `agent:state` (above).
+`agent:take-back` (tabId), `mode:set` (`'browse' | 'agents'`). Main to chrome:
+`agent:state` (above), `toast`.
 
 ## Internal pages
 
@@ -333,17 +366,87 @@ Page IPC:
 - `pages:agents-desktop-status`, `pages:agents-desktop-install` and
   `pages:agents-desktop-remove` return `{ supported, path, exists, installed, command, args }`.
   The page asks the person to confirm before installing.
+- `pages:clients-list`, `pages:clients-connect` (id) and `pages:clients-disconnect` (id),
+  see "Connect hub" below.
+
+## Connect hub (`biclutch://connect`, `src/main/agent/clients.js`)
+
+"Connect your AI apps": one row per app with its name, where it connects, its
+status (Not installed, Ready to connect, Connected, or an error) and a Connect
+or Disconnect button, which asks first. Settings > Agents shows "N connected"
+with an Open button, and the welcome page links to it.
+
+Every app gets the stdio bridge command (`stdioCommand()`, see
+`docs/assistant.md`) as a server named `biclutch`: never the HTTP endpoint,
+never the token.
+
+- `pages:clients-list` returns `[{ id, name, installed, connected, detail, method: 'cli' | 'file', needsRestart, error }]`.
+  `detail` is where it connects (the command and/or the file). `connected` means
+  the app's file has a `biclutch` entry with this install's command that the
+  app has not turned off. Otherwise `error` says why and Connect fixes it:
+  "Set up for another copy of Biclutch" (Connect replaces the entry), "Turned
+  off in <app>" (Codex `enabled = false`, Zed `"enabled": false`, Antigravity
+  and Windsurf `"disabled": true`; Connect drops the switch), or, for Claude
+  Code, "Added for one folder only" (an entry under `projects[<folder>].mcpServers`
+  of `~/.claude.json`, from `claude mcp add` without `--scope`; Connect adds
+  the user-scope entry and leaves the folder's own entry alone).
+- `pages:clients-connect` (id) and `pages:clients-disconnect` (id) return the same
+  list, or throw a short message. Changes run one at a time.
+- Status is always read from the app's own config file; listing starts no
+  program. `installed` means the app's program is on PATH (or in a usual
+  folder such as `~/.local/bin` or nvm's) or its config folder exists.
+- Connect and Disconnect use the app's own command when it has one Biclutch can
+  run (`execFile`, no shell, fixed arguments, a 30 s timeout; on Windows only an
+  `.exe`), and otherwise edit the file. If the command fails, the file is
+  edited instead. Its output reaches the page only as one short error line.
+- A file that does not parse is never written and the app's command is not
+  run on it. An existing file is copied to `<file>.bak` first (also before an
+  app's command changes it). When Biclutch edits the file itself, it writes it
+  atomically and every other entry, key, comment and byte stays as it was;
+  files with comments (JSONC) are edited in place, and an edit that would lose
+  comments is refused. An app's own command writes the file its own way:
+  `code --add-mcp`, for one, reformats `mcp.json` (tabs, `"type": "stdio"`
+  filled in on other servers, `"inputs": []` added), so it is used only for a
+  file without comments, and `.bak` keeps the original.
+
+| id | name | how | file (Linux; macOS and Windows in `clients.js`) | entry |
+|---|---|---|---|---|
+| `claude-code` | Claude Code | `claude mcp add --scope user biclutch -- <cmd> <args>` / `claude mcp remove --scope user biclutch` | `~/.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json`), `mcpServers` | `{ type: 'stdio', command, args, env: {} }` |
+| `claude-desktop` | Claude Desktop | file | `~/.config/Claude/claude_desktop_config.json`, `mcpServers` | `{ command, args }` |
+| `codex` | Codex (CLI and IDE) | `codex mcp add biclutch -- <cmd> <args>` / `codex mcp remove biclutch` | `~/.codex/config.toml` (`$CODEX_HOME`), `[mcp_servers.biclutch]` | `command`, `args` |
+| `cursor` | Cursor | file | `~/.cursor/mcp.json`, `mcpServers` | `{ type: 'stdio', command, args }` |
+| `vscode` | VS Code | `code --add-mcp '{"name":"biclutch",...}'` when the file has no comments; remove by file | `~/.config/Code/User/mcp.json`, `servers` | `{ type: 'stdio', command, args }` |
+| `windsurf` | Windsurf | file | `~/.codeium/windsurf/mcp_config.json`, `mcpServers` | `{ command, args }` |
+| `gemini-cli` | Gemini CLI | `gemini mcp add --scope user biclutch <cmd> -- <args>` / `gemini mcp remove --scope user biclutch` | `~/.gemini/settings.json`, `mcpServers` | `{ command, args }` |
+| `antigravity` | Google Antigravity | file | `~/.gemini/antigravity/mcp_config.json`, `mcpServers` | `{ command, args }` |
+| `zed` | Zed | file | `~/.config/zed/settings.json`, `context_servers` | `{ command, args }` |
+
+Codex's TOML is edited by line: a new `[mcp_servers.biclutch]` table goes at
+the end of the file; an existing one has only its `command` and `args` lines
+changed (HTTP keys such as `url` go), and Disconnect removes it with its
+sub-tables. biclutch set up through dotted keys or an inline table is left for
+the person to change. A snap has its own home folder, so no app is offered there.
+
+Windsurf counts as installed when the `windsurf` program, `~/.codeium/windsurf`
+or (macOS) `Windsurf.app` is there; not for `surf`, an unrelated browser.
+Devin Desktop, Windsurf's new name, is not one of the apps: its current docs
+list only `~/.config/devin/mcp_config.json` (`%AppData%\devin` on Windows),
+while older Windsurf docs list both that file and `~/.codeium/windsurf/mcp_config.json`,
+so it is set up by hand.
 
 ## Connecting an agent
 
-Biclutch must be running with "Browse with agents" on. Copy the real values
-from Settings; `<port>` is this install's own port.
+Biclutch must be running with "Browse with agents" on. The connect hub
+(`biclutch://connect`) adds Biclutch to the apps above with one click. By
+hand, copy the real values from Settings; `<port>` is this install's own port.
 
 Claude Code, through the stdio bridge (recommended: the token stays out of the
-command line and Claude Code's config):
+command line and Claude Code's config). `--scope user` makes it work in every
+folder, as the connect hub sets it up; the command Settings shows leaves it
+out, which adds it for the current folder only:
 
 ```bash
-claude mcp add biclutch -- "<command>" <args...>
+claude mcp add --scope user biclutch -- "<command>" <args...>
 ```
 
 `<command>` and `<args...>` come from Settings: `--mcp-stdio`, after the app

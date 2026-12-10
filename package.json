@@ -29,6 +29,7 @@
       "scripts/smoke-tabstrip.js",
       "scripts/smoke-agents.js",
       "scripts/smoke-assistant.js",
+      "scripts/smoke-clients.js",
       "package.json",
       "build/adblock-engine.bin",
       "build/icon.png",

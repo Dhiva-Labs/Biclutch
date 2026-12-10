@@ -548,7 +548,7 @@ module.exports = async function assistantSmoke(ctx, { t, w, settle, waitLoad, sh
         const after = JSON.parse(fs.readFileSync(configPath, 'utf8'));
         if (after.mcpServers && after.mcpServers.biclutch) throw new Error('entry left: ' + JSON.stringify(after));
         const info = agents.connectionInfo();
-        if (!info.claudeCodeStdioCommand.startsWith('claude mcp add biclutch -- "') || info.claudeCodeStdioCommand.includes(info.token)) {
+        if (!info.claudeCodeStdioCommand.startsWith('claude mcp add --scope user biclutch -- "') || info.claudeCodeStdioCommand.includes(info.token)) {
           throw new Error('stdio command: ' + info.claudeCodeStdioCommand);
         }
         if (!JSON.parse(info.desktopJson).mcpServers.biclutch.args.includes('--mcp-stdio')) throw new Error('desktopJson: ' + info.desktopJson);

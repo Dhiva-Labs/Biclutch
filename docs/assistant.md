@@ -287,7 +287,7 @@ closes it.
 
 - `pages:agents-info` returns `connectionInfo()`, which also has `notice` (may be empty),
   `stdio: { command, args }`, `claudeCodeStdioCommand`
-  (`claude mcp add biclutch -- "<command>" <args...>`, recommended first because it has no
+  (`claude mcp add --scope user biclutch -- "<command>" <args...>`, recommended first because it has no
   token on the command line) and `desktopJson`
   (`{ "mcpServers": { "biclutch": { "command", "args" } } }`).
 - `pages:agents-desktop-status`, `pages:agents-desktop-install` and `pages:agents-desktop-remove`

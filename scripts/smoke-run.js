@@ -9,11 +9,55 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { ENV_VARS } = require('../src/main/agent/clients');
+
+const smokeOut = () => process.env.BICLUTCH_SMOKE_OUT || path.join(os.tmpdir(), 'biclutch-smoke');
+
+/**
+ * Points everything that locates other apps' settings and programs (the
+ * connect hub's ENV_VARS, Claude Desktop's config) into `<out>/home` and an
+ * empty `<out>/bin` for the whole run: Settings > Agents and the connect hub
+ * read those apps' config files as soon as they open. Returns a function
+ * that puts the environment back.
+ */
+function isolateAppConfigs(outDir) {
+  const names = [...new Set([...ENV_VARS, 'BICLUTCH_CLAUDE_DESKTOP_CONFIG'])];
+  const saved = {};
+  for (const name of names) saved[name] = process.env[name];
+  const home = path.join(outDir, 'home');
+  const bin = path.join(outDir, 'bin');
+  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(bin, { recursive: true, force: true });
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(bin, { recursive: true });
+  for (const name of names) delete process.env[name];
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  process.env.XDG_CONFIG_HOME = path.join(home, '.config');
+  process.env.APPDATA = path.join(home, 'AppData', 'Roaming');
+  process.env.LOCALAPPDATA = path.join(home, 'AppData', 'Local');
+  process.env.PATH = bin;
+  return () => {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+}
 
 module.exports = async function smoke(ctx) {
-  const { app } = require('electron');
-  const outDir = process.env.BICLUTCH_SMOKE_OUT || path.join(os.tmpdir(), 'biclutch-smoke');
+  const outDir = smokeOut();
   fs.mkdirSync(outDir, { recursive: true });
+  const restoreEnv = isolateAppConfigs(outDir);
+  try {
+    return await runSmoke(ctx, outDir);
+  } finally {
+    restoreEnv();
+  }
+};
+
+async function runSmoke(ctx, outDir) {
+  const { app } = require('electron');
 
   let failed = 0;
   let passed = 0;
@@ -182,6 +226,18 @@ module.exports = async function smoke(ctx) {
     await shot('chrome-1.png', w.chromeView.webContents);
   });
 
+  await t('other apps\' settings are looked for only inside the smoke home', async () => {
+    const home = path.join(outDir, 'home');
+    const inside = (file) => typeof file === 'string' && file.startsWith(home + path.sep);
+    for (const c of ctx.clients.clients) {
+      if (!inside(c.configPath())) throw new Error(`${c.id} reads ${c.configPath()}`);
+    }
+    const desktop = ctx.agents.desktopConfigPath();
+    if (!inside(desktop)) throw new Error('Claude Desktop config: ' + desktop);
+    const connected = ctx.clients.list().filter((c) => c.connected || c.error);
+    if (connected.length) throw new Error('apps set up in an empty home: ' + JSON.stringify(connected));
+  });
+
   await t('internal pages load (settings, home)', async () => {
     const tabS = w.tabs.create('biclutch://settings');
     await settle(300);
@@ -246,7 +302,9 @@ module.exports = async function smoke(ctx) {
   if (fs.existsSync(path.join(__dirname, 'smoke-background.js'))) {
     await require('./smoke-background')(ctx, { t, w, settle, waitLoad, shot });
   }
+  // The connect hub and the mode switch, with HOME and PATH in the output folder.
+  await require('./smoke-clients')(ctx, { t, w, settle, waitLoad, shot });
 
   console.log(`[smoke] done: ${passed} passed, ${failed} failed`);
   return failed ? 1 : 0;
-};
+}

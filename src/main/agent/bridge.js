@@ -302,7 +302,7 @@ class AgentBridge {
       }, null, 2) : '',
       stdio,
       claudeCodeStdioCommand: stdio.command
-        ? `claude mcp add biclutch -- ${[shellWord(stdio.command, true), ...stdio.args.map((a) => shellWord(a))].join(' ')}`
+        ? `claude mcp add --scope user biclutch -- ${[shellWord(stdio.command, true), ...stdio.args.map((a) => shellWord(a))].join(' ')}`
         : '',
       desktopJson: stdio.command
         ? JSON.stringify({ mcpServers: { biclutch: { command: stdio.command, args: stdio.args } } }, null, 2)

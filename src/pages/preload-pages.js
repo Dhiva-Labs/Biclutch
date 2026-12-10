@@ -23,6 +23,8 @@ const INVOKE = new Set([
   'pages:agents-desktop-status', 'pages:agents-desktop-install', 'pages:agents-desktop-remove',
   'pages:agents-confirm-risky', 'pages:agent-activity',
   'pages:agent-background', 'pages:agent-background-stop',
+  // AI apps (biclutch://connect, and the count in Settings)
+  'pages:clients-list', 'pages:clients-connect', 'pages:clients-disconnect',
   // assistant panel (biclutch://panel)
   'pages:assistant-state', 'pages:assistant-send', 'pages:assistant-stop', 'pages:assistant-reset',
   'pages:assistant-handoff', 'pages:assistant-open-settings',

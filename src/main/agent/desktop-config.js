@@ -1,9 +1,16 @@
 'use strict';
 
-// Claude Desktop's MCP config (claude_desktop_config.json). "Connect Claude
-// Desktop" adds a `biclutch` stdio server to it that runs `--mcp-stdio`.
-// Plain Node, no Electron, so it is unit-tested directly. The contract is the
-// "Claude Desktop config" section of docs/assistant.md.
+// MCP client config files in JSON (and JSON with comments). "Connect Claude
+// Desktop" adds a `biclutch` stdio server to claude_desktop_config.json that
+// runs `--mcp-stdio`; the connect hub (clients.js) uses the same editor for
+// the other apps' files. Plain Node, no Electron, so it is unit-tested
+// directly. The contract is the "Claude Desktop config" section of
+// docs/assistant.md.
+//
+// Every edit changes one member of one top-level object (mcpServers,
+// servers, context_servers) and leaves every other byte of the file as it
+// was. An existing file is copied to `<file>.bak` first and replaced
+// atomically. A file that does not parse is never written.
 
 const fs = require('fs');
 const os = require('os');
@@ -13,11 +20,27 @@ const util = require('util');
 
 const FILE_NAME = 'claude_desktop_config.json';
 const ENTRY_NAME = 'biclutch';
-const INVALID_JSON = "Claude Desktop's config file isn't valid JSON; fix it first.";
-const SERVERS_NOT_OBJECT = "Claude Desktop's config file has an mcpServers value that isn't an object; fix it first.";
+const CONTAINER = 'mcpServers';
+const DESKTOP_LABEL = 'Claude Desktop';
 // Other servers' entries often carry API keys in `env`, so new files are private.
 const NEW_FILE_MODE = 0o600;
 const NEW_DIR_MODE = 0o700;
+
+function invalidJsonMessage(label) {
+  return `${label}'s config file isn't valid JSON; fix it first.`;
+}
+
+function notObjectMessage(label, container) {
+  const article = container === 'mcpServers' ? 'an' : 'a';
+  return `${label}'s config file has ${article} ${container} value that isn't an object; fix it first.`;
+}
+
+function commentsMessage(label) {
+  return `${label}'s config file couldn't be changed without losing its comments; add Biclutch to it by hand.`;
+}
+
+const INVALID_JSON = invalidJsonMessage(DESKTOP_LABEL);
+const SERVERS_NOT_OBJECT = notObjectMessage(DESKTOP_LABEL, CONTAINER);
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -60,24 +83,79 @@ function requirePath(configPath) {
 }
 
 /**
- * Parses the config text. A BOM (Windows editors add one) is skipped.
- * Anything that is not a JSON object throws INVALID_JSON, an empty file
- * included: it is not valid JSON, so it is never overwritten either.
+ * Editing options, with defaults for Claude Desktop:
+ * { label, container, name, jsonc, allowEmpty }. `jsonc` accepts comments
+ * and trailing commas (VS Code, Zed, Antigravity ...); `allowEmpty` reads an
+ * empty file as `{}`, as some apps do.
  */
-function parseConfig(text) {
+function optionsOf(opts = {}) {
+  const label = typeof opts.label === 'string' && opts.label ? opts.label : DESKTOP_LABEL;
+  const container = typeof opts.container === 'string' && opts.container ? opts.container : CONTAINER;
+  const name = typeof opts.name === 'string' && opts.name ? opts.name : ENTRY_NAME;
+  return { label, container, name, jsonc: opts.jsonc === true, allowEmpty: opts.allowEmpty === true };
+}
+
+/**
+ * JSON with comments as plain JSON text: comments and trailing commas become
+ * spaces, so every other character keeps its offset. Throws on an
+ * unterminated comment or string.
+ */
+function stripJsonc(text) {
+  const out = text.split('');
+  let lastComma = -1;
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '"') {
+      i++;
+      while (i < text.length && text[i] !== '"') i += text[i] === '\\' ? 2 : 1;
+      if (i >= text.length) throw new Error('unterminated string');
+      i++;
+      lastComma = -1;
+      continue;
+    }
+    if (c === '/' && text[i + 1] === '/') {
+      while (i < text.length && text[i] !== '\n' && text[i] !== '\r') out[i++] = ' ';
+      continue;
+    }
+    if (c === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      if (end === -1) throw new Error('unterminated comment');
+      for (; i < end + 2; i++) if (text[i] !== '\n' && text[i] !== '\r') out[i] = ' ';
+      continue;
+    }
+    if (c === ',') lastComma = i;
+    else if ((c === '}' || c === ']') && lastComma !== -1) {
+      out[lastComma] = ' ';
+      lastComma = -1;
+    } else if (!/\s/.test(c)) lastComma = -1;
+    i++;
+  }
+  return out.join('');
+}
+
+/**
+ * Parses the config text. A BOM (Windows editors add one) is skipped.
+ * Anything that is not a JSON object throws the "isn't valid JSON" message,
+ * an empty file included unless `allowEmpty`: it is not valid JSON, so it is
+ * never overwritten either.
+ */
+function parseConfig(text, opts) {
+  const o = optionsOf(opts);
   const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  if (o.allowEmpty && !body.trim()) return {};
   let data;
   try {
-    data = JSON.parse(body);
+    data = JSON.parse(o.jsonc ? stripJsonc(body) : body);
   } catch {
-    throw new Error(INVALID_JSON);
+    throw new Error(invalidJsonMessage(o.label));
   }
-  if (!isPlainObject(data)) throw new Error(INVALID_JSON);
+  if (!isPlainObject(data)) throw new Error(invalidJsonMessage(o.label));
   return data;
 }
 
 /** -> { exists, raw (Buffer), text, data }. Read errors other than ENOENT throw. */
-function readConfig(configPath) {
+function readConfig(configPath, opts) {
   let raw;
   try {
     raw = fs.readFileSync(configPath);
@@ -86,7 +164,7 @@ function readConfig(configPath) {
     throw err;
   }
   const text = raw.toString('utf8');
-  return { exists: true, raw, text, data: parseConfig(text) };
+  return { exists: true, raw, text, data: parseConfig(text, opts) };
 }
 
 function pathExists(file) {
@@ -98,29 +176,35 @@ function pathExists(file) {
   }
 }
 
-function desktopStatus({ configPath } = {}) {
+/** { path, exists, installed, entry, error }: whether `<container>.<name>` is an object in the file. */
+function jsonEntryStatus({ configPath, ...rest } = {}) {
   requirePath(configPath);
+  const o = optionsOf(rest);
   const status = { path: configPath, exists: false, installed: false, entry: null, error: '' };
   let cfg;
   try {
-    cfg = readConfig(configPath);
+    cfg = readConfig(configPath, o);
   } catch (err) {
     status.exists = pathExists(configPath);
-    status.error = err.code ? `Couldn't read Claude Desktop's config file: ${err.message}` : err.message;
+    status.error = err.code ? `Couldn't read ${o.label}'s config file: ${err.message}` : err.message;
     return status;
   }
   status.exists = cfg.exists;
-  const servers = cfg.data.mcpServers;
+  const servers = cfg.data[o.container];
   if (servers !== undefined && servers !== null && !isPlainObject(servers)) {
-    status.error = SERVERS_NOT_OBJECT;
+    status.error = notObjectMessage(o.label, o.container);
     return status;
   }
-  const entry = isPlainObject(servers) && hasOwn(servers, ENTRY_NAME) ? servers[ENTRY_NAME] : null;
+  const entry = isPlainObject(servers) && hasOwn(servers, o.name) ? servers[o.name] : null;
   if (isPlainObject(entry)) {
     status.installed = true;
     status.entry = entry;
   }
   return status;
+}
+
+function desktopStatus({ configPath } = {}) {
+  return jsonEntryStatus({ configPath });
 }
 
 /** Writes through a tmp file in the same folder and renames it into place. */
@@ -146,6 +230,26 @@ function writeFileAtomic(file, data, mode) {
 }
 
 /**
+ * Copies `file` byte for byte to `<file>.bak`, with the same permission bits,
+ * before something else (Biclutch or another app's command) changes it.
+ * Returns the backup path, or '' when there is no file.
+ */
+function backupFile(file) {
+  let raw;
+  let target;
+  try {
+    target = fs.realpathSync(file);
+    raw = fs.readFileSync(target);
+  } catch (err) {
+    if (err.code === 'ENOENT') return '';
+    throw err;
+  }
+  const backup = `${file}.bak`;
+  writeFileAtomic(backup, raw, fs.statSync(target).mode & 0o777);
+  return backup;
+}
+
+/**
  * Replaces the config with `text`. An existing file is first copied byte for
  * byte to `<configPath>.bak`, and keeps its permission bits. A symlinked
  * config is written through to its target so the link survives. Returns the
@@ -165,34 +269,131 @@ function writeConfig(configPath, cfg, text) {
   return backup;
 }
 
-function installDesktopEntry({ configPath, command, args = [] } = {}) {
+/**
+ * Sets `<container>.<name>` to exactly `entry`, keeping everything else.
+ * Returns jsonEntryStatus() plus { backup, changed }. Throws a plain message
+ * for a file it must not change.
+ */
+function setJsonEntry({ configPath, entry, ...rest } = {}) {
   requirePath(configPath);
+  if (!isPlainObject(entry)) throw new TypeError('entry must be an object.');
+  const o = optionsOf(rest);
+  const cfg = readConfig(configPath, o);
+  const data = cfg.data;
+  if (data[o.container] === undefined || data[o.container] === null) data[o.container] = {};
+  if (!isPlainObject(data[o.container])) throw new Error(notObjectMessage(o.label, o.container));
+  const value = structuredClone(entry);
+  if (cfg.exists && util.isDeepStrictEqual(data[o.container][o.name], value)) {
+    return { ...jsonEntryStatus({ configPath, ...o }), backup: '', changed: false };
+  }
+  data[o.container][o.name] = value;
+  const serialized = `${JSON.stringify(data, null, 2)}\n`;
+  let text = serialized;
+  if (cfg.exists) {
+    text = textWithEntry(cfg.text, data, value, o);
+    if (text === null) {
+      // Rewriting from the parsed data would drop the person's comments.
+      if (o.jsonc && hasComments(cfg.text)) throw new Error(commentsMessage(o.label));
+      text = serialized;
+    }
+  }
+  const backup = writeConfig(configPath, cfg, text);
+  return { ...jsonEntryStatus({ configPath, ...o }), backup, changed: true };
+}
+
+/** Removes `<container>.<name>`, keeping everything else. Same result as setJsonEntry(). */
+function removeJsonEntry({ configPath, ...rest } = {}) {
+  requirePath(configPath);
+  const o = optionsOf(rest);
+  const cfg = readConfig(configPath, o);
+  const servers = cfg.data[o.container];
+  if (!cfg.exists || !isPlainObject(servers) || !hasOwn(servers, o.name)) {
+    return { ...jsonEntryStatus({ configPath, ...o }), backup: '', changed: false };
+  }
+  delete servers[o.name];
+  let text = textWithoutEntry(cfg.text, cfg.data, o);
+  if (text === null) {
+    if (o.jsonc && hasComments(cfg.text)) throw new Error(commentsMessage(o.label));
+    text = `${JSON.stringify(cfg.data, null, 2)}\n`;
+  }
+  const backup = writeConfig(configPath, cfg, text);
+  return { ...jsonEntryStatus({ configPath, ...o }), backup, changed: true };
+}
+
+function checkCommand(command, args) {
   if (typeof command !== 'string' || !command) throw new TypeError('command must be a non-empty string.');
   if (!Array.isArray(args) || !args.every((a) => typeof a === 'string')) {
     throw new TypeError('args must be an array of strings.');
   }
-  const cfg = readConfig(configPath);
-  const data = cfg.data;
-  if (data.mcpServers === undefined || data.mcpServers === null) data.mcpServers = {};
-  if (!isPlainObject(data.mcpServers)) throw new Error(SERVERS_NOT_OBJECT);
-  const entry = { command, args: [...args] };
-  if (cfg.exists && util.isDeepStrictEqual(data.mcpServers[ENTRY_NAME], entry)) {
-    return { ...desktopStatus({ configPath }), backup: '' };
-  }
-  data.mcpServers[ENTRY_NAME] = entry;
-  const serialized = `${JSON.stringify(data, null, 2)}\n`;
-  const text = cfg.exists ? textWithEntry(cfg.text, data, entry) || serialized : serialized;
-  const backup = writeConfig(configPath, cfg, text);
-  return { ...desktopStatus({ configPath }), backup };
 }
 
-// A minimal scanner over text already known to be valid JSON, used to add,
-// replace or cut one member while every other byte of the file stays as it
-// was. Every edit is parsed back and checked before it is used.
+function installDesktopEntry({ configPath, command, args = [] } = {}) {
+  requirePath(configPath);
+  checkCommand(command, args);
+  const { changed, ...result } = setJsonEntry({ configPath, entry: { command, args: [...args] } });
+  return result;
+}
 
+function removeDesktopEntry({ configPath } = {}) {
+  const { changed, ...result } = removeJsonEntry({ configPath });
+  return result;
+}
+
+// A minimal scanner over text already known to be valid JSON (or JSON with
+// comments and trailing commas), used to add, replace or cut one member
+// while every other byte of the file stays as it was. Every edit is parsed
+// back and checked before it is used.
+
+/** Skips whitespace and comments. */
 function skipWhitespace(text, i) {
-  while (i < text.length && (text[i] === ' ' || text[i] === '\t' || text[i] === '\n' || text[i] === '\r')) i++;
+  for (;;) {
+    while (i < text.length && (text[i] === ' ' || text[i] === '\t' || text[i] === '\n' || text[i] === '\r')) i++;
+    if (text[i] === '/' && text[i + 1] === '/') {
+      while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++;
+    } else if (text[i] === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end === -1 ? text.length : end + 2;
+    } else {
+      return i;
+    }
+  }
+}
+
+/** Skips spaces and tabs only. */
+function skipSpaces(text, i) {
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
   return i;
+}
+
+/** The index of the line break (or end of text) at or after `i`. */
+function lineEnd(text, i) {
+  while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++;
+  return i;
+}
+
+/** The length of the line break at `i` (0 at the end of the text). */
+function breakLength(text, i) {
+  if (text[i] === '\r' && text[i + 1] === '\n') return 2;
+  return text[i] === '\n' || text[i] === '\r' ? 1 : 0;
+}
+
+/** True when `gap` (text between tokens, holding no strings) has a comment. */
+function gapHasComment(gap) {
+  return /\/[/*]/.test(gap);
+}
+
+/** True when the text has a comment outside strings. */
+function hasComments(text) {
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      i++;
+      while (i < text.length && text[i] !== '"') i += text[i] === '\\' ? 2 : 1;
+    } else if (c === '/' && (text[i + 1] === '/' || text[i + 1] === '*')) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function skipString(text, i) {
@@ -212,6 +413,10 @@ function skipValue(text, i) {
         i = skipString(text, i);
         continue;
       }
+      if (ch === '/' && (text[i + 1] === '/' || text[i + 1] === '*')) {
+        i = skipWhitespace(text, i);
+        continue;
+      }
       if (ch === '{' || ch === '[') depth++;
       else if (ch === '}' || ch === ']') {
         depth--;
@@ -220,7 +425,7 @@ function skipValue(text, i) {
       i++;
     }
   }
-  while (i < text.length && !',}] \t\n\r'.includes(text[i])) i++;
+  while (i < text.length && !',}] \t\n\r/'.includes(text[i])) i++;
   return i;
 }
 
@@ -242,6 +447,8 @@ function objectMembers(text, open) {
     i = skipWhitespace(text, valueEnd);
     if (text[i] === '}') return { open, members, close: i };
     i = skipWhitespace(text, i + 1);
+    // A trailing comma (JSON with comments).
+    if (text[i] === '}') return { open, members, close: i };
   }
 }
 
@@ -252,7 +459,7 @@ function lastIndexOfKey(members, key) {
 
 /** The spaces and tabs that start the line holding `pos`. */
 function lineIndent(text, pos) {
-  const start = text.lastIndexOf('\n', pos - 1) + 1;
+  const start = Math.max(text.lastIndexOf('\n', pos - 1), text.lastIndexOf('\r', pos - 1)) + 1;
   let end = start;
   while (end < pos && (text[end] === ' ' || text[end] === '\t')) end++;
   return text.slice(start, end);
@@ -264,7 +471,7 @@ function lineIndent(text, pos) {
  * newlines). Two spaces when nothing is indented.
  */
 function indentUnit(text) {
-  const match = /\n([ \t]+)\S/.exec(text);
+  const match = /\n([ \t]+)[^\s/]/.exec(text) || /\n([ \t]+)\S/.exec(text);
   return match ? match[1].slice(0, 10) : '  ';
 }
 
@@ -279,6 +486,26 @@ function jsonText(value, indent, multiline, layout) {
   return JSON.stringify(value, null, layout.unit).replace(/\n/g, `${layout.eol}${indent}`);
 }
 
+/** The end of the last comment between `from` and `to` (a line comment ends before its line break), or -1. */
+function lastCommentEnd(text, from, to) {
+  let end = -1;
+  let i = from;
+  while (i < to) {
+    i = skipSpaces(text, i);
+    if (text[i] === '\n' || text[i] === '\r') { i++; continue; }
+    if (text[i] === '/' && text[i + 1] === '/') { i = lineEnd(text, i); end = i; continue; }
+    if (text[i] === '/' && text[i + 1] === '*') {
+      const close = text.indexOf('*/', i + 2);
+      if (close === -1) break;
+      i = close + 2;
+      end = i;
+      continue;
+    }
+    break;
+  }
+  return end;
+}
+
 /**
  * `obj` (from objectMembers) with `key: value` added as its last member, laid
  * out like the members before it.
@@ -286,9 +513,16 @@ function jsonText(value, indent, multiline, layout) {
 function withMember(text, obj, key, value, layout) {
   const { open, close, members } = obj;
   if (!members.length) {
+    const indent = lineIndent(text, open);
+    const commentEnd = lastCommentEnd(text, open + 1, close);
+    if (commentEnd !== -1) {
+      // Only comments inside: they stay, and the member goes after them.
+      const rest = text.slice(commentEnd, close);
+      const body = `${layout.eol}${indent}${layout.unit}${JSON.stringify(key)}: ${jsonText(value, indent + layout.unit, true, layout)}`;
+      return text.slice(0, commentEnd) + body + (/[\r\n]/.test(rest) ? rest : `${layout.eol}${indent}`) + text.slice(close);
+    }
     // Rebuilt with just this member: on its own lines when the file is spread
     // over lines, or when this is the whole file (`{}`).
-    const indent = lineIndent(text, open);
     const multiline = text.trim().includes('\n') || open === skipWhitespace(text, 0);
     const inner = multiline ? `${layout.eol}${indent}${layout.unit}` : '';
     const outer = multiline ? `${layout.eol}${indent}` : '';
@@ -296,7 +530,8 @@ function withMember(text, obj, key, value, layout) {
     return `${text.slice(0, open)}{${inner}${body}${outer}}${text.slice(close + 1)}`;
   }
   const last = members[members.length - 1];
-  const colon = text.slice(last.keyEnd, last.valueStart);
+  let colon = text.slice(last.keyEnd, last.valueStart);
+  if (gapHasComment(colon)) colon = ': ';
   // The comma and whitespace between the last two members, or after `{` for one.
   let separator;
   if (members.length > 1) {
@@ -305,33 +540,63 @@ function withMember(text, obj, key, value, layout) {
     const gap = text.slice(open + 1, last.keyStart);
     separator = `,${gap || (colon.endsWith(' ') ? ' ' : '')}`;
   }
-  const multiline = separator.includes('\n');
-  const member = `${separator}${JSON.stringify(key)}${colon}${jsonText(value, lineIndent(text, last.keyStart), multiline, layout)}`;
-  return text.slice(0, last.valueEnd) + member + text.slice(last.valueEnd);
+  if (gapHasComment(separator)) {
+    separator = /[\r\n]/.test(separator) ? `,${layout.eol}${lineIndent(text, last.keyStart)}` : ', ';
+  }
+  // A trailing comma or a comment on the last member's line stays where it is.
+  const p = skipSpaces(text, last.valueEnd);
+  const trailing = text[p] === ',';
+  const afterComma = trailing ? p + 1 : last.valueEnd;
+  const q = skipSpaces(text, afterComma);
+  let insertAt = afterComma;
+  let lineComment = false;
+  if (text[q] === '/' && text[q + 1] === '/') {
+    insertAt = lineEnd(text, q);
+    lineComment = true;
+  } else if (text[q] === '/' && text[q + 1] === '*') {
+    const end = text.indexOf('*/', q + 2) + 2;
+    if (!/[\r\n]/.test(text.slice(q, end))) insertAt = end;
+  }
+  if (lineComment && !/[\r\n]/.test(separator)) separator = `,${layout.eol}${lineIndent(text, last.keyStart)}`;
+  const multiline = /[\r\n]/.test(separator);
+  const valueText = jsonText(value, lineIndent(text, last.keyStart), multiline, layout);
+  if (!trailing && insertAt === last.valueEnd) {
+    const member = `${separator}${JSON.stringify(key)}${colon}${valueText}`;
+    return text.slice(0, last.valueEnd) + member + text.slice(last.valueEnd);
+  }
+  // The whitespace after the separator's comma; the comma itself is already there or added.
+  const ws = separator.slice(separator.indexOf(',') + 1);
+  const member = `${ws}${JSON.stringify(key)}${colon}${valueText}${trailing ? ',' : ''}`;
+  return text.slice(0, last.valueEnd) + (trailing ? '' : ',') + text.slice(last.valueEnd, insertAt) + member + text.slice(insertAt);
 }
 
 /**
- * The config text with mcpServers.biclutch set to `entry` and nothing else
+ * The config text with `<container>.<name>` set to `entry` and nothing else
  * changed, or null when the edit does not parse back to `expected`, in which
- * case the caller re-serializes instead.
+ * case the caller re-serializes (or refuses) instead.
  */
-function textWithEntry(raw, expected, entry) {
+function textWithEntry(raw, expected, entry, opts) {
+  const o = optionsOf(opts);
   const bom = raw.charCodeAt(0) === 0xfeff ? raw[0] : '';
   const text = raw.slice(bom.length);
   try {
     const layout = layoutOf(text);
+    if (o.allowEmpty && !text.trim()) {
+      const edited = `{${layout.eol}${layout.unit}${JSON.stringify(o.container)}: ${jsonText({ [o.name]: entry }, layout.unit, true, layout)}${layout.eol}}${layout.eol}`;
+      return util.isDeepStrictEqual(parseConfig(edited, o), expected) ? bom + edited : null;
+    }
     const top = objectMembers(text, skipWhitespace(text, 0));
-    const s = lastIndexOfKey(top.members, 'mcpServers');
+    const s = lastIndexOfKey(top.members, o.container);
     let edited;
     if (s === -1) {
-      edited = withMember(text, top, 'mcpServers', { [ENTRY_NAME]: entry }, layout);
+      edited = withMember(text, top, o.container, { [o.name]: entry }, layout);
     } else {
       const holder = top.members[s];
       if (text[holder.valueStart] === '{') {
         const servers = objectMembers(text, holder.valueStart);
-        const k = lastIndexOfKey(servers.members, ENTRY_NAME);
+        const k = lastIndexOfKey(servers.members, o.name);
         if (k === -1) {
-          edited = withMember(text, servers, ENTRY_NAME, entry, layout);
+          edited = withMember(text, servers, o.name, entry, layout);
         } else {
           // An older entry: only its value changes.
           const old = servers.members[k];
@@ -344,10 +609,10 @@ function textWithEntry(raw, expected, entry) {
         // `"mcpServers": null` becomes an object holding only biclutch.
         const nulled = `${text.slice(0, holder.valueStart)}{}${text.slice(holder.valueEnd)}`;
         const empty = { open: holder.valueStart, close: holder.valueStart + 1, members: [] };
-        edited = withMember(nulled, empty, ENTRY_NAME, entry, layout);
+        edited = withMember(nulled, empty, o.name, entry, layout);
       }
     }
-    if (!util.isDeepStrictEqual(JSON.parse(edited), expected)) return null;
+    if (!util.isDeepStrictEqual(parseConfig(edited, o), expected)) return null;
     return bom + edited;
   } catch {
     return null;
@@ -355,55 +620,88 @@ function textWithEntry(raw, expected, entry) {
 }
 
 /**
- * The config text with mcpServers.biclutch cut out and nothing else changed,
- * or null when the edit does not parse back to `expected` (duplicate keys and
- * the like), in which case the caller re-serializes instead.
+ * Where to cut a member together with the comma after it, a comment on the
+ * same line, and the whole line when the member has it to itself: { from, to, comma }.
  */
-function textWithoutEntry(raw, expected) {
+function memberCut(text, m) {
+  let from = m.keyStart;
+  const lineStart = Math.max(text.lastIndexOf('\n', from - 1), text.lastIndexOf('\r', from - 1)) + 1;
+  const ownLine = /^[ \t]*$/.test(text.slice(lineStart, from));
+  let to = m.valueEnd;
+  let p = skipSpaces(text, to);
+  let comma = false;
+  if (text[p] === ',') {
+    comma = true;
+    to = p + 1;
+    p = skipSpaces(text, to);
+  }
+  if (text[p] === '/' && text[p + 1] === '/') to = lineEnd(text, p);
+  const end = lineEnd(text, to);
+  if (ownLine && /^[ \t]*$/.test(text.slice(to, end))) {
+    from = lineStart;
+    to = end + breakLength(text, end);
+  }
+  return { from, to, comma };
+}
+
+/**
+ * The config text with `<container>.<name>` cut out and nothing else
+ * changed, or null when the edit does not parse back to `expected`
+ * (duplicate keys and the like), in which case the caller re-serializes (or
+ * refuses) instead.
+ */
+function textWithoutEntry(raw, expected, opts) {
+  const o = optionsOf(opts);
   const bom = raw.charCodeAt(0) === 0xfeff ? raw[0] : '';
   const text = raw.slice(bom.length);
   try {
     const top = objectMembers(text, skipWhitespace(text, 0));
-    const s = lastIndexOfKey(top.members, 'mcpServers');
+    const s = lastIndexOfKey(top.members, o.container);
     if (s === -1 || text[top.members[s].valueStart] !== '{') return null;
     const servers = objectMembers(text, top.members[s].valueStart);
     const members = servers.members;
-    const k = lastIndexOfKey(members, ENTRY_NAME);
+    const k = lastIndexOfKey(members, o.name);
     if (k === -1) return null;
-    let from;
-    let to;
+    const m = members[k];
+    let edited;
     if (members.length === 1) {
-      // The only server: leave an empty object, as `{}`.
-      from = top.members[s].valueStart + 1;
-      to = servers.close;
+      const around = text.slice(servers.open + 1, m.keyStart) + text.slice(m.valueEnd, servers.close);
+      if (gapHasComment(around)) {
+        const cut = memberCut(text, m);
+        edited = text.slice(0, cut.from) + text.slice(cut.to);
+      } else {
+        // The only server: leave an empty object, as `{}`.
+        edited = text.slice(0, servers.open + 1) + text.slice(servers.close);
+      }
     } else if (k < members.length - 1) {
-      // Up to the next key, so that key takes this one's place and indentation.
-      from = members[k].keyStart;
-      to = members[k + 1].keyStart;
+      if (gapHasComment(text.slice(m.valueEnd, members[k + 1].keyStart))) {
+        const cut = memberCut(text, m);
+        edited = text.slice(0, cut.from) + text.slice(cut.to);
+      } else {
+        // Up to the next key, so that key takes this one's place and indentation.
+        edited = text.slice(0, m.keyStart) + text.slice(members[k + 1].keyStart);
+      }
     } else {
-      // The last of several: from the end of the previous value, taking its comma.
-      from = members[k - 1].valueEnd;
-      to = members[k].valueEnd;
+      const prev = members[k - 1];
+      if (gapHasComment(text.slice(prev.valueEnd, m.keyStart))) {
+        // Comments before this member stay; so does the previous member's
+        // comma when this one had one after it too.
+        const cut = memberCut(text, m);
+        edited = text.slice(0, cut.from) + text.slice(cut.to);
+        if (!cut.comma) {
+          const comma = skipWhitespace(edited, prev.valueEnd);
+          if (edited[comma] === ',') edited = edited.slice(0, comma) + edited.slice(comma + 1);
+        }
+      } else {
+        // The last of several: from the end of the previous value, taking its comma.
+        edited = text.slice(0, prev.valueEnd) + text.slice(m.valueEnd);
+      }
     }
-    const edited = text.slice(0, from) + text.slice(to);
-    if (!util.isDeepStrictEqual(JSON.parse(edited), expected)) return null;
+    if (!util.isDeepStrictEqual(parseConfig(edited, o), expected)) return null;
     return bom + edited;
   } catch {
     return null;
   }
-}
-
-function removeDesktopEntry({ configPath } = {}) {
-  requirePath(configPath);
-  const cfg = readConfig(configPath);
-  const servers = cfg.data.mcpServers;
-  if (!cfg.exists || !isPlainObject(servers) || !hasOwn(servers, ENTRY_NAME)) {
-    return { ...desktopStatus({ configPath }), backup: '' };
-  }
-  delete servers[ENTRY_NAME];
-  const text = textWithoutEntry(cfg.text, cfg.data) || `${JSON.stringify(cfg.data, null, 2)}\n`;
-  const backup = writeConfig(configPath, cfg, text);
-  return { ...desktopStatus({ configPath }), backup };
 }
 
 module.exports = {
@@ -413,4 +711,20 @@ module.exports = {
   removeDesktopEntry,
   INVALID_JSON,
   SERVERS_NOT_OBJECT,
+  // Shared with clients.js.
+  jsonEntryStatus,
+  setJsonEntry,
+  removeJsonEntry,
+  parseConfig,
+  stripJsonc,
+  hasComments,
+  writeFileAtomic,
+  writeConfig,
+  backupFile,
+  envValue,
+  invalidJsonMessage,
+  notObjectMessage,
+  commentsMessage,
+  NEW_DIR_MODE,
+  NEW_FILE_MODE,
 };

@@ -10,8 +10,10 @@ take the tab back at any moment.
 
 ## Two ways to use it
 
-On first launch Biclutch asks how you want to use it. You can change this any
-time in Settings.
+On first launch Biclutch asks how you want to use it. You can switch any time
+with the **Browse | Agents** switch in the toolbar, with **Ctrl+Shift+M**
+(Cmd+Shift+M on macOS), from the menu, or in Settings. Switching to Just browse
+takes back every tab you handed over and turns the agent connection off.
 
 | | **Just browse** | **Browse with agents** |
 |---|---|---|
@@ -34,24 +36,48 @@ list, and they never type into password or payment fields.
 
 ## Connect an agent
 
-Turn on **Browse with agents**, then copy the connection details from the
-welcome page or **Settings > Agents**. Biclutch must be running for an agent
-to connect.
+Turn on **Browse with agents**, then open **Connect your AI apps**
+(`biclutch://connect`, also in the menu and in **Settings > Agents**; it opens by
+itself the first time you turn agents on). One click adds Biclutch to:
 
-**Claude Code** (recommended): copy the stdio command from Settings. It looks
-like this, with the path of Biclutch on your computer:
+Claude Code, Claude Desktop, Codex (CLI and IDE), Cursor, VS Code, Windsurf,
+Gemini CLI, Google Antigravity and Zed.
+
+Biclutch uses the app's own command where it has one (`claude mcp add`,
+`codex mcp add`, `gemini mcp add`, `code --add-mcp`) and otherwise edits the
+app's MCP settings file itself, changing only Biclutch's entry. Either way it
+keeps a backup of the file first (`<file>.bak`); an app's own command may
+reformat its file (`code --add-mcp` does). Every app gets the same small stdio
+command, never the HTTP address or your token. Biclutch must be running in
+Browse with agents mode for the apps to use it.
+
+Devin Desktop (Windsurf's new name) documents its user file as
+`~/.config/devin/mcp_config.json`. The connect hub doesn't change that file,
+so add the stdio command there by hand.
+
+To set an app up by hand, copy the connection details from the welcome page
+or **Settings > Agents**.
+
+**Claude Code** (recommended): copy the stdio command from Settings and add
+`--scope user` so Claude Code uses Biclutch in every folder (Settings shows the
+command without it, which sets Biclutch up for the current folder only). It
+looks like this, with the path of Biclutch on your computer:
 
 ```bash
-claude mcp add biclutch -- "/path/to/biclutch" --mcp-stdio
+claude mcp add --scope user biclutch -- "/path/to/biclutch" --mcp-stdio
 ```
+
+Connect your AI apps sets up the same user-scope entry. A folder-only entry
+shows there as "Added for one folder only"; Connect then adds it for every
+folder.
 
 Claude Code starts Biclutch's small stdio bridge, which reads the connection
 token from Biclutch's settings each time. The token never appears on your
 command line or in Claude Code's config.
 
-**Claude Desktop**: click **Add to Claude Desktop** in Settings > Agents. It
-adds Biclutch to Claude Desktop's config and keeps a backup of the file. Then
-restart Claude Desktop.
+**Claude Desktop**: click **Connect** next to it in Connect your AI apps (or
+**Add to Claude Desktop** in Settings > Agents). It adds Biclutch to Claude
+Desktop's config and keeps a backup of the file. Then restart Claude Desktop.
 
 **Other MCP clients**: use the same stdio command, or the HTTP endpoint
 `http://127.0.0.1:<port>/mcp` with the header `Authorization: Bearer <token>`.

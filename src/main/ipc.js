@@ -8,6 +8,13 @@ const { ipcMain, app, dialog, nativeTheme, shell } = require('electron');
 const { resolveOmniInput, SEARCH_ENGINES } = require('./omni');
 const { PROVIDERS } = require('./doh');
 const { clearSiteData } = require('./sitedata');
+const { createClients } = require('./agent/clients');
+
+const MODES = new Set(['browse', 'agents']);
+const MODE_TOASTS = {
+  browse: 'Agents are off. Biclutch is in Just browse mode.',
+  agents: 'Agents are on.',
+};
 
 function registerIpc(ctx) {
   const { wm, stores, blocker, dl, menus, reader, doh, agents, assistant } = ctx;
@@ -33,6 +40,77 @@ function registerIpc(ctx) {
     if (!w) throw new Error('not the assistant panel');
     return w;
   };
+
+  // A snap has its own home folder, so the configs it would write are not
+  // the ones other apps read: those buttons are not offered there.
+  const inSnap = () => typeof ctx.runningInSnap === 'function' && ctx.runningInSnap() === true;
+
+  // The AI apps biclutch://connect adds Biclutch to (src/main/agent/clients.js).
+  const clients = createClients({
+    stdioCommand: () => agents.stdioCommand(),
+    desktopConfigPath: () => agents.desktopConfigPath(),
+    inSnap,
+  });
+  ctx.clients = clients;
+
+  // ---------- mode switch (docs/agent-mode.md, "Mode switch") ----------
+
+  const liveWindow = (w) => (w && wm.windows.includes(w) ? w : null);
+
+  /**
+   * The first time agents are turned on with no AI app connected, the
+   * connect hub opens in `w` (or another normal window). Remembered in
+   * settings.agents.connectHubShown. True when it opened.
+   */
+  function openConnectHubOnce(w) {
+    const s = stores.settings.get();
+    if (s.agents && s.agents.connectHubShown === true) return false;
+    let list;
+    try {
+      list = clients.list();
+    } catch {
+      return false;
+    }
+    if (list.some((c) => c.connected)) return false;
+    const target = liveWindow(w) && !w.incognito ? w : wm.windows.find((x) => !x.incognito);
+    if (!target) return false;
+    target.tabs.openOrActivate('biclutch://connect');
+    stores.settings.set({ agents: { connectHubShown: true } });
+    stores.settings.flush();
+    return true;
+  }
+
+  /**
+   * Just browse or Browse with agents, from the toolbar switch, the menus or
+   * Ctrl+Shift+M. Saves settings.mode, starts or stops the agent connection
+   * (Just browse takes every tab back and stops the background engine), and
+   * tells `w` (the window it came from, else the focused one) with a toast.
+   * agent:state carries the new mode to every window. Resolves status().
+   */
+  async function switchMode(mode, w) {
+    if (!MODES.has(mode)) throw new Error('unknown mode');
+    const before = stores.settings.get().mode;
+    stores.settings.set({ mode });
+    stores.settings.flush();
+    await agents.applyMode();
+    if (menus && typeof menus.syncMode === 'function') menus.syncMode();
+    // A later switch already changed it again: that one tells the person.
+    if (stores.settings.get().mode !== mode || before === mode) return agents.status();
+    const win = liveWindow(w) || wm.focused();
+    const st = agents.status();
+    let text = MODE_TOASTS[mode];
+    if (mode === 'agents' && !st.running && st.error) text = `Agents are on, but the agent connection couldn't start: ${st.error}`;
+    if (win) win.sendChrome('toast', { text });
+    if (mode === 'agents') openConnectHubOnce(win);
+    return agents.status();
+  }
+  ctx.setMode = switchMode;
+
+  ipcMain.on('mode:set', (event, mode) => {
+    const w = requireChrome(event);
+    if (!MODES.has(mode)) return;
+    switchMode(mode, w).catch((err) => console.error('[mode] switch failed:', err.message));
+  });
 
   // ---------- chrome UI ----------
 
@@ -270,10 +348,11 @@ function registerIpc(ctx) {
   ipcMain.handle('pages:agents-info', (event) => { requirePages(event); return agents.connectionInfo(); });
   ipcMain.handle('pages:set-mode', async (event, mode) => {
     requirePages(event);
-    if (mode !== 'browse' && mode !== 'agents') throw new Error('unknown mode');
+    if (!MODES.has(mode)) throw new Error('unknown mode');
     stores.settings.set({ mode });
     stores.settings.flush();
     await agents.applyMode();
+    if (menus && typeof menus.syncMode === 'function') menus.syncMode();
     return agents.connectionInfo();
   });
   ipcMain.handle('pages:agents-regenerate-token', (event) => { requirePages(event); return agents.regenerateToken(); });
@@ -293,12 +372,18 @@ function registerIpc(ctx) {
     return agents.backgroundList();
   });
 
+  // AI apps (biclutch://connect). The page asks the person first. Each
+  // answers the whole list: [{ id, name, installed, connected, detail,
+  // method, needsRestart, error }]. A failed connect or disconnect throws a
+  // short message.
+  ipcMain.handle('pages:clients-list', (event) => { requirePages(event); return clients.list(); });
+  ipcMain.handle('pages:clients-connect', (event, id) => { requirePages(event); return clients.connect(id); });
+  ipcMain.handle('pages:clients-disconnect', (event, id) => { requirePages(event); return clients.disconnect(id); });
+
   // Claude Desktop's config (docs/assistant.md). The page asks the person first.
-  // A snap has its own home folder, so the config it would write is not the
-  // one Claude Desktop reads: the button is not offered there.
+  // Not offered in a snap (inSnap above).
   const SNAP_DESKTOP = 'Biclutch runs as a Snap, which can\'t change Claude Desktop\'s settings. '
     + 'Add the Claude Desktop JSON to its config file yourself.';
-  const inSnap = () => typeof ctx.runningInSnap === 'function' && ctx.runningInSnap() === true;
   ipcMain.handle('pages:agents-desktop-status', (event) => {
     requirePages(event);
     const st = agents.desktopStatus();

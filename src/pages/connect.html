@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:;">
+  <title>Connect your AI apps</title>
+  <link rel="stylesheet" href="/pages.css">
+</head>
+<body data-page="connect">
+  <div class="wrap">
+    <h1>Connect your AI apps <span class="count" id="cn-count"></span></h1>
+    <p class="page-note">Add Biclutch to the AI apps you use. Each app then starts Biclutch's connector itself and can use the tabs you hand over.</p>
+    <div class="cn-mode" id="cn-mode" hidden></div>
+    <div class="cn-head">
+      <h2>Apps</h2>
+      <button type="button" class="small" id="cn-refresh" title="Check your apps again">Refresh</button>
+    </div>
+    <div class="card" id="cn-list" aria-live="polite"></div>
+    <p class="notice">Biclutch must be running in Browse with agents mode for apps to use it. Your token is never written into other apps' settings.</p>
+    <p class="notice">Using another app? <a href="biclutch://settings" id="cn-manual">Settings, then Agents</a> has the command and the JSON to add Biclutch yourself.</p>
+  </div>
+  <script src="/connect.js"></script>
+</body>
+</html>

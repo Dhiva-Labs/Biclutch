@@ -753,7 +753,7 @@ describe('bridge: stdio connection details and Claude Desktop config', () => {
     const info = makeBridge().connectionInfo();
     assert.deepStrictEqual(info.stdio, { command: '/opt/Bi clutch/biclutch', args: ['/home/me/my app', '--mcp-stdio'] });
     if (process.platform !== 'win32') {
-      assert.strictEqual(info.claudeCodeStdioCommand, 'claude mcp add biclutch -- "/opt/Bi clutch/biclutch" "/home/me/my app" --mcp-stdio');
+      assert.strictEqual(info.claudeCodeStdioCommand, 'claude mcp add --scope user biclutch -- "/opt/Bi clutch/biclutch" "/home/me/my app" --mcp-stdio');
     }
     assert.ok(!info.claudeCodeStdioCommand.includes(TOKEN));
     assert.deepStrictEqual(JSON.parse(info.desktopJson), {

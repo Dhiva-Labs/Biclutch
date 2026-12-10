@@ -239,9 +239,39 @@ button.choice.agents.selected { border-color: var(--agent); }
   display: inline-flex; align-items: center; justify-content: center;
   font-size: 12px; font-weight: 700; background: var(--agent-soft); color: var(--agent);
 }
+.connect-hero {
+  display: flex; align-items: center; gap: 18px; padding: 18px 20px; margin-bottom: 24px;
+  background: var(--card); border: 2px solid var(--agent); border-radius: 16px;
+}
+.connect-hero .grow { flex: 1; min-width: 0; }
+.connect-hero-title { font-size: 16px; font-weight: 700; }
+.connect-hero-text { font-size: 13px; line-height: 1.5; color: var(--fg-dim); margin-top: 2px; }
+.connect-hero button.primary { flex: none; padding: 10px 20px; }
+@media (max-width: 620px) { .connect-hero { flex-direction: column; align-items: stretch; } }
 .welcome-actions { display: flex; justify-content: center; margin-top: 24px; }
 .welcome-actions .primary { padding: 10px 28px; font-size: 14.5px; }
 .welcome-foot { font-size: 12px; color: var(--fg-dim); text-align: center; }
+
+/* ================= connect your AI apps (biclutch://connect) ================= */
+.page-note { color: var(--fg-dim); font-size: 13.5px; line-height: 1.55; margin: -12px 0 18px; max-width: 640px; }
+.cn-mode {
+  padding: 10px 14px; border-radius: 12px; font-size: 13px; line-height: 1.5; color: var(--fg);
+  background: color-mix(in srgb, var(--warn) 12%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+}
+.cn-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 28px 0 10px; }
+.cn-head h2 { margin: 0; }
+.fav-tile.cn-tile { width: 32px; height: 32px; border-radius: 9px; font-size: 14px; }
+.cn-row .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cn-row .sub.cn-detail { user-select: text; }
+.cn-row .sub.status { white-space: normal; overflow-wrap: anywhere; }
+.cn-row button { flex: none; min-width: 92px; }
+.cn-row.missing .cn-tile { opacity: 0.45; }
+.cn-row.missing .label { color: var(--fg-dim); }
+.cn-row.busy .sub.status { opacity: 0.6; }
+.cn-row .sub.cn-hint { white-space: normal; color: var(--warn); }
+.cn-empty { color: var(--fg-dim); font-size: 13px; padding: 16px 18px; overflow-wrap: anywhere; }
+.cn-empty.bad { color: var(--danger); }
 
 /* ================= assistant panel (biclutch://panel, 380px wide) ================= */
 body[data-page="panel"] { height: 100vh; overflow: hidden; background: var(--card); font-size: 13.5px; }

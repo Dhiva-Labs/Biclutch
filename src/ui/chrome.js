@@ -14,20 +14,29 @@ const shieldPanel = $('shield-panel');
 const toastEl = $('toast');
 const agentBtn = $('btn-agent');
 const agentBgBtn = $('btn-agent-bg');
-const agentBgText = $('agent-bg-text');
+const agentBgCount = $('agent-bg-count');
 const agentBar = $('agentbar');
 const agentText = $('agentbar-text');
 const allowBtn = $('agentbar-allow');
 const denyBtn = $('agentbar-deny');
 const takeBackBtn = $('agentbar-takeback');
 const assistantBtn = $('btn-assistant');
+const modeSwitch = $('mode-switch');
+const modeBtns = [$('mode-browse'), $('mode-agents')];
 // Allow stays disabled this long after a question appears, so a click meant
 // for something else (Take back sits in the same place) cannot say yes.
 const ALLOW_ARM_MS = 700;
+// A clicked mode shows as on until agent:state carries it, or this long passes.
+const MODE_PENDING_MS = 10000;
 
 let activeInfo = null;
 let activeId = null;
 let incognito = false;
+// chrome:init has arrived, so whether this is a private window is known.
+let chromeReady = false;
+// The mode the person just picked with the switch, until agent:state has it.
+let pendingMode = null;
+let pendingModeTimer = null;
 // Latest agent:state from the main process; tabs is keyed by tab id.
 // running is false when no outside agent can connect, with the reason in error.
 // background lists the agent's background tabs (see cleanBackground).
@@ -437,7 +446,9 @@ function renderBackgroundChip() {
   agentBgBtn.classList.toggle('busy', list.some((b) => b.busy));
   agentBgBtn.classList.toggle('ask', list.some((b) => b.pending));
   if (!list.length) return;
-  agentBgText.textContent = `${list.length} in background`;
+  // "N in background"; narrow windows hide the words and show only the count.
+  agentBgCount.textContent = String(list.length);
+  agentBgBtn.setAttribute('aria-label', `${list.length} in background`);
   const lines = list.map((b) => (hostOf(b.url) || 'a page') + (b.pending ? ' (waiting for your answer)' : ''));
   agentBgBtn.title = `Your agent is working in the background on:\n${lines.join('\n')}\nClick to see or stop them in Agent activity`;
 }
@@ -504,6 +515,7 @@ function renderAgent() {
   agentText.title = text;
   renderBackgroundChip();
   renderAssistantBtn();
+  renderModeSwitch();
 }
 
 /** Allow and Deny in place of Take back while the agent waits for an answer. */
@@ -537,6 +549,39 @@ function renderAssistantBtn() {
   assistantBtn.classList.toggle('open', panelOpen);
   assistantBtn.setAttribute('aria-pressed', panelOpen ? 'true' : 'false');
 }
+
+/* ---------- mode switch: Just browse | Browse with agents ---------- */
+// The main process saves the mode, applies it and sends agent:state with it;
+// Ctrl+Shift+M and the menus change it the same way.
+function renderModeSwitch() {
+  // Private windows never use agents, so only normal windows have the switch.
+  modeSwitch.hidden = !chromeReady || incognito;
+  const mode = pendingMode || agentState.mode;
+  modeSwitch.classList.toggle('pending', !!pendingMode);
+  for (const btn of modeBtns) btn.setAttribute('aria-pressed', btn.dataset.mode === mode ? 'true' : 'false');
+}
+
+function setMode(mode) {
+  if (mode !== 'browse' && mode !== 'agents') return;
+  if ((pendingMode || agentState.mode) === mode) return;
+  pendingMode = mode;
+  clearTimeout(pendingModeTimer);
+  // The main process refused or never answered: show the mode it last sent.
+  pendingModeTimer = setTimeout(() => { pendingMode = null; renderModeSwitch(); }, MODE_PENDING_MS);
+  renderModeSwitch();
+  biclutch.send('mode:set', mode);
+}
+
+for (const btn of modeBtns) btn.addEventListener('click', () => setMode(btn.dataset.mode));
+// Left and Right (Home and End) move between the two halves; Enter or Space picks one.
+modeSwitch.addEventListener('keydown', (e) => {
+  const i = modeBtns.indexOf(document.activeElement);
+  const next = e.key === 'ArrowLeft' || e.key === 'Home' ? 0
+    : e.key === 'ArrowRight' || e.key === 'End' ? 1 : -1;
+  if (i < 0 || next < 0 || next === i) return;
+  e.preventDefault();
+  modeBtns[next].focus();
+});
 
 agentBtn.addEventListener('click', () => biclutch.send('agent:toggle-share'));
 agentBgBtn.addEventListener('click', openActivity);
@@ -791,6 +836,7 @@ function showToast(text) {
 biclutch.on('chrome:init', (init) => {
   if (init.tabWheel) tabWheel = init.tabWheel;
   incognito = !!init.incognito;
+  chromeReady = true;
   document.body.classList.toggle('incognito', incognito);
   $('incog-badge').hidden = !incognito;
   renderAgent();
@@ -818,6 +864,12 @@ biclutch.on('agent:state', (state) => {
     pending: state.pending && typeof state.pending === 'object' ? state.pending : null,
     background: cleanBackground(state.background),
   };
+  // A state sent before the main process saved the picked mode keeps the
+  // switch on the pick; the first one with it ends the wait.
+  if (pendingMode && agentState.mode === pendingMode) {
+    pendingMode = null;
+    clearTimeout(pendingModeTimer);
+  }
   renderAgent();
   renderAgentBadges();
 });

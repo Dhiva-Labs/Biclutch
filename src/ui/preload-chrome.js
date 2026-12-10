@@ -7,6 +7,7 @@ const SEND = new Set([
   'nav:go', 'find:start', 'find:stop', 'chrome:overlay', 'win:ctl', 'menu:popup', 'downloads:open',
   'tabs:move', 'tabs:mute', 'tabs:zoom-reset', 'settings:open',
   'agent:toggle-share', 'agent:take-back', 'agent:approve', 'agent:background-stop', 'panel:toggle',
+  'mode:set',
 ]);
 const INVOKE = new Set(['omni:suggest', 'tab:star', 'shield:info', 'shield:toggle-site', 'shield:clear-site']);
 const ON = new Set([

@@ -201,8 +201,10 @@ svg { display: block; }
 #toolbar > button svg { width: 19px; height: 19px; }
 #toolbar > button.open { background: var(--accent-soft); color: var(--accent); }
 
+/* The address field keeps some room whatever else the toolbar shows: the
+   mode switch is the one that gives way (see #mode-switch). */
 #omnibox {
-  flex: 1; height: 36px; margin: 0 8px; padding: 0 4px 0 12px; min-width: 0;
+  flex: 1; height: 36px; margin: 0 8px; padding: 0 4px 0 12px; min-width: 120px;
   display: flex; align-items: center; gap: 8px;
   background: var(--omni-bg); border: 1px solid transparent; border-radius: 18px;
   transition: background-color 0.12s, border-color 0.12s;
@@ -241,6 +243,34 @@ svg { display: block; }
 #btn-star.starred { color: var(--accent); }
 #btn-star.starred #star-path { fill: var(--accent); }
 
+/* Just browse | Browse with agents (Ctrl+Shift+M): a two-state switch that
+   reflects agent:state.mode. Normal windows only. It shrinks only as a last
+   resort, when the toolbar can't fit even with the address field at its
+   min-width. */
+#mode-switch {
+  flex: 0 1 auto; min-width: 0; display: flex; align-items: center; gap: 2px; height: 26px; padding: 2px; margin-right: 6px;
+  border-radius: 13px; background: var(--omni-bg);
+}
+#mode-switch button {
+  height: 22px; padding: 0 10px; border-radius: 11px; white-space: nowrap;
+  position: relative; min-width: 0; overflow: hidden; display: flex; align-items: center; justify-content: center;
+  font-size: 11.5px; font-weight: 600; line-height: 22px; color: var(--fg-dim);
+  transition: background-color 0.12s, color 0.12s, box-shadow 0.12s;
+}
+/* Icons stand in for the words only in very narrow windows (see the
+   media rules after the toolbar buttons). */
+#mode-switch .mode-ic { display: none; width: 14px; height: 14px; flex: none; }
+#mode-switch button:hover:not([aria-pressed="true"]) { color: var(--fg); background: var(--tab-hover); }
+#mode-switch button[aria-pressed="true"] { cursor: default; }
+#mode-switch button:focus-visible { outline-offset: 0; }
+#mode-browse[aria-pressed="true"] {
+  background: var(--pop-bg); color: var(--fg); box-shadow: 0 0 0 1px var(--border), 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+#mode-agents[aria-pressed="true"] { background: var(--agent); color: var(--agent-on); }
+/* Clicked, and waiting for the main process to apply the mode. */
+#mode-switch.pending { cursor: progress; }
+#mode-switch.pending button[aria-pressed="true"] { opacity: 0.7; }
+
 #toolbar > #btn-agent.shared,
 #toolbar > #btn-agent.shared:hover:not(:disabled) { background: var(--agent-soft); color: var(--agent); }
 /* No outside agent can connect: a warning dot on the hand-off button. */
@@ -264,6 +294,25 @@ svg { display: block; }
 #btn-agent-bg.ask #agent-bg-dot { animation: agent-ask-pulse 1s ease-out infinite; }
 #toolbar > #btn-assistant.open,
 #toolbar > #btn-assistant.open:hover:not(:disabled) { background: var(--agent-soft); color: var(--agent); }
+
+/* Narrow windows: the switch and the background chip get smaller so the
+   address field keeps room (the window can be 680px wide). */
+@media (max-width: 860px) {
+  #mode-switch { margin-right: 2px; }
+  #mode-switch button { padding: 0 7px; }
+  #agent-bg-label { display: none; }
+  #toolbar > #btn-agent-bg { padding: 0 9px 0 8px; margin: 0 2px; }
+}
+/* Narrower still, with the background chip showing too: both halves stay,
+   as icons. The words stay readable to screen readers and the titles say
+   what each half does. */
+@media (max-width: 760px) {
+  #toolbar:has(> #btn-agent-bg:not([hidden])) #mode-switch button { padding: 0 6px; }
+  #toolbar:has(> #btn-agent-bg:not([hidden])) #mode-switch .mode-ic { display: block; }
+  #toolbar:has(> #btn-agent-bg:not([hidden])) #mode-switch .mode-label {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+  }
+}
 
 #btn-shield .shield-check { opacity: 0; }
 #btn-shield.on { color: var(--accent); }

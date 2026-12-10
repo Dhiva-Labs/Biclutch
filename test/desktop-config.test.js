@@ -11,6 +11,9 @@ const {
   removeDesktopEntry,
   INVALID_JSON,
   SERVERS_NOT_OBJECT,
+  setJsonEntry,
+  removeJsonEntry,
+  jsonEntryStatus,
 } = require('../src/main/agent/desktop-config');
 
 const TMP_ROOT = path.join(__dirname, '..', '.tmp');
@@ -415,4 +418,87 @@ test('install then remove round-trips the other content', () => {
   removeDesktopEntry({ configPath });
   assert.deepStrictEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')), OTHER);
   assert.strictEqual(desktopStatus({ configPath }).installed, false);
+});
+
+// ---------------------------------------------------------------- other apps' files (JSON with comments)
+
+test('the shared editor works on any top-level object and keeps comments and trailing commas', () => {
+  const opts = { label: 'Zed', container: 'context_servers', jsonc: true };
+  const ENTRY = { command: '/opt/b', args: ['--mcp-stdio'] };
+  const block = (indent) => JSON.stringify(ENTRY, null, 2).replace(/\n/g, `\n${indent}`);
+  const cases = [
+    // [before, after set]; removing again gives back `before` exactly.
+    [
+      '{\n  "context_servers": {\n    // "old": { "command": "x" }\n  }\n}\n',
+      `{\n  "context_servers": {\n    // "old": { "command": "x" }\n    "biclutch": ${block('    ')}\n  }\n}\n`,
+    ],
+    [
+      '{\n  "context_servers": {\n    "other": { "command": "x" }, // other one\n  },\n  /* block */ "b": [1,2,],\n}\n',
+      `{\n  "context_servers": {\n    "other": { "command": "x" }, // other one\n    "biclutch": ${block('    ')},\n  },\n  /* block */ "b": [1,2,],\n}\n`,
+    ],
+    [
+      '{\n  "context_servers": {\n    "other": { "command": "x" } // other one\n  }\n}\n',
+      `{\n  "context_servers": {\n    "other": { "command": "x" }, // other one\n    "biclutch": ${block('    ')}\n  }\n}\n`,
+    ],
+    [
+      '{\n  "context_servers": {\n    "a": {},\n    // the next one\n    "z": {"command": "z"}\n  }\n}\n',
+      `{\n  "context_servers": {\n    "a": {},\n    // the next one\n    "z": {"command": "z"},\n    "biclutch": ${block('    ')}\n  }\n}\n`,
+    ],
+    [
+      '{"a": "http://x//y", /* c */ "context_servers": {"q": 1}}',
+      `{"a": "http://x//y", /* c */ "context_servers": {"q": 1, "biclutch": ${JSON.stringify(ENTRY)}}}`,
+    ],
+  ];
+  for (const [before, expected] of cases) {
+    const { configPath } = fresh();
+    writeConfig(configPath, before);
+    const result = setJsonEntry({ configPath, entry: ENTRY, ...opts });
+    assert.strictEqual(fs.readFileSync(configPath, 'utf8'), expected);
+    assert.strictEqual(result.changed, true);
+    assert.deepStrictEqual(result.entry, ENTRY);
+    assert.strictEqual(fs.readFileSync(`${configPath}.bak`, 'utf8'), before);
+    assert.strictEqual(removeJsonEntry({ configPath, ...opts }).installed, false);
+    assert.strictEqual(fs.readFileSync(configPath, 'utf8'), before);
+  }
+});
+
+test('removing an entry keeps the comments around it', () => {
+  const opts = { label: 'VS Code', container: 'servers', jsonc: true };
+  const cases = [
+    [
+      '{\n  "servers": {\n    "a": 1, // note on a\n    "biclutch": { "command": "b" }\n  }\n}\n',
+      '{\n  "servers": {\n    "a": 1 // note on a\n  }\n}\n',
+    ],
+    [
+      '{\n  "servers": {\n    "biclutch": { "command": "b" }, // ours\n    // about z\n    "z": 2\n  }\n}\n',
+      '{\n  "servers": {\n    // about z\n    "z": 2\n  }\n}\n',
+    ],
+    [
+      '{\n  "servers": {\n    // only comments stay\n    "biclutch": { "command": "b" }\n  }\n}\n',
+      '{\n  "servers": {\n    // only comments stay\n  }\n}\n',
+    ],
+  ];
+  for (const [before, expected] of cases) {
+    const { configPath } = fresh();
+    writeConfig(configPath, before);
+    removeJsonEntry({ configPath, ...opts });
+    assert.strictEqual(fs.readFileSync(configPath, 'utf8'), expected);
+  }
+});
+
+test('JSON with comments is refused in strict mode, and an edit that would lose comments is refused', () => {
+  const { configPath } = fresh();
+  writeConfig(configPath, '{ // c\n "mcpServers": {} }');
+  assert.strictEqual(jsonEntryStatus({ configPath }).error, INVALID_JSON);
+  assert.strictEqual(jsonEntryStatus({ configPath, jsonc: true }).error, '');
+  // Duplicate keys make the byte-preserving edit fail its check; with
+  // comments the file is left alone rather than rewritten without them.
+  const dup = '{ // keep me\n "servers": {"biclutch": {"command": "old"}, "a": {}, "biclutch": {"command": "b"}} }';
+  writeConfig(configPath, dup);
+  assert.throws(() => removeJsonEntry({ configPath, label: 'VS Code', container: 'servers', jsonc: true }), /without losing its comments/);
+  assert.strictEqual(fs.readFileSync(configPath, 'utf8'), dup);
+  // An empty file is `{}` only where the app reads it so.
+  writeConfig(configPath, '');
+  assert.strictEqual(jsonEntryStatus({ configPath, jsonc: true }).error, INVALID_JSON);
+  assert.strictEqual(jsonEntryStatus({ configPath, jsonc: true, allowEmpty: true }).error, '');
 });

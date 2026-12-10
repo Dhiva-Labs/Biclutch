@@ -55,9 +55,34 @@ function buildMenus(ctx) {
     nextTab: withWin((w) => w.tabs.cycle(1)),
     prevTab: withWin((w) => w.tabs.cycle(-1)),
     tabIndex: (i) => withWin((w) => w.tabs.activateIndex(i))(),
+    // Just browse / Browse with agents (ipc.js switchMode, set up after the menus).
+    setMode: (mode) => {
+      if (typeof ctx.setMode !== 'function') return;
+      ctx.setMode(mode, ctx.wm.focused()).catch((err) => console.error('[mode] switch failed:', err.message));
+    },
+    toggleMode: () => actions.setMode(currentMode() === 'agents' ? 'browse' : 'agents'),
   };
 
-  const template = [
+  /** 'agents' or 'browse'; not chosen yet counts as browse. */
+  function currentMode() {
+    return ctx.stores.settings.get().mode === 'agents' ? 'agents' : 'browse';
+  }
+
+  /**
+   * The two mode radio items. CmdOrCtrl+Shift+M sits on the one that is not
+   * checked, so it switches to the other mode; syncMode() moves it after
+   * each change. `register: false` only shows it (popup menus).
+   */
+  function modeItems({ register = true } = {}) {
+    const mode = currentMode();
+    const shortcut = (target) => (mode === target ? {} : { accelerator: 'CmdOrCtrl+Shift+M', registerAccelerator: register });
+    return [
+      { id: 'mode-browse', label: 'Just browse', type: 'radio', checked: mode === 'browse', ...shortcut('browse'), click: () => actions.setMode('browse') },
+      { id: 'mode-agents', label: 'Browse with agents', type: 'radio', checked: mode === 'agents', ...shortcut('agents'), click: () => actions.setMode('agents') },
+    ];
+  }
+
+  const template = () => [
     {
       label: 'File',
       submenu: [
@@ -130,9 +155,23 @@ function buildMenus(ctx) {
         { label: `About ${ctx.product.name}`, click: () => actions.openPage('about') },
       ],
     },
+    {
+      label: 'Agents',
+      submenu: [
+        ...modeItems(),
+        { type: 'separator' },
+        { label: 'Connect AI apps…', click: () => actions.openPage('connect') },
+        { label: 'Agent Activity', click: () => actions.openPage('activity') },
+      ],
+    },
   ];
 
-  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template()));
+
+  /** Rebuilds the application menu after the mode changed, so the right item is checked. */
+  function syncMode() {
+    Menu.setApplicationMenu(Menu.buildFromTemplate(template()));
+  }
 
   function hamburgerMenu(fwin) {
     const menu = Menu.buildFromTemplate([
@@ -145,6 +184,9 @@ function buildMenus(ctx) {
       { label: 'Downloads', click: () => actions.openPage('downloads') },
       // What the agent did and asked, in agents mode.
       { label: 'Agent Activity', visible: ctx.stores.settings.get().mode === 'agents', click: () => actions.openPage('activity') },
+      { type: 'separator' },
+      ...modeItems({ register: false }),
+      { label: 'Connect AI apps…', click: () => actions.openPage('connect') },
       { type: 'separator' },
       { label: 'Zoom In', click: () => actions.zoom(0.5) },
       { label: 'Zoom Out', click: () => actions.zoom(-0.5) },
@@ -215,7 +257,7 @@ function buildMenus(ctx) {
     popup(Menu.buildFromTemplate(items), fwin);
   }
 
-  return { actions, hamburgerMenu, pageContextMenu };
+  return { actions, hamburgerMenu, pageContextMenu, syncMode };
 }
 
 module.exports = { buildMenus };
