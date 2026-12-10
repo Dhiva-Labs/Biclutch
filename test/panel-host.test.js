@@ -163,7 +163,9 @@ describe('settings', () => {
     );
     assert.deepStrictEqual(info.settings, { provider: 'anthropic', baseUrl: '', model: '', effort: 'high', fallbacks: true });
     assert.strictEqual(Object.values(info.keys).every((v) => v === false), true);
-    assert.deepStrictEqual(info.keyStore, { ok: true, backend: 'gnome_libsecret', weak: false });
+    assert.deepStrictEqual(Object.keys(info.sessionKeys), Object.keys(info.keys));
+    assert.strictEqual(Object.values(info.sessionKeys).every((v) => v === false), true);
+    assert.deepStrictEqual(info.keyStore, { ok: true, backend: 'gnome_libsecret', weak: false, sessionOnlyAvailable: true });
   });
 
   test('save rejects unknown providers, non-http base URLs, bad effort, fallbacks and long models', () => {
@@ -216,6 +218,169 @@ describe('settings', () => {
   });
 });
 
+describe('keys for this session only', () => {
+  /** safeStorage on Linux without a keyring: basic_text, and isEncryptionAvailable() is false. */
+  function noKeyring() {
+    return { ...fakeSafeStorage(), isEncryptionAvailable: () => false, getSelectedStorageBackend: () => 'basic_text' };
+  }
+
+  const keysFile = (userData) => path.join(userData, 'assistant-keys.json');
+
+  test('setKey with sessionOnly keeps the key in memory, reports it, and never writes it', () => {
+    const { host, stores, userData } = makeHost();
+    const win = fakeWindow();
+    const info = host.setKey('anthropic', KEY, { sessionOnly: true });
+    assert.strictEqual(info.keys.anthropic, true);
+    assert.strictEqual(info.sessionKeys.anthropic, true);
+    assert.strictEqual(info.sessionKeys.openai, false);
+    assert.ok(!JSON.stringify(info).includes(KEY), 'the reply has only booleans');
+    assert.ok(!JSON.stringify(stores.settings.data).includes(KEY));
+    assert.strictEqual(fs.existsSync(keysFile(userData)), false, 'no keys file');
+    const st = host.state(win);
+    assert.strictEqual(st.configured, true);
+    assert.ok(!JSON.stringify(st).includes(KEY));
+    assert.strictEqual(host.setup().key, KEY, 'the run gets the session key');
+  });
+
+  test('a restart forgets the session key; a saved key of another provider survives', () => {
+    const { host, stores, agents, userData } = makeHost();
+    host.setKey('openai', 'sk-openai-saved-0001');
+    host.setKey('anthropic', KEY, { sessionOnly: true });
+    const raw = fs.readFileSync(keysFile(userData), 'utf8');
+    assert.ok(!raw.includes(KEY));
+    assert.deepStrictEqual(Object.keys(JSON.parse(raw)), ['openai']);
+    const again = new AssistantHost({ stores, agents }, { safeStorage: fakeSafeStorage(), userData, tools: TOOLS });
+    const info = again.settingsInfo();
+    assert.strictEqual(info.keys.anthropic, false);
+    assert.strictEqual(info.sessionKeys.anthropic, false);
+    assert.strictEqual(info.keys.openai, true);
+    assert.strictEqual(again.state(fakeWindow()).configured, false);
+  });
+
+  test('without a keyring: saving is refused, a session key works, and clearKey forgets it', () => {
+    const { host, userData } = makeHost({ deps: { safeStorage: noKeyring() } });
+    const win = fakeWindow();
+    let info = host.settingsInfo();
+    assert.deepStrictEqual(info.keyStore, { ok: false, backend: 'basic_text', weak: true, sessionOnlyAvailable: true });
+    assert.throws(() => host.setKey('anthropic', KEY), /Secure storage isn't available/);
+    assert.throws(() => host.setKey('anthropic', KEY, { sessionOnly: false }), /Secure storage isn't available/);
+    assert.strictEqual(host.state(win).configured, false);
+    assert.strictEqual(host.state(win).keyWeak, false, 'saving is refused, so no key is on disk to be weakly stored');
+
+    info = host.setKey('anthropic', KEY, { sessionOnly: true });
+    assert.strictEqual(info.keys.anthropic, true);
+    assert.strictEqual(info.sessionKeys.anthropic, true);
+    let st = host.state(win);
+    assert.strictEqual(st.configured, true);
+    assert.strictEqual(st.keyWeak, false, 'a session key is never on disk, so it is not weakly stored');
+    assert.strictEqual(fs.existsSync(keysFile(userData)), false);
+
+    info = host.clearKey('anthropic');
+    assert.strictEqual(info.keys.anthropic, false);
+    assert.strictEqual(info.sessionKeys.anthropic, false);
+    st = host.state(win);
+    assert.strictEqual(st.configured, false);
+    assert.strictEqual(fs.existsSync(keysFile(userData)), false);
+  });
+
+  test('the session key is used for model lists and connection tests', async () => {
+    const seen = [];
+    const { host } = makeHost({
+      deps: {
+        safeStorage: noKeyring(),
+        listModels: async ({ key }) => { seen.push(`list:${key}`); return ['m1']; },
+        anthropicClient: (key) => ({ models: { list: async () => { seen.push(`claude:${key}`); return { data: [] }; } } }),
+      },
+    });
+    host.setKey('openai', KEY, { sessionOnly: true });
+    await host.models({ provider: 'openai' });
+    host.setKey('anthropic', KEY, { sessionOnly: true });
+    const res = await host.test();
+    assert.strictEqual(res.ok, true, res.message);
+    assert.deepStrictEqual(seen, [`list:${KEY}`, `claude:${KEY}`]);
+  });
+
+  test('saving a key for good replaces the session key; setKey pushes state to open panels', () => {
+    const { host, userData } = makeHost();
+    const win = fakeWindow();
+    host.state(win); // opens the window's slot
+    host.setKey('anthropic', 'sk-session-abcdefghij', { sessionOnly: true });
+    assert.ok(win.sent.some((s) => s.event.type === 'tab'), 'the panel is told to refresh');
+    const info = host.setKey('anthropic', KEY);
+    assert.strictEqual(info.sessionKeys.anthropic, false);
+    assert.strictEqual(info.keys.anthropic, true);
+    assert.ok(fs.readFileSync(keysFile(userData), 'utf8').includes('anthropic'));
+    assert.strictEqual(host.setup().key, KEY);
+  });
+
+  test('sessionOnly must be a boolean; unknown providers are refused', () => {
+    const { host } = makeHost();
+    assert.throws(() => host.setKey('anthropic', KEY, { sessionOnly: 'yes' }), /sessionOnly must be true or false/);
+    assert.throws(() => host.setKey('anthropic', KEY, { sessionOnly: 1 }), /sessionOnly must be true or false/);
+    assert.throws(() => host.setKey('evil', KEY, { sessionOnly: true }), /known assistant provider/);
+    assert.strictEqual(host.settingsInfo().keys.anthropic, false);
+  });
+
+  test('clearKey drops a session key first; a saved key under it is used again', () => {
+    const { host, userData } = makeHost();
+    host.setKey('anthropic', 'sk-ant-saved-key-0001');
+    host.setKey('anthropic', KEY, { sessionOnly: true });
+    let info = host.clearKey('anthropic');
+    assert.strictEqual(info.keys.anthropic, true, 'the saved key is still set');
+    assert.strictEqual(info.sessionKeys.anthropic, false);
+    assert.strictEqual(host.setup().key, 'sk-ant-saved-key-0001');
+    assert.deepStrictEqual(Object.keys(JSON.parse(fs.readFileSync(keysFile(userData), 'utf8'))), ['anthropic']);
+    info = host.clearKey('anthropic');
+    assert.strictEqual(info.keys.anthropic, false);
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(keysFile(userData), 'utf8')), {});
+  });
+
+  test('clearKey tells open panels to refresh even when removing the key fails', () => {
+    const fake = {
+      has: () => false,
+      get: () => '',
+      set() { },
+      clear() { throw new Error('The key file couldn\'t be read.'); },
+      available: () => ({ ok: true, backend: 'keychain', weak: false }),
+    };
+    const { host } = makeHost({ deps: { keyStore: fake } });
+    const win = fakeWindow();
+    host.state(win); // opens the window's slot
+    assert.throws(() => host.clearKey('anthropic'), /couldn't be read/);
+    assert.ok(win.sent.some((s) => s.event.type === 'tab'), 'the panel is told to refresh');
+  });
+
+  test('keyWeak follows a saved key on a weak store, also under a session key', () => {
+    const safe = { ...fakeSafeStorage(), getSelectedStorageBackend: () => 'basic_text' };
+    const { host } = makeHost({ deps: { safeStorage: safe } });
+    const win = fakeWindow();
+    host.setKey('anthropic', KEY, { sessionOnly: true });
+    assert.strictEqual(host.state(win).keyWeak, false, 'only a session key: nothing on disk');
+    host.setKey('anthropic', 'sk-ant-saved-key-0001');
+    host.setKey('anthropic', KEY, { sessionOnly: true });
+    assert.strictEqual(host.state(win).keyWeak, true, 'the saved key under the session key is still on disk');
+    host.clearKey('anthropic');
+    assert.strictEqual(host.state(win).keyWeak, true);
+    host.clearKey('anthropic');
+    assert.strictEqual(host.state(win).keyWeak, false);
+  });
+
+  test('a key store without isSessionOnly reports no session keys', () => {
+    const fake = {
+      has: (id) => id === 'anthropic',
+      get: () => KEY,
+      set() { },
+      clear() { },
+      available: () => ({ ok: true, backend: 'keychain', weak: false }),
+    };
+    const { host } = makeHost({ deps: { keyStore: fake } });
+    const info = host.settingsInfo();
+    assert.strictEqual(info.keys.anthropic, true);
+    assert.strictEqual(info.sessionKeys.anthropic, false);
+  });
+});
+
+
 describe('state and send', () => {
   test('state says configured only with a key, base URL and model as the preset needs', () => {
     const { host, stores } = makeHost();
@@ -242,12 +407,31 @@ describe('state and send', () => {
     assert.strictEqual(st.model, 'fake-model');
   });
 
-  test('keyWeak is true for keyed presets on a basic_text key store', () => {
+  test('keyWeak is true for keyed presets with a key saved on a basic_text key store', () => {
     const safe = { ...fakeSafeStorage(), getSelectedStorageBackend: () => 'basic_text' };
     const { host, stores } = makeHost({ deps: { safeStorage: safe } });
     const win = fakeWindow();
+    assert.strictEqual(host.state(win).keyWeak, false, 'no key saved yet');
+    host.setKey('anthropic', KEY);
     assert.strictEqual(host.state(win).keyWeak, true);
     stores.settings.data.assistant = { ...CUSTOM };
+    assert.strictEqual(host.state(win).keyWeak, false);
+  });
+
+  test('keyWeak works with a key store without hasSaved', () => {
+    let session = false;
+    const fake = {
+      has: (id) => id === 'anthropic',
+      isSessionOnly: () => session,
+      get: () => KEY,
+      set() { },
+      clear() { },
+      available: () => ({ ok: true, backend: 'basic_text', weak: true }),
+    };
+    const { host } = makeHost({ deps: { keyStore: fake } });
+    const win = fakeWindow();
+    assert.strictEqual(host.state(win).keyWeak, true);
+    session = true;
     assert.strictEqual(host.state(win).keyWeak, false);
   });
 
@@ -589,7 +773,7 @@ describe('bridge: stdio connection details and Claude Desktop config', () => {
 
   test('statePayload reports running and error', () => {
     const st = makeBridge({ mode: 'browse' }).statePayload();
-    assert.deepStrictEqual(st, { mode: 'browse', running: false, error: '', tabs: {} });
+    assert.deepStrictEqual(st, { mode: 'browse', running: false, error: '', tabs: {}, pending: null });
   });
 
   test('desktop install and remove use BICLUTCH_CLAUDE_DESKTOP_CONFIG and keep other servers', () => {

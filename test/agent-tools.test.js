@@ -94,7 +94,13 @@ function setup({ blocked = ['lastpass.com'], accessible } = {}) {
       if (tabId !== 7) throw new Error(TOOK_BACK);
       return { tab, win: { id: 1 }, signal: ac.signal };
     },
-    activity(tabId, text) { log.push(['activity', tabId, text]); },
+    activity(tabId, text, kind) { log.push(kind ? ['activity', tabId, text, kind] : ['activity', tabId, text]); },
+    // Approval prompts: the person's answer, and what was asked.
+    answer: true,
+    async requestApproval(tabId, text, opts) {
+      log.push(['approval', tabId, text, !!(opts && opts.signal)]);
+      return this.answer;
+    },
     blockedHosts() { return this.blocked; },
     listAccessible() { log.push(['listAccessible']); return this.accessible; },
     async openTab(url) { log.push(['openTab', url]); return opened; },
@@ -110,7 +116,13 @@ function setup({ blocked = ['lastpass.com'], accessible } = {}) {
     calls.push({ name, args, signal: opts && opts.signal });
     return typeof result === 'function' ? result(...args) : result;
   };
+  // What a click would press, as driver.elementCenter reports it (not in `calls`).
+  const targets = { e3: { role: 'button', name: 'Sign in', tag: 'button', type: 'submit' } };
   const fakeDriver = {
+    async elementCenter(wcArg, ref) {
+      log.push(['elementCenter', ref]);
+      return targets[ref] || { role: 'button', name: '', tag: 'button', type: 'submit' };
+    },
     snapshot: record('snapshot', SNAPSHOT),
     click: record('click', { role: 'button', name: 'Sign in', coveredBy: '' }),
     typeText: record('typeText', { role: 'textbox', name: 'Email' }),
@@ -125,7 +137,7 @@ function setup({ blocked = ['lastpass.com'], accessible } = {}) {
   const tools = createTools(bridge, fakeDriver);
   const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
   const call = (name, args, ctx) => byName[name].handler(args, ctx);
-  return { log, ac, wc, tab, opened, bridge, calls, fakeDriver, tools, byName, call };
+  return { log, ac, wc, tab, opened, bridge, calls, fakeDriver, targets, tools, byName, call };
 }
 
 const textOf = (result) => {
@@ -402,7 +414,7 @@ describe('results', () => {
     const { log, opened, calls, call } = setup();
     const text = textOf(await call('open_tab', { url: 'https://Example.com' }));
     assert.deepStrictEqual(log.find((e) => e[0] === 'openTab'), ['openTab', 'https://example.com/']);
-    assert.deepStrictEqual(log.find((e) => e[0] === 'activity'), ['activity', 9, 'Opened example.com']);
+    assert.deepStrictEqual(log.find((e) => e[0] === 'activity'), ['activity', 9, 'Opened example.com', 'access']);
     assert.equal(calls[0].name, 'settle');
     assert.equal(calls[0].args[0], opened.wc);
     assert.equal(text, 'Opened tabId 9: https://example.com/\nTitle: Example');
@@ -618,6 +630,7 @@ describe('results', () => {
     const { log, tab, call } = setup();
     const text = textOf(await call('release_tab', { tabId: 7 }));
     assert.deepStrictEqual(log.find((e) => e[0] === 'takeBack'), ['takeBack', tab, 'agent']);
+    assert.deepStrictEqual(log.find((e) => e[0] === 'activity'), ['activity', 7, 'Giving the tab back', 'access']);
     assert.equal(text, 'Tab 7 is back with the person. You can no longer use it.');
   });
 
@@ -646,6 +659,108 @@ describe('results', () => {
       message: 'The page was still loading after 3 s, so "Welcome" could not be looked for. '
         + 'Call wait_for again, or reload the page with navigate {action: "reload"}.',
     });
+  });
+});
+
+describe('approval prompts before risky actions', () => {
+  const NOT_ASKED = (log) => !log.some((e) => e[0] === 'approval');
+
+  test('the click, type and press_key descriptions say risky actions ask the person first', () => {
+    const { byName } = setup();
+    for (const name of ['click', 'type', 'press_key']) assert.match(byName[name].description, /asks the person/, name);
+  });
+
+  test('a click on a harmless element looks it up and goes ahead without asking', async () => {
+    const { log, calls, call } = setup();
+    assert.match(textOf(await call('click', { tabId: 7, ref: 'e3' })), /^Clicked button "Sign in"/);
+    assert.deepStrictEqual(log.find((e) => e[0] === 'elementCenter'), ['elementCenter', 'e3']);
+    assert.ok(NOT_ASKED(log));
+    assert.equal(calls.length, 1);
+  });
+
+  test('a click on a Buy or Delete button asks first, with the call\'s signal, and clicks only on yes', async () => {
+    const { log, bridge, calls, targets, call } = setup();
+    targets.e9 = { role: 'button', name: 'Place your order', tag: 'button', type: 'submit' };
+    const ok = await call('click', { tabId: 7, ref: 'e9' });
+    assert.ok(!ok.isError);
+    assert.deepStrictEqual(log.find((e) => e[0] === 'approval'), ['approval', 7, 'click “Place your order”', true]);
+    // Asked before anything was recorded or clicked.
+    assert.ok(log.findIndex((e) => e[0] === 'approval') < log.findIndex((e) => e[0] === 'activity'));
+    assert.equal(calls.filter((c) => c.name === 'click').length, 1);
+    bridge.answer = false;
+    const no = await call('click', { tabId: 7, ref: 'e9' });
+    assert.deepStrictEqual(no, { content: [{ type: 'text', text: 'The person said no to "click “Place your order”".' }], isError: true });
+    assert.equal(calls.filter((c) => c.name === 'click').length, 1);
+    assert.equal(log.filter((e) => e[0] === 'activity').length, 1, 'a refused click records no action');
+  });
+
+  test('type looks up the form only with submit, and asks when its submit button is risky', async () => {
+    const { log, bridge, calls, fakeDriver, call } = setup();
+    const looked = [];
+    fakeDriver.submitContext = async (wcArg, ref) => {
+      looked.push(ref);
+      return { field: { tag: 'input', type: 'text', role: 'textbox', name: 'Email', editable: true }, form: true, submits: ['Subscribe'] };
+    };
+    await call('type', { tabId: 7, ref: 'e1', text: 'me@example.com' });
+    assert.deepStrictEqual(looked, []);
+    assert.ok(NOT_ASKED(log));
+    bridge.answer = false;
+    const res = await call('type', { tabId: 7, ref: 'e1', text: 'me@example.com', submit: true });
+    assert.deepStrictEqual(looked, ['e1']);
+    assert.equal(res.isError, true);
+    assert.equal(res.content[0].text, 'The person said no to "type into “Email” and press Enter, which submits “Subscribe”".');
+    assert.equal(calls.filter((c) => c.name === 'typeText').length, 1);
+  });
+
+  test('press_key looks up the focused element only for Enter and Space', async () => {
+    const { log, fakeDriver, call } = setup();
+    const looked = [];
+    fakeDriver.submitContext = async (wcArg, ref) => {
+      looked.push(ref);
+      return { field: { tag: 'button', type: 'submit', role: 'button', name: 'Delete account', editable: false }, form: true, submits: [] };
+    };
+    await call('press_key', { tabId: 7, key: 'Escape' });
+    await call('press_key', { tabId: 7, key: 'Tab' });
+    assert.deepStrictEqual(looked, []);
+    await call('press_key', { tabId: 7, key: 'Enter' });
+    await call('press_key', { tabId: 7, key: 'Space' });
+    // Once before the question and once after the yes, in case focus moved.
+    assert.deepStrictEqual(looked, [null, null, null, null]);
+    assert.deepStrictEqual(log.filter((e) => e[0] === 'approval').map((e) => e[2]),
+      ['press Enter on “Delete account”', 'press Space on “Delete account”']);
+  });
+
+  test('without a form lookup from the driver or the page, Enter and Space ask anyway, naming the site', async () => {
+    const { log, bridge, calls, fakeDriver, call } = setup();
+    // The fake webContents cannot run page code: the lookup gives nothing.
+    await call('type', { tabId: 7, ref: 'e1', text: 'x', submit: true });
+    await call('press_key', { tabId: 7, key: 'Enter' });
+    await call('press_key', { tabId: 7, key: 'Space' });
+    // A driver lookup that fails counts the same.
+    fakeDriver.submitContext = async () => { throw new Error('The page did not answer.'); };
+    bridge.answer = false;
+    const no = await call('press_key', { tabId: 7, key: 'Enter' });
+    assert.deepStrictEqual(log.filter((e) => e[0] === 'approval').map((e) => e[2]), [
+      'type into a field on example.com and press Enter (Biclutch could not check what that does)',
+      'press Enter on example.com (Biclutch could not check what that does)',
+      'press Space on example.com (Biclutch could not check what that does)',
+      'press Enter on example.com (Biclutch could not check what that does)',
+    ]);
+    assert.equal(no.isError, true);
+    assert.deepStrictEqual(calls.filter((c) => c.name === 'pressKey').map((c) => c.args[1]), ['Enter', 'Space']);
+    // Other keys still need no lookup and no question.
+    await call('press_key', { tabId: 7, key: 'Tab' });
+    assert.equal(log.filter((e) => e[0] === 'approval').length, 4);
+  });
+
+  test('focus in a frame from another site asks before Enter', async () => {
+    const { log, fakeDriver, call } = setup();
+    fakeDriver.submitContext = async () => ({
+      field: { tag: 'iframe', type: '', role: 'iframe', name: 'Secure card payment', editable: false }, form: false, submits: [],
+    });
+    await call('press_key', { tabId: 7, key: 'Enter' });
+    assert.deepStrictEqual(log.filter((e) => e[0] === 'approval').map((e) => e[2]),
+      ['press Enter in a frame on example.com (Biclutch could not check what that does)']);
   });
 });
 

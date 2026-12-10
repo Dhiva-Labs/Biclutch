@@ -3,8 +3,13 @@
 // API key storage for the built-in assistant (docs/assistant.md). Keys are
 // encrypted with Electron's safeStorage, which is injected so this file has no
 // Electron import and can be tested, and kept as base64 in a JSON file written
-// atomically with mode 0600. Keys never leave the main process: IPC exposes
-// only has() and available(), never a key.
+// atomically with mode 0600. A key can also be kept for this session only: it
+// then lives in memory, never on disk, and is gone when the app quits. That is
+// how the assistant works where safeStorage can't encrypt (Linux without a
+// keyring). A key for this session sits on top of a saved key: clear() drops
+// it first, and the saved key is used again until the next clear(). Keys never
+// leave the main process: IPC exposes only has(), hasSaved(), isSessionOnly()
+// and available(), never a key.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -17,7 +22,7 @@ const MAX_KEY = 8192;
 const FILE_MODE = 0o600;
 const DIR_MODE = 0o700;
 
-const UNAVAILABLE = 'Secure storage isn\'t available on this computer, so the key can\'t be saved.';
+const UNAVAILABLE = 'Secure storage isn\'t available on this computer, so the key can\'t be saved. You can use it for this session only.';
 const READ_FAILED = 'The key file couldn\'t be read.';
 
 function validProvider(provider) {
@@ -26,6 +31,15 @@ function validProvider(provider) {
 
 function checkProvider(provider) {
   if (!validProvider(provider)) throw new Error('That isn\'t a known assistant provider.');
+}
+
+/** `opts.sessionOnly`, which must be a boolean when given. */
+function sessionOnlyOption(opts) {
+  if (opts === undefined || opts === null) return false;
+  if (typeof opts !== 'object') throw new Error('The key options are not valid.');
+  if (opts.sessionOnly === undefined) return false;
+  if (typeof opts.sessionOnly !== 'boolean') throw new Error('sessionOnly must be true or false.');
+  return opts.sessionOnly;
 }
 
 function encryptionAvailable(safeStorage) {
@@ -52,25 +66,44 @@ class SecretStore {
     this.file = file;
     this._safeStorage = safeStorage;
     this._platform = platform;
+    this._session = new Map(); // provider -> key kept for this session only, never written
   }
 
-  /** `{ ok, backend, weak }`; weak when Linux has no keyring and keys are only obfuscated ('basic_text'). */
+  /**
+   * `{ ok, backend, weak, sessionOnlyAvailable }`; weak when Linux has no
+   * keyring and keys are only obfuscated ('basic_text'). Keys for this session
+   * only work everywhere, encrypted storage or not.
+   */
   available() {
     const backend = this._backend();
-    return { ok: encryptionAvailable(this._safeStorage), backend, weak: backend === 'basic_text' };
+    return { ok: encryptionAvailable(this._safeStorage), backend, weak: backend === 'basic_text', sessionOnlyAvailable: true };
   }
 
-  /** Encrypts and saves the key. An empty key clears it. Throws a plain message when it can't be saved. */
-  set(provider, key) {
+  /**
+   * Encrypts and saves the key, replacing a key kept for this session. With
+   * `{ sessionOnly: true }` it keeps the key in memory instead and leaves the
+   * file alone; it then wins over a saved key until clear() or a restart. An
+   * empty key removes both the saved key and the one for this session, or with
+   * `{ sessionOnly: true }` only the one for this session. Throws a plain
+   * message when it can't be saved.
+   */
+  set(provider, key, opts) {
     checkProvider(provider);
+    const sessionOnly = sessionOnlyOption(opts);
     if (key !== undefined && key !== null && typeof key !== 'string') throw new Error('The key must be text.');
     const value = (key || '').trim();
     if (!value) {
-      this.clear(provider);
+      // The file first, so a failure leaves both keys as they were.
+      if (!sessionOnly) this._clearSaved(provider);
+      this._session.delete(provider);
       return;
     }
     if (value.length > MAX_KEY) throw new Error('That key is too long.');
     if (CONTROL_CHARS.test(value)) throw new Error('That key has characters a key can\'t contain.');
+    if (sessionOnly) {
+      this._session.set(provider, value);
+      return;
+    }
     if (!encryptionAvailable(this._safeStorage)) throw new Error(UNAVAILABLE);
     let blob;
     try {
@@ -82,11 +115,13 @@ class SecretStore {
     const data = this._read({ strict: true });
     data[provider] = Buffer.from(blob).toString('base64');
     this._write(data);
+    this._session.delete(provider);
   }
 
-  /** The decrypted key, or '' when there is none or it can't be decrypted. */
+  /** The key for this session, else the decrypted saved key, or '' when there is none or it can't be decrypted. */
   get(provider) {
     if (!validProvider(provider)) return '';
+    if (this._session.has(provider)) return this._session.get(provider);
     const stored = this._read()[provider];
     if (!stored) return '';
     try {
@@ -97,14 +132,35 @@ class SecretStore {
     }
   }
 
-  /** Whether a key is saved. It does not decrypt, so it never triggers a keychain prompt. */
+  /** Whether a key is set, for this session or saved. It does not decrypt, so it never triggers a keychain prompt. */
   has(provider) {
+    return validProvider(provider) && (this._session.has(provider) || this.hasSaved(provider));
+  }
+
+  /** Whether a saved key is on disk, even under a key for this session. It does not decrypt either. */
+  hasSaved(provider) {
     return validProvider(provider) && Boolean(this._read()[provider]);
   }
 
-  /** Removes the key. Throws a plain message when the file can't be read or saved. */
+  /** Whether the key in use is kept for this session only. */
+  isSessionOnly(provider) {
+    return validProvider(provider) && this._session.has(provider);
+  }
+
+  /**
+   * Removes the key in use. That is the key for this session when there is
+   * one, which never touches the file: a saved key under it is used again and
+   * goes on the next clear(). Otherwise it is the saved key. Throws a plain
+   * message when the file can't be read or saved.
+   */
   clear(provider) {
     checkProvider(provider);
+    if (this._session.delete(provider)) return;
+    this._clearSaved(provider);
+  }
+
+  /** Removes the saved key from the file; throws a plain message when the file can't be read or saved. */
+  _clearSaved(provider) {
     const data = this._read({ strict: true });
     if (!Object.prototype.hasOwnProperty.call(data, provider)) return;
     delete data[provider];

@@ -24,7 +24,17 @@ const PORT_MAX = 32767;
 const BUSY_MS = 2000;
 // A tab a page opens this soon after the agent acted on it came from the agent.
 const POPUP_MS = 5000;
+// The activity log (biclutch://activity) is kept in memory only, never on disk.
 const ACTIVITY_LOG_CAP = 200;
+const LOG_KINDS = new Set(['action', 'approval', 'denied', 'access']);
+// How long a risky action waits for the person. Well under the MCP server's
+// 60 s call timeout, so the agent hears "no answer" rather than a timeout.
+const APPROVAL_TIMEOUT_MS = 45000;
+// A call that has already waited (for the tab, for the page) gets less: the
+// question ends this long before the call's deadline, leaving time for the
+// action itself, and is not shown at all with less than APPROVAL_MIN_MS left.
+const APPROVAL_MARGIN_MS = 10000;
+const APPROVAL_MIN_MS = 10000;
 
 const INSTRUCTIONS = [
   'You are connected to Biclutch, a web browser that a person uses themselves.',
@@ -33,6 +43,8 @@ const INSTRUCTIONS = [
   'Start with list_tabs, then snapshot to see the page and its element refs (e1, e2, ...).',
   'Refs change after the page navigates: take a new snapshot.',
   'Password and payment fields are for the person: ask them to fill those in.',
+  'Clicks and form submits that buy, pay, send, post, delete or agree to something wait for the person to allow them;',
+  'if they say no or do not answer, do not try another way: ask them in chat.',
   'When you are finished with a tab, call release_tab.',
 ].join(' ');
 
@@ -67,6 +79,7 @@ class AgentBridge {
     this._watched = new WeakSet();
     this._busyTimer = null;
     this._pending = Promise.resolve();
+    this._approvals = new Map(); // tabId -> { current: request | null, queue: request[] }
   }
 
   get settings() { return this.ctx.stores.settings.get(); }
@@ -89,6 +102,19 @@ class AgentBridge {
 
   blockedHosts() {
     return (this.settings.agents && this.settings.agents.blockedHosts) || [];
+  }
+
+  /** settings.agents.confirmRisky: ask before risky actions (on unless turned off). */
+  get confirmRisky() {
+    return !(this.settings.agents && this.settings.agents.confirmRisky === false);
+  }
+
+  setConfirmRisky(value) {
+    if (typeof value !== 'boolean') throw new Error('confirmRisky must be true or false.');
+    this.ctx.stores.settings.set({ agents: { confirmRisky: value } });
+    this.ctx.stores.settings.flush();
+    // Questions already showing stay until the person answers them.
+    return this.connectionInfo();
   }
 
   ensureToken() {
@@ -205,6 +231,7 @@ class AgentBridge {
       ...st,
       token,
       blockedHosts: this.blockedHosts(),
+      confirmRisky: this.confirmRisky,
       claudeCodeCommand: ready ? `claude mcp add --transport http biclutch ${st.url} --header "Authorization: Bearer ${token}"` : '',
       mcpJson: ready ? JSON.stringify({
         mcpServers: { biclutch: { type: 'http', url: st.url, headers: { Authorization: `Bearer ${token}` } } },
@@ -335,6 +362,7 @@ class AgentBridge {
       return false;
     }
     this._grant(tab, 'shared');
+    this._record(tab.id, 'You handed this tab to your agent', 'access');
     win.sendChrome('toast', { text: 'Your agent can now use this tab' });
     return true;
   }
@@ -342,6 +370,8 @@ class AgentBridge {
   takeBack(tab, reason = 'person') {
     const found = this.findTab(tab.id);
     if (!this.access.has(tab.id)) return false;
+    // release_tab records its own line, as the agent's action.
+    if (reason !== 'agent') this._record(tab.id, 'You took back this tab', 'access');
     this._end(tab.id, reason);
     if (found && reason === 'agent') found.win.sendChrome('toast', { text: 'Your agent gave this tab back' });
     this.broadcast();
@@ -384,6 +414,7 @@ class AgentBridge {
     const entry = this.access.get(tab.id);
     entry.openedBy = opener.id;
     entry.openedAt = Date.now();
+    this._record(tab.id, `A page in tab ${opener.id} opened this tab while your agent was using it`, 'access');
     return true;
   }
 
@@ -430,17 +461,205 @@ class AgentBridge {
     return { win: found.win, tab: found.tab, signal: entry.controller.signal };
   }
 
-  activity(tabId, text) {
+  /** Records what the agent is doing on a tab and shows it in the agent bar. `kind` as in the log. */
+  activity(tabId, text, kind = 'action') {
     const entry = this.access.get(Number(tabId));
     if (!entry) return;
     entry.last = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 140);
     entry.lastAt = Date.now();
-    this.log.push({ at: entry.lastAt, tabId: Number(tabId), text: entry.last });
-    if (this.log.length > ACTIVITY_LOG_CAP) this.log.splice(0, this.log.length - ACTIVITY_LOG_CAP);
+    this._record(tabId, entry.last, kind === 'access' ? 'access' : 'action', entry.lastAt);
     this.broadcast();
     clearTimeout(this._busyTimer);
     this._busyTimer = setTimeout(() => this.broadcast(), BUSY_MS + 50);
     if (this._busyTimer.unref) this._busyTimer.unref();
+  }
+
+  /** Adds a line to the in-memory activity log (oldest first, capped). */
+  _record(tabId, text, kind = 'action', at = Date.now()) {
+    this.log.push({
+      at,
+      tabId: Number(tabId),
+      text: String(text || '').replace(/\s+/g, ' ').trim().slice(0, 200),
+      kind: LOG_KINDS.has(kind) ? kind : 'action',
+    });
+    if (this.log.length > ACTIVITY_LOG_CAP) this.log.splice(0, this.log.length - ACTIVITY_LOG_CAP);
+  }
+
+  /** The activity log for biclutch://activity, newest first. */
+  activityLog() {
+    const out = [];
+    for (let i = this.log.length - 1; i >= 0; i--) {
+      const e = this.log[i];
+      out.push({ at: e.at, tabId: e.tabId, text: e.text, kind: e.kind || 'action' });
+    }
+    return out;
+  }
+
+  // ---------- approval prompts ----------
+
+  /**
+   * Asks the person, in the tab's agent bar, before a risky action described
+   * by `text` ("click “Place order”"). One question per tab at a time; a
+   * second one waits its turn. Resolves { allow, reason }, reason being
+   * 'off' (confirmRisky is off), 'allowed', 'denied', 'timeout', or 'stopped'
+   * (the signal aborted, the tab was taken back or closed, the mode changed).
+   * `deadline` (ms since the epoch) is when the tool call itself gives up: the
+   * question ends APPROVAL_MARGIN_MS before it, and with too little time left
+   * it is answered 'timeout' without being shown.
+   */
+  approval(tabId, text, { signal, timeoutMs = APPROVAL_TIMEOUT_MS, deadline } = {}) {
+    if (!this.confirmRisky) return Promise.resolve({ allow: true, reason: 'off' });
+    const id = Number(tabId);
+    if ((signal && signal.aborted) || !this.access.has(id)) return Promise.resolve({ allow: false, reason: 'stopped' });
+    const ms = Number(timeoutMs);
+    const end = Number(deadline);
+    return new Promise((resolve) => {
+      const req = {
+        id: crypto.randomBytes(12).toString('hex'),
+        tabId: id,
+        text: String(text || 'do something').replace(/\s+/g, ' ').trim().slice(0, 160),
+        timeoutMs: Number.isFinite(ms) && ms > 0 ? ms : APPROVAL_TIMEOUT_MS,
+        deadline: Number.isFinite(end) && end > 0 ? end : 0,
+        resolve,
+        signal: signal || null,
+        onAbort: null,
+        timer: null,
+        offInput: null,
+        shown: false,
+        done: false,
+      };
+      if (signal) {
+        req.onAbort = () => this._settle(req, false, 'stopped');
+        signal.addEventListener('abort', req.onAbort, { once: true });
+      }
+      let slot = this._approvals.get(id);
+      if (!slot) this._approvals.set(id, (slot = { current: null, queue: [] }));
+      slot.queue.push(req);
+      if (this._nextApproval(id)) this.broadcast();
+    });
+  }
+
+  /** Contract form of approval(): resolves true to go ahead. */
+  requestApproval(tabId, text, opts) {
+    return this.approval(tabId, text, opts).then((outcome) => outcome.allow);
+  }
+
+  /**
+   * The person's answer from the agent bar (`agent:approve`). With `win`, the
+   * question must be for a tab in that window. True when it was answered.
+   */
+  approve(id, allow, win) {
+    if (typeof id !== 'string' || !id) return false;
+    for (const slot of this._approvals.values()) {
+      const req = slot.current;
+      if (!req || req.id !== id) continue;
+      if (win) {
+        const found = this.findTab(req.tabId);
+        if (!found || found.win !== win) return false;
+      }
+      const yes = allow === true;
+      this._settle(req, yes, yes ? 'allowed' : 'denied');
+      return true;
+    }
+    return false;
+  }
+
+  /** The question showing for `tabId`: { id, tabId, text }, or null. */
+  pendingApproval(tabId) {
+    const slot = this._approvals.get(Number(tabId));
+    const req = slot && slot.current;
+    return req ? { id: req.id, tabId: req.tabId, text: req.text } : null;
+  }
+
+  /** Shows the next waiting question for the tab, if none is showing. True when one was shown. */
+  _nextApproval(tabId) {
+    const slot = this._approvals.get(tabId);
+    if (!slot || slot.current) return false;
+    for (;;) {
+      const req = slot.queue.shift();
+      if (!req) {
+        this._approvals.delete(tabId);
+        return false;
+      }
+      // The time the call has left, less what the action itself needs.
+      const left = req.deadline ? req.deadline - Date.now() - APPROVAL_MARGIN_MS : Infinity;
+      if (left < APPROVAL_MIN_MS) {
+        // Too late to ask: the agent hears "no answer" now, rather than a
+        // call timeout while the person may be pressing Allow.
+        req.done = true;
+        if (req.signal && req.onAbort) req.signal.removeEventListener('abort', req.onAbort);
+        this._record(tabId, `No time left to ask: ${req.text}`, 'denied');
+        req.resolve({ allow: false, reason: 'timeout' });
+        continue;
+      }
+      slot.current = req;
+      req.shown = true;
+      req.timer = setTimeout(() => this._settle(req, false, 'timeout'), Math.min(req.timeoutMs, left));
+      if (req.timer.unref) req.timer.unref();
+      req.offInput = this._escapeDenies(req);
+      this._record(tabId, `Wants to ${req.text}`, 'approval');
+      return true;
+    }
+  }
+
+  /**
+   * While the question shows, Escape pressed in the tab's page answers no, as
+   * it does in the agent bar: focus is usually on the page, not the chrome.
+   * Returns the function that stops listening, or null.
+   */
+  _escapeDenies(req) {
+    const found = this.findTab(req.tabId);
+    const wc = found && found.tab.wc;
+    if (!wc || typeof wc.on !== 'function' || typeof wc.removeListener !== 'function') return null;
+    const onInput = (event, input) => {
+      if (req.done || !input || input.type !== 'keyDown' || input.key !== 'Escape' || input.isAutoRepeat) return;
+      if (input.alt || input.control || input.meta || input.shift) return;
+      // Only while the agent bar shows it: the tab is its window's active
+      // one, and the page is not in HTML full screen (Escape leaves that).
+      const now = this.findTab(req.tabId);
+      const active = now && now.win.tabs ? now.win.tabs.active : null;
+      if (!active || active.id !== req.tabId || now.win.htmlFullscreen) return;
+      event.preventDefault();
+      this._settle(req, false, 'denied');
+    };
+    wc.on('before-input-event', onInput);
+    return () => {
+      try { wc.removeListener('before-input-event', onInput); } catch { /* destroyed */ }
+    };
+  }
+
+  _settle(req, allow, reason) {
+    if (req.done) return;
+    req.done = true;
+    clearTimeout(req.timer);
+    if (req.offInput) req.offInput();
+    if (req.signal && req.onAbort) req.signal.removeEventListener('abort', req.onAbort);
+    const slot = this._approvals.get(req.tabId);
+    if (slot) {
+      if (slot.current === req) slot.current = null;
+      else slot.queue = slot.queue.filter((r) => r !== req);
+    }
+    // Questions the person never saw leave no line.
+    if (req.shown) {
+      if (allow) this._record(req.tabId, `You allowed: ${req.text}`, 'approval');
+      else {
+        const how = reason === 'denied' ? 'You said no'
+          : reason === 'timeout' ? 'No answer in time' : 'Cancelled';
+        this._record(req.tabId, `${how}: ${req.text}`, 'denied');
+      }
+    }
+    req.resolve({ allow, reason });
+    if (slot) this._nextApproval(req.tabId);
+    this.broadcast();
+  }
+
+  /** Every question for the tab, showing or waiting, is answered no. */
+  _cancelApprovals(tabId) {
+    const slot = this._approvals.get(tabId);
+    if (!slot) return;
+    // Waiting ones first, so none of them is shown on the way out.
+    for (const req of [...slot.queue, ...(slot.current ? [slot.current] : [])]) this._settle(req, false, 'stopped');
+    this._approvals.delete(tabId);
   }
 
   onTabClosed(tabId) {
@@ -467,7 +686,11 @@ class AgentBridge {
         : reason === 'closed' ? 'The tab was closed.'
           : reason === 'blocked' ? 'The tab left the website it was handed over on.'
             : 'The person took back this tab.';
+    if (reason === 'mode' || reason === 'closed' || reason === 'blocked') {
+      this._record(tabId, `Access ended: ${msg.charAt(0).toLowerCase()}${msg.slice(1, -1)}`, 'access');
+    }
     entry.controller.abort(new Error(msg));
+    this._cancelApprovals(tabId);
   }
 
   _watch(tab) {
@@ -490,25 +713,35 @@ class AgentBridge {
 
   // ---------- chrome UI ----------
 
-  statePayload() {
+  /**
+   * agent:state for a chrome view. Each tab carries the question showing for
+   * it (pending: { id, tabId, text } | null); `pending` at the top is the one
+   * for `win`'s tabs, its active tab's first (null without `win`).
+   */
+  statePayload(win) {
     const tabs = {};
     const now = Date.now();
+    let pending = null;
+    const active = win && win.tabs ? win.tabs.active : null;
     for (const [id, entry] of this.access) {
       const found = this.findTab(id);
       if (!found || !this._allowed(found.tab, found.win)) continue;
-      tabs[id] = { access: entry.access, busy: now - entry.lastAt < BUSY_MS, last: entry.last };
+      const ask = this.pendingApproval(id);
+      tabs[id] = { access: entry.access, busy: now - entry.lastAt < BUSY_MS, last: entry.last, pending: ask };
+      if (ask && win && found.win === win && (!pending || (active && active.id === id))) pending = ask;
     }
     // running and error let the chrome say when no agent can connect.
-    return { mode: this.settings.mode, running: !!this.server, error: this.error, tabs };
+    return { mode: this.settings.mode, running: !!this.server, error: this.error, tabs, pending };
   }
 
   broadcast() {
-    const payload = this.statePayload();
     for (const w of this.ctx.wm.windows) {
-      w.sendChrome('agent:state', payload);
+      w.sendChrome('agent:state', this.statePayload(w));
       w.layout();
     }
   }
 }
 
-module.exports = { AgentBridge, PORT_MIN, PORT_MAX };
+module.exports = {
+  AgentBridge, PORT_MIN, PORT_MAX, APPROVAL_TIMEOUT_MS, APPROVAL_MARGIN_MS, APPROVAL_MIN_MS, ACTIVITY_LOG_CAP,
+};

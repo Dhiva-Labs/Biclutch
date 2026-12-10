@@ -31,6 +31,8 @@ const SETTINGS_DEFAULTS = {
       'lastpass.com', 'lastpass.eu', 'dashlane.com', 'passwords.google.com', 'passwords.google',
       'pass.proton.me', 'keepersecurity.com', 'keepersecurity.eu', 'nordpass.com',
     ],
+    // Ask the person before the agent clicks Buy, Pay, Send, Post, Delete and the like.
+    confirmRisky: true,
   },
   // Built-in assistant panel (docs/assistant.md). API keys are never kept
   // here: they live encrypted in <userData>/assistant-keys.json.

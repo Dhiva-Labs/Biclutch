@@ -6,12 +6,327 @@
 
 const policy = require('./policy');
 const { formatSnapshot, formatTabs, formatPageText, formatHidden } = require('./format');
-const { KEY_NAMES } = require('./page-driver');
+const { KEY_NAMES, WORLD_ID } = require('./page-driver');
+const { CALL_TIMEOUT_MS } = require('./mcp-server');
 
 const NAV_SETTLE_MS = 15000;
 const MAX_URL = 8192;
 const MAX_TYPE = 10000;
 const WAIT_MAX_MS = 30000;
+// Looking up a field's form before Enter is pressed: how long to wait for a
+// loading page, then for the page to answer, before asking the person anyway.
+const FORM_LOOKUP_LOAD_MS = 5000;
+const FORM_LOOKUP_MS = 3000;
+
+const NO_ANSWER = 'The person did not answer in time; ask them in chat before trying again.';
+
+// ---------- risky actions (docs/agent-mode.md, "Approval prompts") ----------
+
+// Words on a control that commits something the person may not want done for
+// them: spending money, sending or posting, deleting, booking, agreeing.
+const RISKY_WORDS = [
+  'buy', 'purchase', 'order', 'check out', 'checkout', 'pay', 'payment', 'donate', 'subscribe', 'unsubscribe',
+  'confirm', 'send', 'post', 'repost', 'publish', 'tweet', 'retweet', 'reply', 'share', 'delete', 'remove',
+  'erase', 'deactivate', 'transfer', 'withdraw', 'book', 'reserve', 'sign', 'accept', 'agree',
+];
+const RISKY_RE = new RegExp(`\\b(?:${RISKY_WORDS.map((w) => w.replace(' ', '[\\s-]*')).join('|')})\\b`, 'i');
+// Phrases with one of those words that only sign in or look something up.
+const SAFE_PHRASES = new RegExp([
+  '\\bsign[\\s-]*(?:in|up|out|on|off)\\b',
+  '\\b(?:order|purchase|booking)s?\\s+(?:history|status|details|summary)\\b',
+  '\\b(?:track|view|find)\\s+(?:your\\s+|my\\s+|an?\\s+)?(?:order|booking)s?\\b',
+].join('|'), 'gi');
+// Words on a text field whose Enter may send what was typed (chat and comment boxes).
+const COMPOSER_RE = /\b(?:message|comment|reply|chat|tweet|post|send|compose)\b/i;
+// Controls that only take input; clicking one acts on nothing.
+const FIELD_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'listbox', 'spinbutton', 'slider']);
+const TEXT_INPUT_TYPES = new Set(['', 'text', 'search', 'email', 'url', 'tel', 'password', 'number']);
+// Roles whose element acts when Enter (or Space, except links) is pressed on it.
+const PRESSABLE_ROLES = new Set([
+  'button', 'link', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'checkbox', 'radio', 'switch', 'tab', 'option',
+]);
+// <input> types that are buttons: Enter on one presses it alone. Enter on any
+// other input in a form (a checkbox, a radio button) submits the form.
+const BUTTON_INPUT_TYPES = new Set(['submit', 'button', 'image', 'reset']);
+// Focus inside one of these (a frame from another site) can't be looked into.
+const FRAME_TAGS = new Set(['iframe', 'frame', 'fencedframe', 'object', 'embed']);
+// Long link text is a headline or a result ("How to delete your account"),
+// not an action; buttons say what they do in a few words.
+const MAX_LINK_WORDS = 4;
+const MAX_NAME_WORDS = 10;
+
+function clean(text) {
+  return String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+}
+
+function words(text) {
+  const s = clean(text);
+  return s ? s.split(' ').length : 0;
+}
+
+/** The risky word in `text` ("order" in "Place your order"), lower-cased, or ''. */
+function riskyWord(text) {
+  const s = clean(text).replace(SAFE_PHRASES, ' ');
+  const m = s.match(RISKY_RE);
+  return m ? m[0].toLowerCase().replace(/[\s-]+/g, ' ') : '';
+}
+
+/** Text for the person, without double quotes (the refusal wraps it in them). */
+function quote(text, max = 60) {
+  return `“${short(clean(text).replace(/"/g, '\''), max)}”`;
+}
+
+function isTextField(info) {
+  const role = String(info.role || '').toLowerCase();
+  const tag = String(info.tag || '').toLowerCase();
+  const type = String(info.type || '').toLowerCase();
+  return FIELD_ROLES.has(role) || tag === 'select' || tag === 'textarea'
+    || (tag === 'input' && TEXT_INPUT_TYPES.has(type)) || info.editable === true;
+}
+
+/** The risky name a press on `info` would act on, or ''. */
+function pressedName(info) {
+  if (!info || typeof info !== 'object' || isTextField(info)) return '';
+  const role = String(info.role || '').toLowerCase();
+  const limit = role === 'link' ? MAX_LINK_WORDS : MAX_NAME_WORDS;
+  for (const candidate of [info.name, info.value, info.text]) {
+    const name = clean(candidate);
+    if (name && words(name) <= limit && riskyWord(name)) return name;
+  }
+  return '';
+}
+
+/**
+ * What a click on the element `info` describes (driver.elementCenter: role,
+ * name, tag, type) would do, for the approval prompt, or '' when not risky.
+ */
+function clickRisk(info) {
+  const name = pressedName(info);
+  if (name) return `click ${quote(name)}`;
+  const over = riskyCover(info);
+  if (over) {
+    const own = clean(info.name);
+    return `click ${own ? quote(own, 40) : 'an element'}, which may press ${quote(over)} on top of it`;
+  }
+  return '';
+}
+
+/** The risky name of something on top of the element that takes the click (coveredBy: `tag#id "name"`), or ''. */
+function riskyCover(info) {
+  const cover = info && typeof info.coveredBy === 'string' ? info.coveredBy.match(/"(.+)"\s*$/) : null;
+  const over = cover ? clean(cover[1]) : '';
+  return over && words(over) <= MAX_NAME_WORDS && riskyWord(over) ? over : '';
+}
+
+/**
+ * What changed between the element as the person was asked about it and as
+ * it is now, when the change makes the click do something else risky (a
+ * Delete dialog now on top of the approved button), or ''.
+ */
+function clickChange(before, after) {
+  const name = pressedName(after);
+  if (name && name !== pressedName(before)) return `the element now reads ${quote(name)}`;
+  const over = riskyCover(after);
+  if (over && over !== riskyCover(before)) return `${quote(over)} is now on top of the element and would take the click`;
+  return '';
+}
+
+/** The first risky submit control name in `context.submits`, or ''. */
+function riskySubmit(context) {
+  const submits = context && Array.isArray(context.submits) ? context.submits : [];
+  return submits.map(clean).find((name) => name && words(name) <= MAX_NAME_WORDS && riskyWord(name)) || '';
+}
+
+/**
+ * What pressing Enter (type with submit, press_key Enter) or Space would do,
+ * or '' when not risky. `context` is { field, form, submits } from the page:
+ * the field typed into or the focused element ({ tag, type, role, name,
+ * editable }), whether it is in a form, and the names of that form's submit
+ * controls. Without a context (the page could not be asked) or with focus in
+ * a frame from another site, what the key does is unknown, and that is asked
+ * about too; `site` (the tab's host) names the page in that question.
+ */
+function submitRisk({ action = 'press_key', key = 'Enter', context, site = '' } = {}) {
+  const typing = action === 'type';
+  if (key !== 'Enter' && (typing || key !== 'Space')) return '';
+  const where = site ? `on ${clean(site).replace(/"/g, '')}` : 'on this page';
+  const unchecked = 'Biclutch could not check what that does';
+  if (!context || typeof context !== 'object') {
+    return typing ? `type into a field ${where} and press Enter (${unchecked})` : `press ${key} ${where} (${unchecked})`;
+  }
+  const field = context.field;
+  // No field: the ref is gone (the action reports it) or nothing has focus.
+  if (!field || typeof field !== 'object') return '';
+  const role = String(field.role || '').toLowerCase();
+  const tag = String(field.tag || '').toLowerCase();
+  const type = String(field.type || '').toLowerCase();
+  if (FRAME_TAGS.has(tag)) {
+    return typing ? `type into a frame ${where} and press Enter (${unchecked})` : `press ${key} in a frame ${where} (${unchecked})`;
+  }
+  const textField = isTextField(field);
+  const buttonLike = tag === 'button' || (tag === 'input' && BUTTON_INPUT_TYPES.has(type));
+  const pressable = PRESSABLE_ROLES.has(role) || buttonLike || tag === 'a'
+    || (tag === 'input' && (type === 'checkbox' || type === 'radio'));
+  // Enter or Space on a focused button presses it, like a click. Enter on a
+  // checkbox or radio button submits its form instead (said below, if risky).
+  if (!typing && pressable && !textField) {
+    if (key === 'Space' && (role === 'link' || tag === 'a')) return '';
+    const formInput = tag === 'input' && !buttonLike;
+    const name = pressedName(field);
+    if (name && !(formInput && key === 'Enter' && riskySubmit(context))) return `press ${key} on ${quote(name)}`;
+    if (!formInput) return '';
+  }
+  if (key !== 'Enter') return '';
+  // Enter in a text field, or on any other <input> in a form (a checkbox, a
+  // radio button), submits the form through its default button.
+  if (!textField && (typing || tag !== 'input' || buttonLike)) return '';
+  const fieldName = clean(field.name);
+  const kind = type === 'checkbox' ? 'a checkbox' : type === 'radio' ? 'a radio button' : 'a field';
+  const named = fieldName ? quote(fieldName, 40) : kind;
+  const what = typing ? `type into ${named} and press Enter`
+    : textField ? `press Enter in ${named}` : `press Enter on ${named}`;
+  const risky = riskySubmit(context);
+  if (risky) return `${what}, which submits ${quote(risky)}`;
+  // A chat or comment box outside a form (or in one without a submit button)
+  // usually sends on Enter.
+  const submits = Array.isArray(context.submits) ? context.submits : [];
+  if (textField && !submits.length && fieldName && COMPOSER_RE.test(fieldName) && !/\bsearch\b/i.test(fieldName)
+    && role !== 'searchbox' && type !== 'search') {
+    return `${what}, which may send it`;
+  }
+  return '';
+}
+
+/**
+ * Runs in the page, in the driver's isolated world: the field `ref` names (or
+ * the focused element when `ref` is empty) and the submit controls of its form.
+ */
+function submitContextOp(ref) {
+  const tidy = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim().slice(0, 120);
+  const textOf = (n) => tidy(n.innerText != null ? n.innerText : n.textContent);
+  const attr = (n, name) => (typeof n.getAttribute === 'function' ? n.getAttribute(name) || '' : '');
+  let el = null;
+  if (ref) {
+    const state = globalThis.__biclutch;
+    el = state && state.refs ? state.refs.get(ref) : null;
+    if (!el || !el.isConnected) return { gone: true, field: null, form: false, submits: [] };
+  } else {
+    el = document.activeElement;
+    for (let i = 0; el && i < 20; i++) {
+      let inner = el.shadowRoot ? el.shadowRoot.activeElement : null;
+      if (!inner && (el.localName === 'iframe' || el.localName === 'frame')) {
+        try { inner = el.contentDocument ? el.contentDocument.activeElement : null; } catch { inner = null; }
+      }
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    if (!el || el === document.body || el === document.documentElement) return { field: null, form: false, submits: [] };
+  }
+  const typeOf = (n) => (n.localName === 'input' || n.localName === 'button' ? String(n.type || '').toLowerCase() : '');
+  const nameOf = (n) => {
+    const tag = n.localName;
+    const type = tag === 'input' ? typeOf(n) : '';
+    let s = tidy(attr(n, 'aria-label'));
+    const ids = tidy(attr(n, 'aria-labelledby'));
+    if (!s && ids) {
+      s = tidy(ids.split(' ').map((id) => {
+        const t = document.getElementById(id);
+        return t ? textOf(t) : '';
+      }).join(' '));
+    }
+    if (!s && n.labels && n.labels.length) s = tidy(Array.from(n.labels).map(textOf).join(' '));
+    if (!s && (type === 'submit' || type === 'button' || type === 'reset')) s = tidy(n.value) || (type === 'submit' ? 'Submit' : '');
+    if (!s && type === 'image') s = tidy(attr(n, 'alt'));
+    if (!s && tag !== 'input' && tag !== 'textarea' && tag !== 'select' && !n.isContentEditable) s = textOf(n);
+    if (!s) s = tidy(attr(n, 'placeholder') || attr(n, 'aria-placeholder') || attr(n, 'title'));
+    if (!s && tag === 'button') s = tidy(n.value);
+    return s.slice(0, 80);
+  };
+  const tag = el.localName || '';
+  const type = typeOf(el);
+  let role = tidy(attr(el, 'role')).toLowerCase().split(' ')[0];
+  if (!role) {
+    if (tag === 'a') role = 'link';
+    else if (tag === 'button' || (tag === 'input' && ['submit', 'button', 'image', 'reset'].includes(type))) role = 'button';
+    else if (tag === 'input' && (type === 'checkbox' || type === 'radio')) role = type;
+    else if (tag === 'input' && type === 'search') role = 'searchbox';
+    else if (tag === 'textarea' || tag === 'input' || el.isContentEditable) role = 'textbox';
+    else if (tag === 'select') role = 'combobox';
+    else role = tag;
+  }
+  const editable = tag === 'textarea' || !!el.isContentEditable
+    || (tag === 'input' && !['submit', 'button', 'image', 'reset', 'checkbox', 'radio', 'file', 'hidden', 'range', 'color'].includes(type));
+  let form = el.form || null;
+  if (!form && typeof el.closest === 'function') {
+    try { form = el.closest('form'); } catch { form = null; }
+  }
+  const submits = [];
+  if (form && form.elements) {
+    for (const c of Array.from(form.elements)) {
+      const ct = typeOf(c);
+      if ((c.localName === 'button' && ct === 'submit') || (c.localName === 'input' && (ct === 'submit' || ct === 'image'))) {
+        submits.push(nameOf(c));
+        if (submits.length >= 10) break;
+      }
+    }
+  }
+  return { field: { tag, type, role, name: nameOf(el), editable }, form: !!form, submits };
+}
+
+function delay(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    if (timer.unref) timer.unref();
+  });
+}
+
+/**
+ * The page's answer to submitContextOp, or null when it can't be had (a page
+ * still loading or not answering, a test double); submitRisk then asks the
+ * person anyway. Never throws: the action itself reports a stale ref or a
+ * closed tab.
+ */
+async function pageSubmitContext(wc, ref, signal) {
+  if (!wc || typeof wc.executeJavaScriptInIsolatedWorld !== 'function') return null;
+  const loading = () => {
+    try {
+      return !wc.getURL() || (typeof wc.isLoadingMainFrame === 'function' && wc.isLoadingMainFrame() === true);
+    } catch {
+      return true;
+    }
+  };
+  // Electron holds isolated-world calls until a loading page has finished.
+  const end = Date.now() + FORM_LOOKUP_LOAD_MS;
+  while (loading()) {
+    if (Date.now() > end || (signal && signal.aborted)) return null;
+    await delay(100);
+  }
+  const code = `(${submitContextOp.toString()})(${JSON.stringify(ref || '')})`;
+  let timer = null;
+  try {
+    const value = await Promise.race([
+      Promise.resolve().then(() => wc.executeJavaScriptInIsolatedWorld(WORLD_ID, [{ code }])),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), FORM_LOOKUP_MS);
+        if (timer.unref) timer.unref();
+      }),
+    ]);
+    return value && typeof value === 'object' ? value : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function stopReason(signal) {
+  const reason = signal && signal.reason;
+  return reason instanceof Error ? reason : new Error('The action was stopped.');
+}
+
+function errorResult(text) {
+  return { content: [{ type: 'text', text }], isError: true };
+}
 
 const TAB_ID = { type: 'integer', minimum: 1, description: 'Tab id from list_tabs or open_tab.' };
 const REF = { type: 'string', pattern: '^e[0-9]+$', description: 'Element ref from the latest snapshot, for example "e12".' };
@@ -132,6 +447,11 @@ function urlOf(wc) {
   try { return wc.getURL() || ''; } catch { return ''; }
 }
 
+/** The tab's host, for the person ("shop.example"), or ''. */
+function siteOf(wc) {
+  try { return new URL(urlOf(wc)).host; } catch { return ''; }
+}
+
 function titleOf(wc) {
   try { return wc.getTitle() || ''; } catch { return ''; }
 }
@@ -164,6 +484,61 @@ function createTools(bridge, driver = require('./page-driver')) {
     return { tab, win, wc: tab.wc, signal: anySignal(signal, ctx && ctx.signal) };
   }
 
+  /**
+   * Asks the person before a risky action (`text` says what it would do),
+   * within the call's `deadline` (ms since the epoch). Resolves
+   * { refused, asked }: refused is null to go ahead, or the MCP error result
+   * to return instead; asked says whether the person was asked at all. A take-back, a closed tab or a cancelled call
+   * rejects with its reason.
+   */
+  async function confirmRisky(tabId, text, signal, deadline) {
+    let outcome;
+    if (typeof bridge.approval === 'function') {
+      outcome = await bridge.approval(tabId, text, { signal, deadline });
+    } else if (typeof bridge.requestApproval === 'function') {
+      outcome = { allow: await bridge.requestApproval(tabId, text, { signal, deadline }) === true, reason: 'denied' };
+    } else {
+      // Nothing can ask the person, so the action is not taken for them.
+      return { refused: errorResult(`The person has not allowed "${text}"; ask them in chat.`), asked: false };
+    }
+    if (outcome && outcome.allow === true) return { refused: null, asked: outcome.reason !== 'off' };
+    if (signal && signal.aborted) throw stopReason(signal);
+    const why = outcome && outcome.reason === 'timeout' ? NO_ANSWER : `The person said no to "${text}".`;
+    return { refused: errorResult(why), asked: true };
+  }
+
+  /**
+   * Asks before a risky action, then looks again before it is taken: the
+   * person can take a while to answer, and by then a dialog may sit on top of
+   * the approved button or focus may have moved. `measure` resolves
+   * { text, ... } (text: what the action would do, '' when not risky);
+   * `changed(before, now)` says how a new measurement differs in a way that
+   * makes the action do something else risky, or ''. Resolves null to go
+   * ahead, or the MCP error result to return instead.
+   */
+  async function askFirst(tabId, ctx, signal, measure, changed) {
+    const before = await measure();
+    if (!before || !before.text) return null;
+    const { refused, asked } = await confirmRisky(tabId, before.text, signal, ctx && ctx.deadline);
+    if (refused || !asked) return refused;
+    const change = changed(before, await measure());
+    if (!change) return null;
+    bridge.activity(tabId, 'Stopped: the page changed after you allowed it');
+    return errorResult(`The page changed while the person was being asked: ${change}. Nothing was done; `
+      + 'take a new snapshot and try again.');
+  }
+
+  // For type with submit and press_key: the question changed, to something still risky.
+  const keyChange = (before, now) => (now.text && now.text !== before.text ? `it would now ${now.text}` : '');
+
+  /** submitContextOp's answer for `ref` (or the focused element), from the driver when it offers one. */
+  async function submitContext(wc, ref, signal) {
+    if (typeof driver.submitContext === 'function') {
+      try { return await driver.submitContext(wc, ref || null, { signal }); } catch { return null; }
+    }
+    return pageSubmitContext(wc, ref, signal);
+  }
+
   // tabId -> the end of the queue of calls on that tab, shared by every tool
   // set on this bridge. One call at a time per tab: run together, clicks and
   // typing scroll and move focus under each other, land on the wrong element
@@ -192,8 +567,12 @@ function createTools(bridge, driver = require('./page-driver')) {
     inputSchema,
     annotations,
     handler: async (args, ctx = {}) => {
+      // The MCP server gives up on a call after CALL_TIMEOUT_MS: a question to
+      // the person must end before then, however long the call has waited.
+      const startedAt = Date.now();
       const input = validate(prepare ? prepare(args) : args, inputSchema);
-      const context = ctx || {};
+      const given = ctx && Number(ctx.deadline);
+      const context = { ...(ctx || {}), deadline: given > 0 ? given : startedAt + CALL_TIMEOUT_MS };
       if (input.tabId === undefined) return run(input, context);
       return oneAtATime(input.tabId, context.signal, () => run(input, context));
     },
@@ -218,7 +597,7 @@ function createTools(bridge, driver = require('./page-driver')) {
         const wc = tab && tab.wc;
         const tabId = tab && tab.id != null ? tab.id : wc && wc.id;
         if (tabId == null) throw new Error('The tab could not be opened.');
-        bridge.activity(tabId, `Opened ${where(target)}`);
+        bridge.activity(tabId, `Opened ${where(target)}`, 'access');
         if (wc) await driver.settle(wc, NAV_SETTLE_MS, { signal: ctx.signal });
         const landed = wc ? urlOf(wc) : '';
         const after = landed ? policy.checkAgentUrl(landed, bridge.blockedHosts()) : { ok: true };
@@ -297,11 +676,21 @@ function createTools(bridge, driver = require('./page-driver')) {
 
     tool('click',
       'Click an element by its ref from the latest snapshot, with a real mouse click. A new tab the page opens '
-      + 'because of the click is yours, in the background; the result gives its tabId.',
+      + 'because of the click is yours, in the background; the result gives its tabId. Clicking something that buys, '
+      + 'pays, sends, posts, deletes or agrees to something first asks the person, who may say no.',
       objectSchema({ tabId: TAB_ID, ref: REF }, ['tabId', 'ref']),
       {},
       async ({ tabId, ref }, ctx) => {
         const { wc, signal } = await useTab(tabId, ctx);
+        // What the click would press, looked up first: a Buy, Send or Delete
+        // button waits for the person's go-ahead.
+        if (typeof driver.elementCenter === 'function') {
+          const refused = await askFirst(tabId, ctx, signal, async () => {
+            const info = await driver.elementCenter(wc, ref, { signal });
+            return { info, text: clickRisk(info) };
+          }, (before, now) => clickChange(before.info, now.info));
+          if (refused) return refused;
+        }
         bridge.activity(tabId, `Clicking ${ref}`);
         const startedAt = Date.now();
         const info = await driver.click(wc, ref, { signal });
@@ -319,7 +708,8 @@ function createTools(bridge, driver = require('./page-driver')) {
     tool('type',
       'Type text into a text field by ref. Replaces what is in the field unless clear is false; set submit to press '
       + 'Enter afterwards. Date and time fields take their value in ISO form, for example 2026-12-24 or 14:30. '
-      + 'Password, one-time-code and payment card fields are refused: the person fills those in.',
+      + 'Password, one-time-code and payment card fields are refused: the person fills those in. Submitting a form '
+      + 'that buys, pays, sends, posts or deletes first asks the person, who may say no.',
       objectSchema({
         tabId: TAB_ID,
         ref: REF,
@@ -330,6 +720,12 @@ function createTools(bridge, driver = require('./page-driver')) {
       {},
       async ({ tabId, ref, text, submit = false, clear = true }, ctx) => {
         const { wc, signal } = await useTab(tabId, ctx);
+        if (submit) {
+          const refused = await askFirst(tabId, ctx, signal, async () => ({
+            text: submitRisk({ action: 'type', key: 'Enter', context: await submitContext(wc, ref, signal), site: siteOf(wc) }),
+          }), keyChange);
+          if (refused) return refused;
+        }
         bridge.activity(tabId, `Typing into ${ref}`);
         const info = await driver.typeText(wc, ref, text, { clear, submit, signal });
         const enter = submit ? ' and pressed Enter' : '';
@@ -342,11 +738,18 @@ function createTools(bridge, driver = require('./page-driver')) {
       }),
 
     tool('press_key',
-      'Press a key. It goes to the element that has focus (click or type into an element first to focus it).',
+      'Press a key. It goes to the element that has focus (click or type into an element first to focus it). '
+      + 'Enter or Space that would buy, pay, send, post or delete first asks the person, who may say no.',
       objectSchema({ tabId: TAB_ID, key: { type: 'string', enum: KEY_NAMES } }, ['tabId', 'key']),
       {},
       async ({ tabId, key }, ctx) => {
         const { wc, signal } = await useTab(tabId, ctx);
+        if (key === 'Enter' || key === 'Space') {
+          const refused = await askFirst(tabId, ctx, signal, async () => ({
+            text: submitRisk({ action: 'press_key', key, context: await submitContext(wc, null, signal), site: siteOf(wc) }),
+          }), keyChange);
+          if (refused) return refused;
+        }
         bridge.activity(tabId, `Pressing ${key}`);
         await driver.pressKey(wc, key, { signal });
         return textResult(`Pressed ${key}\nURL: ${urlOf(wc)}`);
@@ -452,11 +855,13 @@ function createTools(bridge, driver = require('./page-driver')) {
       {},
       async ({ tabId }, ctx) => {
         const { tab } = await useTab(tabId, ctx);
-        bridge.activity(tabId, 'Giving the tab back');
+        bridge.activity(tabId, 'Giving the tab back', 'access');
         bridge.takeBack(tab, 'agent');
         return textResult(`Tab ${tabId} is back with the person. You can no longer use it.`);
       }),
   ];
 }
 
-module.exports = { createTools, validate };
+module.exports = {
+  createTools, validate, riskyWord, clickRisk, submitRisk, submitContextOp, NO_ANSWER,
+};

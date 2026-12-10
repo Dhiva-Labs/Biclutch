@@ -198,10 +198,43 @@ function removeDesktopEntry({ configPath })
 - Write a backup (`.bak`) before changing an existing file, and write atomically (tmp file + rename).
 - Create the folder if it is missing.
 
-Main decides `command` and `args`. In a packaged build that is `process.execPath` and
-`['--mcp-stdio']`. In development it is the Electron binary plus `[appPath, '--mcp-stdio']`.
-When Biclutch runs with `--profile-dir`, `--profile-dir=<userData>` is appended so the bridge
-reads that profile's `settings.json` (port and token).
+Main decides `command` and `args` (`stdioCommand()` in `src/main/main.js`).
+
+- `command`: in a packaged build, `process.execPath`, except on Linux where that path changes
+  with each update or launch. In a Snap it is `/snap/bin/biclutch` (`/snap/bin/<instance>` for
+  a parallel install), which starts whichever revision is installed. In an AppImage it is the
+  AppImage file (`$APPIMAGE`), not its mount point, which is new every launch. `SNAP` counts
+  only when `process.execPath` is inside `$SNAP`, and `APPIMAGE` only when it names an
+  existing file, `APPDIR` is set (the AppImage runtime always sets it) and `process.execPath`
+  is inside `$APPDIR`, because programs started from another snap or AppImage, such as an
+  editor's terminal, inherit them. Both sides are compared after resolving symlinks:
+  `process.execPath` comes from `/proc/self/exe`, while the AppImage runtime builds `APPDIR`
+  from `TMPDIR` as given (a symlinked `TMPDIR`, or `TMPDIR=/tmp/` giving `/tmp//.mount_...`).
+  In development, `command` is the Electron binary.
+- `args`: `['--mcp-stdio']` in a packaged build, `[appPath, '--mcp-stdio']` in development,
+  then:
+  - `--profile-dir=<userData>` when Biclutch runs with `--profile-dir`, so the bridge reads
+    that profile's `settings.json` (port and token).
+  - `--no-sandbox` when the browser itself runs with it. The bridge is a Chromium process too
+    and would abort before writing any JSON where the sandbox can't start (Linux without a
+    SUID `chrome-sandbox` and with user namespaces restricted, as on Ubuntu 24.04). It opens
+    no web content.
+  - On Linux, `--ozone-platform=headless`, Chromium's display-less platform, so the bridge
+    also starts without `DISPLAY` or `WAYLAND_DISPLAY`, for example in an SSH session.
+    Without it Chromium exits with "Missing X server or $DISPLAY" before any JSON is written.
+    The switch has to be on the command line: Electron picks the platform before `main.js`
+    runs, so `app.commandLine.appendSwitch` is too late, and `--ozone-platform-hint=headless`
+    doesn't work either. When the bridge starts on Linux with no `--ozone-platform=` on its
+    command line (a command typed by hand, such as `/snap/bin/biclutch --mcp-stdio`), it runs
+    itself once more with the switch added, on the same stdin, stdout and stderr, and exits
+    with that run's exit code. It does this whatever `DISPLAY` and `WAYLAND_DISPLAY` say: they
+    can be set and still unusable (a tmux session attached over SSH, `ssh -X` with no X
+    server), and the bridge never needs a display. The extra start costs about 120 ms.
+
+The bridge keeps Chromium's own files ("Local State", crash reports) in `<profile>/mcp-stdio`
+(mode `0700`), never in the profile folder the browser may be using or in the shared temp
+folder, and only reads `<profile>/settings.json`. In this mode stdout carries only JSON-RPC:
+the main process's `console` writes to stderr, as do Chromium's own logs.
 
 ## Settings and keys
 

@@ -179,6 +179,13 @@ function registerIpc(ctx) {
     const tab = w.tabs.byWebContentsId(Number(tabId));
     if (tab) agents.takeBack(tab, 'person');
   });
+  // The person's answer to "Your agent wants to ...": only the chrome of the
+  // window that shows the tab can give it, and anything but allow: true is no.
+  ipcMain.on('agent:approve', (event, arg) => {
+    const w = requireChrome(event);
+    const { id, allow } = arg && typeof arg === 'object' ? arg : {};
+    if (typeof id === 'string') agents.approve(id, allow === true, w);
+  });
 
   ipcMain.on('win:ctl', (event, op) => {
     const w = requireChrome(event);
@@ -264,6 +271,13 @@ function registerIpc(ctx) {
   });
   ipcMain.handle('pages:agents-regenerate-token', (event) => { requirePages(event); return agents.regenerateToken(); });
   ipcMain.handle('pages:agents-blocked', (event, list) => { requirePages(event); return agents.setBlockedHosts(list); });
+  ipcMain.handle('pages:agents-confirm-risky', (event, value) => {
+    requirePages(event);
+    if (typeof value !== 'boolean') throw new Error('Expected true or false.');
+    return agents.setConfirmRisky(value);
+  });
+  // biclutch://activity: newest first, from memory only.
+  ipcMain.handle('pages:agent-activity', (event) => { requirePages(event); return agents.activityLog(); });
 
   // Claude Desktop's config (docs/assistant.md). The page asks the person first.
   ipcMain.handle('pages:agents-desktop-status', (event) => { requirePages(event); return agents.desktopStatus(); });
@@ -294,8 +308,9 @@ function registerIpc(ctx) {
   ipcMain.handle('pages:assistant-save', (event, patch) => { requirePages(event); return assistant.save(patch); });
   ipcMain.handle('pages:assistant-set-key', (event, arg) => {
     requirePages(event);
-    const { provider, key } = arg && typeof arg === 'object' ? arg : {};
-    return assistant.setKey(provider, key);
+    const { provider, key, sessionOnly } = arg && typeof arg === 'object' ? arg : {};
+    // The host checks sessionOnly is a boolean.
+    return assistant.setKey(provider, key, sessionOnly === undefined ? undefined : { sessionOnly });
   });
   ipcMain.handle('pages:assistant-clear-key', (event, provider) => { requirePages(event); return assistant.clearKey(provider); });
   ipcMain.handle('pages:assistant-models', (event, arg) => {

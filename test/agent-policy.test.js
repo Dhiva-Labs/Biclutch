@@ -459,7 +459,7 @@ test('bridge: hand-off is refused, with the reason, while no agent can connect',
     assert.equal(bridge.access.size, 0);
     assert.equal(win.toasts.at(-1), 'The agent connection is not running: Port 23456 is already in use by another program.');
     assert.deepStrictEqual(bridge.statePayload(),
-      { mode: 'agents', running: false, error: 'Port 23456 is already in use by another program.', tabs: {} });
+      { mode: 'agents', running: false, error: 'Port 23456 is already in use by another program.', tabs: {}, pending: null });
     bridge.error = '';
     assert.equal(bridge.share(tab, win), false);
     assert.match(win.toasts.at(-1), /starting/);

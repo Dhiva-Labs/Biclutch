@@ -124,6 +124,7 @@ function buildMenus(ctx) {
         { label: 'Bookmarks', accelerator: 'CmdOrCtrl+Shift+O', click: () => actions.openPage('bookmarks') },
         { label: 'History', accelerator: 'CmdOrCtrl+H', click: () => actions.openPage('history') },
         { label: 'Downloads', accelerator: 'CmdOrCtrl+J', click: () => actions.openPage('downloads') },
+        { label: 'Agent Activity', click: () => actions.openPage('activity') },
         { type: 'separator' },
         { label: 'Settings', click: () => actions.openPage('settings') },
         { label: `About ${ctx.product.name}`, click: () => actions.openPage('about') },
@@ -142,6 +143,8 @@ function buildMenus(ctx) {
       { label: 'Bookmarks', click: () => actions.openPage('bookmarks') },
       { label: 'History', click: () => actions.openPage('history') },
       { label: 'Downloads', click: () => actions.openPage('downloads') },
+      // What the agent did and asked, in agents mode.
+      { label: 'Agent Activity', visible: ctx.stores.settings.get().mode === 'agents', click: () => actions.openPage('activity') },
       { type: 'separator' },
       { label: 'Zoom In', click: () => actions.zoom(0.5) },
       { label: 'Zoom Out', click: () => actions.zoom(-0.5) },

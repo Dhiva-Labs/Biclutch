@@ -33,6 +33,15 @@ const LINKS_PAGE = `<!doctype html><meta charset="utf-8"><title>Links</title>
 <a href="/r">Redirect link</a>
 <a href="/two" target="_blank">New tab link</a>`;
 
+// A risky button (Place order submits the form) next to a harmless one.
+const SHOP_PAGE = `<!doctype html><meta charset="utf-8"><title>Shop</title>
+<form id="order" onsubmit="event.preventDefault(); document.getElementById('out').textContent = 'Order placed ' + Date.now()">
+<label>Quantity <input id="qty" value="1"></label>
+<button type="submit">Place order</button>
+</form>
+<button id="search" onclick="document.getElementById('out').textContent = 'Searched'">Search</button>
+<div id="out"></div>`;
+
 function freePort() {
   return new Promise((resolve, reject) => {
     const s = net.createServer();
@@ -52,7 +61,7 @@ module.exports = async function agentSmoke(ctx, { t, w, settle, waitLoad, shot }
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    const pages = { '/two': PAGE_TWO, '/secrets': SECRETS_PAGE, '/links': LINKS_PAGE };
+    const pages = { '/two': PAGE_TWO, '/secrets': SECRETS_PAGE, '/links': LINKS_PAGE, '/shop': SHOP_PAGE };
     res.end(pages[req.url.split('?')[0]] || FORM_PAGE);
   });
   await new Promise((r) => site.listen(0, '127.0.0.1', r));
@@ -273,6 +282,157 @@ module.exports = async function agentSmoke(ctx, { t, w, settle, waitLoad, shot }
       if (!list.includes(`tabId ${opened[0]} `)) throw new Error('not in list_tabs:\n' + list);
     } finally {
       for (const id of opened) { const f = agents.findTab(id); if (f) f.win.tabs.close(id); }
+    }
+  });
+
+  // ---------- approval prompts and the activity log ----------
+
+  const outText = () => tab.wc.executeJavaScript('document.getElementById("out").textContent');
+  const chromeText = () => w.chromeView.webContents.executeJavaScript(`({
+    bar: !document.getElementById('agentbar').hidden,
+    text: document.getElementById('agentbar-text').textContent,
+    allow: !document.getElementById('agentbar-allow').hidden,
+    deny: !document.getElementById('agentbar-deny').hidden,
+    takeBack: !document.getElementById('agentbar-takeback').hidden,
+    focused: document.activeElement && document.activeElement.id,
+  })`);
+  // Waits for the question the bridge shows in the agent bar for the tab.
+  const pendingAsk = async (ms = 8000) => {
+    const end = Date.now() + ms;
+    for (;;) {
+      const ask = agents.pendingApproval(tabId);
+      if (ask) return ask;
+      if (Date.now() > end) throw new Error('no approval question appeared');
+      await settle(50);
+    }
+  };
+  let shop = '';
+  const approvalsBefore = () => agents.log.filter((e) => e.kind === 'approval').length;
+
+  await t('agents: clicking Search needs no approval', async () => {
+    w.tabs.activate(tabId);
+    await callOk('navigate', { tabId, url: base + '/shop' });
+    shop = text(await callOk('snapshot', { tabId }));
+    const asked = approvalsBefore();
+    await callOk('click', { tabId, ref: refOf(shop, /button "Search"/) });
+    if (await outText() !== 'Searched') throw new Error('Search had no effect: ' + await outText());
+    if (approvalsBefore() !== asked) throw new Error('Search asked for approval');
+  });
+
+  await t('agents: Place order waits for the person; Allow lets it through', async () => {
+    const placing = call('click', { tabId, ref: refOf(shop, /button "Place order"/) });
+    const ask = await pendingAsk();
+    if (ask.text !== 'click “Place order”') throw new Error('question: ' + ask.text);
+    const state = agents.statePayload(w);
+    if (!state.pending || state.pending.id !== ask.id) throw new Error('state: ' + JSON.stringify(state.pending));
+    if (/Order placed/.test(await outText())) throw new Error('clicked before the answer');
+    await settle(400);
+    const ui = await chromeText();
+    await shot('agent-approval.png', w.chromeView.webContents);
+    if (!ui.bar || !ui.allow || !ui.deny || ui.takeBack) throw new Error('agent bar: ' + JSON.stringify(ui));
+    if (ui.text !== 'Your agent wants to click “Place order”') throw new Error('bar text: ' + ui.text);
+    // Within the chrome, Deny is the focused element, for when keyboard focus
+    // is there; it does not take keyboard focus from the page (Escape in the
+    // page is tested below).
+    if (ui.focused !== 'agentbar-deny') throw new Error('Deny is not the chrome\'s focused element: ' + ui.focused);
+    // The chrome's Allow button sends this; only the tab's window may answer.
+    if (!agents.approve(ask.id, true, w)) throw new Error('answer not taken');
+    const r = await placing;
+    if (r.isError) throw new Error('click failed: ' + text(r));
+    await settle(200);
+    if (!/Order placed/.test(await outText())) throw new Error('order not placed: ' + await outText());
+    const after = await chromeText();
+    if (after.allow || after.deny || !after.takeBack) throw new Error('agent bar after the answer: ' + JSON.stringify(after));
+  });
+
+  await t('agents: Deny returns the "said no" error and nothing is ordered', async () => {
+    await callOk('navigate', { tabId, url: base + '/shop' });
+    shop = text(await callOk('snapshot', { tabId }));
+    const placing = call('click', { tabId, ref: refOf(shop, /button "Place order"/) });
+    const ask = await pendingAsk();
+    if (!agents.approve(ask.id, false, w)) throw new Error('answer not taken');
+    const r = await placing;
+    if (!r.isError || !/said no/.test(text(r))) throw new Error('expected a refusal: ' + text(r));
+    if (await outText() !== '') throw new Error('ordered anyway: ' + await outText());
+  });
+
+  await t('agents: Escape pressed in the page says no', async () => {
+    w.tabs.activate(tabId);
+    await callOk('navigate', { tabId, url: base + '/shop' });
+    shop = text(await callOk('snapshot', { tabId }));
+    const placing = call('click', { tabId, ref: refOf(shop, /button "Place order"/) });
+    const ask = await pendingAsk();
+    // The person is reading the page: keyboard focus is the tab's, not the chrome's.
+    tab.wc.focus();
+    await settle(100);
+    if (w.chromeView.webContents.isFocused()) throw new Error('the chrome has keyboard focus');
+    tab.wc.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+    tab.wc.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+    const r = await placing;
+    if (!r.isError || !/said no/.test(text(r))) throw new Error('expected a refusal: ' + text(r));
+    if (agents.pendingApproval(tabId)) throw new Error('the question is still showing');
+    if (await outText() !== '') throw new Error('ordered anyway: ' + await outText());
+    const last = agents.activityLog()[0];
+    if (!last || last.text !== `You said no: ${ask.text}`) throw new Error('log: ' + JSON.stringify(last));
+    // With no question showing, Escape reaches the page again.
+    await tab.wc.executeJavaScript('window.__escSeen = ""; addEventListener("keydown", (e) => { window.__escSeen = e.key; }, { once: true }); true');
+    tab.wc.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+    tab.wc.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+    await settle(300);
+    if (await tab.wc.executeJavaScript('window.__escSeen') !== 'Escape') throw new Error('the page no longer gets Escape');
+  });
+
+  await t('agents: Enter in the order form asks too', async () => {
+    const typing = call('type', { tabId, ref: refOf(shop, /textbox "Quantity"/), text: '2', submit: true });
+    const ask = await pendingAsk();
+    if (!/press Enter, which submits “Place order”/.test(ask.text)) throw new Error('question: ' + ask.text);
+    agents.approve(ask.id, false, w);
+    const r = await typing;
+    if (!r.isError || !/said no/.test(text(r))) throw new Error('expected a refusal: ' + text(r));
+    if (await outText() !== '') throw new Error('submitted anyway: ' + await outText());
+  });
+
+  await t('agents: with "Ask before risky actions" off, Place order goes straight through', async () => {
+    agents.setConfirmRisky(false);
+    try {
+      if (agents.connectionInfo().confirmRisky !== false) throw new Error('setting not saved');
+      await callOk('click', { tabId, ref: refOf(shop, /button "Place order"/) });
+      if (agents.pendingApproval(tabId)) throw new Error('asked anyway');
+      if (!/Order placed/.test(await outText())) throw new Error('order not placed');
+    } finally {
+      agents.setConfirmRisky(true);
+    }
+  });
+
+  await t('agents: the activity page lists what happened', async () => {
+    const log = agents.activityLog();
+    for (const kind of ['action', 'approval', 'denied', 'access']) {
+      if (!log.some((e) => e.kind === kind)) throw new Error(`no ${kind} entry: ` + JSON.stringify(log.slice(0, 8)));
+    }
+    if (log[0].at < log[log.length - 1].at) throw new Error('not newest first');
+    const at = w.tabs.create('biclutch://activity');
+    try {
+      await settle(300);
+      await waitLoad(at.wc);
+      await settle(800);
+      const page = await at.wc.executeJavaScript(`({
+        text: document.body.innerText,
+        rows: document.querySelectorAll('#list .row').length,
+        kinds: [...new Set([...document.querySelectorAll('#list .row')].map((r) => r.dataset.kind))].sort().join(','),
+      })`);
+      await shot('agent-activity.png', at.wc);
+      if (!page.text.includes('Kept in memory only; cleared when Biclutch quits.')) throw new Error('note missing');
+      if (!page.text.includes('Wants to click “Place order”')) throw new Error('question missing:\n' + page.text.slice(0, 800));
+      if (!page.text.includes('You said no: click “Place order”')) throw new Error('refusal missing');
+      if (page.rows < 5) throw new Error('rows: ' + page.rows);
+      if (page.kinds !== 'access,action,approval,denied') throw new Error('kinds: ' + page.kinds);
+      // The page refreshes itself.
+      agents.activity(tabId, 'Smoke marker for the activity page');
+      await settle(2600);
+      const fresh = await at.wc.executeJavaScript('document.body.innerText');
+      if (!fresh.includes('Smoke marker for the activity page')) throw new Error('did not refresh');
+    } finally {
+      w.tabs.close(at.id);
     }
   });
 

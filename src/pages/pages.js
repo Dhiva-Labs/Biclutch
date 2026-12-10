@@ -714,8 +714,35 @@ if (page === 'settings') {
         : 'Pick how you want to use agents.';
     if (on) { panel.set(info); refreshDesktop(); }
     $('asModeRow').hidden = on;
+    renderRisky(info);
     renderBlocked();
   }
+
+  /* ask before risky actions, agent activity */
+  // connectionInfo().confirmRisky; without it the switch keeps the default (on).
+  function renderRisky(info) {
+    if (info && typeof info.confirmRisky === 'boolean') $('agentConfirmRisky').checked = info.confirmRisky;
+  }
+
+  $('agentConfirmRisky').addEventListener('change', async () => {
+    const input = $('agentConfirmRisky');
+    const error = $('agentConfirmRiskyError');
+    const want = input.checked;
+    error.hidden = true;
+    input.disabled = true;
+    try {
+      const info = await call('pages:agents-confirm-risky', want);
+      input.checked = info && typeof info.confirmRisky === 'boolean' ? info.confirmRisky : want;
+    } catch {
+      input.checked = !want;
+      error.textContent = 'Could not change this setting. Try again.';
+      error.hidden = false;
+    } finally {
+      input.disabled = false;
+    }
+  });
+
+  $('agentActivity').addEventListener('click', () => go('biclutch://activity'));
 
   /* Claude Desktop */
   let desktop = null;
@@ -896,18 +923,25 @@ if (page === 'settings') {
     $('asEffort').value = EFFORTS.includes(st.effort) ? st.effort : 'high';
     $('asFallbacks').checked = st.fallbacks !== false;
 
-    // Only whether a key is saved ever reaches this page, never the key.
+    // Only whether a key is set, and whether it is for this session only,
+    // ever reaches this page, never the key.
     const has = !!(data.keys && data.keys[p.id]);
+    const session = has && !!(data.sessionKeys && data.sessionKeys[p.id]);
     const store = data.keyStore || {};
+    const noStore = store.ok === false;
+    const sessionOk = store.sessionOnlyAvailable === true;
     $('asKeyRow').hidden = !!p.local;
     $('asKeyLabel').textContent = p.needsKey ? 'API key' : 'API key (optional)';
     const keyStatus = $('asKeyStatus');
-    keyStatus.textContent = store.ok === false ? 'Keys can\'t be stored safely on this computer, so a key can\'t be saved.'
-      : has ? 'Key saved' : 'No key';
+    keyStatus.textContent = session ? 'Key for this session only' : has ? 'Key saved' : 'No key';
     keyStatus.classList.toggle('ok', has);
-    keyStatus.classList.toggle('bad', store.ok === false);
-    $('asKeyWeak').hidden = !store.weak;
-    $('asKeySave').disabled = store.ok === false;
+    $('asKeyNoStore').hidden = !noStore;
+    $('asKeyWeak').hidden = !store.weak || noStore;
+    // Without a keyring a key can only be used for this session.
+    $('asKeySave').hidden = noStore && sessionOk;
+    $('asKeySave').disabled = noStore && !sessionOk;
+    $('asKeySession').hidden = !noStore || !sessionOk;
+    $('asKeySessionRow').hidden = noStore || !sessionOk;
     $('asKeyClear').hidden = !has;
   }
 
@@ -981,12 +1015,24 @@ if (page === 'settings') {
     const input = $('asKey');
     const key = input.value.trim();
     if (!key) { asError('Paste a key first.'); return; }
+    const store = (assistant && assistant.keyStore) || {};
+    const noStore = store.ok === false;
+    const sessionOnly = noStore || (!$('asKeySessionRow').hidden && $('asKeySessionOnly').checked);
+    const provider = $('asProvider').value;
     asError('');
     resetTest();
     try {
-      renderAssistant(await call('pages:assistant-set-key', { provider: $('asProvider').value, key }));
+      const res = await call('pages:assistant-set-key', sessionOnly ? { provider, key, sessionOnly: true } : { provider, key });
+      if (sessionOnly && !(res && res.sessionKeys && res.sessionKeys[provider])) {
+        // The main process saved the key instead of keeping it for this
+        // session only; the person asked for it not to be saved.
+        renderAssistant(await call('pages:assistant-clear-key', provider));
+        asError('The key couldn\'t be kept for this session only, so it wasn\'t saved.');
+        return;
+      }
+      renderAssistant(res);
       input.value = '';
-      flash($('asKeySave'), 'Saved');
+      flash(noStore ? $('asKeySession') : $('asKeySave'), sessionOnly ? 'Done' : 'Saved');
     } catch (err) {
       asError(errText(err));
     }
@@ -994,13 +1040,20 @@ if (page === 'settings') {
 
   $('asKeyClear').addEventListener('click', async () => {
     const p = presetOf($('asProvider').value);
-    if (!confirm(`Remove the saved API key for ${p ? p.label : 'this provider'}?`)) return;
+    const label = p ? p.label : 'this provider';
+    // Removing a key kept for this session leaves a saved key under it alone;
+    // the status then says "Key saved" and a second Remove deletes that one.
+    const session = !!(p && assistant && assistant.sessionKeys && assistant.sessionKeys[p.id]);
+    if (!confirm(session ? `Forget the API key for ${label}? It was kept for this session only.`
+      : `Remove the saved API key for ${label}?`)) return;
     asError('');
     resetTest();
     try {
       renderAssistant(await call('pages:assistant-clear-key', $('asProvider').value));
     } catch (err) {
       asError(errText(err));
+      // It may have failed partway; show what is set now.
+      try { renderAssistant(await call('pages:assistant-settings')); } catch { /* keep the error shown */ }
     }
   });
 

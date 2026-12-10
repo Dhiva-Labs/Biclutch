@@ -13,6 +13,13 @@ if (profileArg) {
   app.setPath('userData', path.resolve(profileArg.split('=').slice(1).join('=')));
 }
 
+// Chromium's display-less platform (Linux). The bridge opens no window, so
+// with it the bridge also starts where there is no display at all, such as an
+// SSH session. Only the process's own command line selects the platform:
+// app.commandLine.appendSwitch in runMcpStdio() runs after Chromium has
+// picked one, so stdioCommand() puts the switch in the command itself.
+const HEADLESS_SWITCH = '--ozone-platform=headless';
+
 function extractUrls(args) {
   return args.filter((a) => /^(https?|biclutch):\/\//i.test(a) || (a.endsWith('.html') && fs.existsSync(a)));
 }
@@ -35,6 +42,26 @@ if (process.argv.includes('--mcp-stdio')) {
  * registers schemes. stdout carries only JSON-RPC; diagnostics go to stderr.
  */
 function runMcpStdio() {
+  // A command typed by hand, without the switch: where there is no usable
+  // display Chromium exits before any JSON is written ("Missing X server or
+  // $DISPLAY"). DISPLAY or WAYLAND_DISPLAY can be set and still unusable (a
+  // tmux session attached over SSH, ssh -X with no X server), and the bridge
+  // never needs a display, so the environment isn't consulted: run once more
+  // with the switch, on this process's stdin, stdout and stderr. (Electron
+  // writes the platform it picked into app.commandLine, so only process.argv
+  // tells whether the command chose one.)
+  if (process.platform === 'linux' && !process.argv.some((a) => /^--?ozone-platform=/.test(a))) {
+    const { spawnSync } = require('child_process');
+    const res = spawnSync(process.execPath, [...process.argv.slice(1), HEADLESS_SWITCH], { stdio: 'inherit' });
+    if (res.error) {
+      try { process.stderr.write(`[biclutch --mcp-stdio] ${res.error.message}\n`); } catch { /* stderr closed */ }
+    }
+    app.exit(typeof res.status === 'number' ? res.status : 1);
+    return;
+  }
+  // stdout carries only JSON-RPC: anything a module logs goes to stderr.
+  const { Console } = require('console');
+  globalThis.console = new Console({ stdout: process.stderr, stderr: process.stderr });
   if (process.platform === 'darwin' && app.dock) app.dock.hide();
   app.disableHardwareAcceleration();
   const profileDir = app.getPath('userData');
@@ -81,12 +108,38 @@ function stdioCommand() {
   // Ubuntu 24.04), the browser has to run with --no-sandbox, and so does the
   // bridge, or it aborts before writing any JSON. It opens no web content.
   if (app.commandLine.hasSwitch('no-sandbox')) args.push('--no-sandbox');
+  if (process.platform === 'linux') args.push(HEADLESS_SWITCH);
+  return { command: stableCommand(), args };
+}
+
+/** The executable path that keeps working after Biclutch updates. */
+function stableCommand() {
+  if (!app.isPackaged || process.platform !== 'linux') return process.execPath;
+  // SNAP and APPIMAGE are inherited by every program started from a snap or
+  // an AppImage (an editor's terminal, say): they describe this install only
+  // when this executable lives in that snap or AppImage mount. Compare
+  // resolved paths: process.execPath comes from /proc/self/exe, while the
+  // AppImage runtime builds APPDIR from TMPDIR as given (a symlink, or
+  // "/tmp/" giving "/tmp//.mount_...").
+  const real = (p) => {
+    try { return fs.realpathSync(p); } catch { return path.resolve(p); }
+  };
+  const exe = real(process.execPath);
+  const contains = (dir) => !!dir && path.isAbsolute(dir)
+    && exe.startsWith(`${real(dir).replace(/\/+$/, '')}/`);
+  // A snap runs from a folder named after its revision; /snap/bin has the
+  // command that starts the installed revision.
+  if (contains(process.env.SNAP)) {
+    const instance = process.env.SNAP_INSTANCE_NAME;
+    return `/snap/bin/${/^biclutch(_[a-z0-9]{1,10})?$/.test(instance || '') ? instance : 'biclutch'}`;
+  }
   // An AppImage runs from a mount point that changes every launch; the
-  // AppImage file itself is the stable command.
+  // AppImage file itself is the stable command. The AppImage runtime always
+  // sets APPDIR to that mount point.
   const appImage = process.env.APPIMAGE;
-  const command = app.isPackaged && process.platform === 'linux' && appImage && path.isAbsolute(appImage)
-    && fs.existsSync(appImage) ? appImage : process.execPath;
-  return { command, args };
+  if (appImage && path.isAbsolute(appImage) && fs.existsSync(appImage)
+    && contains(process.env.APPDIR)) return appImage;
+  return process.execPath;
 }
 
 function boot() {

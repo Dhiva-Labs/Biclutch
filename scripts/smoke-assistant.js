@@ -164,10 +164,12 @@ module.exports = async function assistantSmoke(ctx, { t, w, settle, waitLoad, sh
     const secret = `sk-smoke-${crypto.randomBytes(16).toString('hex')}`;
     const fileExisted = fs.existsSync(keysFile);
     if (!info.keyStore.ok) {
+      // No keyring: saving is refused, and a key for this session only works instead.
       let message = '';
       try { assistant.setKey(provider, secret); } catch (err) { message = err.message; }
       if (!/secure storage/i.test(message)) throw new Error('setKey without secure storage gave: ' + (message || 'no error'));
       if (fs.existsSync(keysFile) && fs.readFileSync(keysFile, 'utf8').includes(secret)) throw new Error('the key was written without encryption');
+      await checkSessionKey(settingsPath);
       return;
     }
     try {
@@ -194,6 +196,88 @@ module.exports = async function assistantSmoke(ctx, { t, w, settle, waitLoad, sh
           if (!Object.keys(JSON.parse(fs.readFileSync(keysFile, 'utf8'))).length) fs.unlinkSync(keysFile);
         } catch { /* left as it is */ }
       }
+    }
+    // With a keyring, a key for this session only is still the person's choice.
+    await checkSessionKey(settingsPath);
+  }
+
+  /**
+   * Switches to a provider that needs a key (OpenAI) with no key, runs
+   * fn(secret) with a made-up key, then forgets any OpenAI key and puts the
+   * saved assistant settings back. Checks that clearKey forgets the key and
+   * that assistant-keys.json is never touched. Returns false, running
+   * nothing, when the profile already has an OpenAI key, which is never
+   * touched.
+   */
+  async function withOpenAI(fn) {
+    const keysFile = path.join(app.getPath('userData'), 'assistant-keys.json');
+    const provider = 'openai';
+    const info = assistant.settingsInfo();
+    if (info.keys[provider]) return false;
+    if (!info.keyStore || info.keyStore.sessionOnlyAvailable !== true) throw new Error('keyStore: ' + JSON.stringify(info.keyStore));
+    const secret = `sk-smoke-session-${crypto.randomBytes(16).toString('hex')}`;
+    const read = () => (fs.existsSync(keysFile) ? fs.readFileSync(keysFile) : null);
+    const before = read();
+    const untouched = () => {
+      const now = read();
+      return before === null ? now === null : now !== null && now.equals(before);
+    };
+    const previous = assistant.saved();
+    try {
+      assistant.save({ provider, baseUrl: '', model: 'fake-model' });
+      if (assistant.state(w).configured) throw new Error('configured before a key was set');
+      await fn(secret, untouched);
+    } finally {
+      try {
+        const cleared = assistant.clearKey(provider);
+        if (cleared.keys[provider] !== false || cleared.sessionKeys[provider] !== false) throw new Error('clearKey kept the session key');
+        if (assistant.keys.get(provider) !== '') throw new Error('the session key is still there after clearKey');
+        if (assistant.state(w).configured) throw new Error('still configured after the session key was cleared');
+      } finally {
+        assistant.save(previous);
+      }
+    }
+    if (!untouched()) throw new Error('assistant-keys.json changed');
+    return true;
+  }
+
+  /** withOpenAI() with the key kept for this session only through the host; only booleans report it. */
+  function withSessionKey(fn) {
+    return withOpenAI(async (secret, untouched) => {
+      const saved = assistant.setKey('openai', secret, { sessionOnly: true });
+      if (saved.keys.openai !== true || !saved.sessionKeys || saved.sessionKeys.openai !== true) {
+        throw new Error('session key not reported: ' + JSON.stringify({ keys: saved.keys, sessionKeys: saved.sessionKeys }));
+      }
+      if (JSON.stringify(saved).includes(secret)) throw new Error('setKey() returned the key');
+      if (!untouched()) throw new Error('assistant-keys.json changed for a key kept for this session only');
+      await fn(secret);
+    });
+  }
+
+  /** A key for this session only makes state() configured and stays in memory only. */
+  async function checkSessionKey(settingsPath) {
+    const ran = await withSessionKey(async (secret) => {
+      const st = assistant.state(w);
+      if (!st.configured) throw new Error('not configured with a session key: ' + st.error);
+      if (st.keyWeak) throw new Error('a session key was reported as weakly stored');
+      settings.flush();
+      if (fs.readFileSync(settingsPath, 'utf8').includes(secret)) throw new Error('the session key reached settings.json');
+      for (const [name, value] of Object.entries({ settingsInfo: assistant.settingsInfo(), state: st })) {
+        if (JSON.stringify(value).includes(secret)) throw new Error(`${name}() returned the session key`);
+      }
+      if (assistant.keys.get('openai') !== secret) throw new Error('the session key does not come back');
+    });
+    if (!ran) console.log('  (session key checks skipped: this profile already has an OpenAI key)');
+  }
+
+  /** Runs `expr` in the page until it returns something truthy. */
+  async function waitFor(wc, expr, what, timeoutMs = 8000) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const value = await wc.executeJavaScript(expr);
+      if (value) return value;
+      if (Date.now() > deadline) throw new Error('timed out waiting for ' + what);
+      await settle(100);
     }
   }
 
@@ -232,6 +316,112 @@ module.exports = async function assistantSmoke(ctx, { t, w, settle, waitLoad, sh
       const st = assistant.state(w);
       if (!st.configured) throw new Error('not configured: ' + st.error);
       await checkKeyStorage(info, settingsPath);
+    });
+
+    await t('assistant: Settings shows the key state, the risky-actions switch and the activity button', async () => {
+      const page = w.tabs.create('biclutch://settings');
+      try {
+        await settle(300);
+        await waitLoad(page.wc);
+        const wc = page.wc;
+        const read = () => wc.executeJavaScript(`(() => {
+          const $ = (id) => document.getElementById(id);
+          return {
+            status: $('asKeyStatus').textContent,
+            noStore: !$('asKeyNoStore').hidden,
+            save: !$('asKeySave').hidden,
+            session: !$('asKeySession').hidden,
+            sessionBox: !$('asKeySessionRow').hidden,
+            risky: !!$('agentConfirmRisky') && $('agentConfirmRisky').type === 'checkbox',
+            riskyShown: !$('agentConfirmRisky').closest('.row').hidden,
+            riskyChecked: $('agentConfirmRisky').checked,
+            activity: $('agentActivity').textContent,
+          };
+        })()`);
+        await waitFor(wc, 'document.getElementById("asKeyStatus").textContent === "No key" || document.getElementById("asKeyStatus").textContent === "Key saved"', 'the key status');
+        await waitFor(wc, '!document.getElementById("agentConfirmRisky").closest(".row").hidden', 'the Agents section in agents mode');
+        const store = assistant.settingsInfo().keyStore;
+        const ok = store.ok;
+        console.log(`  (key store: ${ok ? 'encrypted' : 'no encryption'}, backend ${store.backend})`);
+        const ui = await read();
+        if (ui.noStore === ok || ui.save !== ok || ui.session === ok || ui.sessionBox !== ok) throw new Error(`key controls with keyStore.ok=${ok}: ${JSON.stringify(ui)}`);
+        if (!ui.risky || !ui.riskyShown || ui.activity !== 'View agent activity') throw new Error('agents controls: ' + JSON.stringify(ui));
+        if (ui.riskyChecked !== agents.connectionInfo().confirmRisky) throw new Error('switch does not match confirmRisky: ' + JSON.stringify(ui));
+
+        // A key kept for this session only shows as such once the page reloads its settings.
+        const ran = await withSessionKey(async (secret) => {
+          wc.reload();
+          await settle(300);
+          await waitLoad(wc);
+          await waitFor(wc, 'document.getElementById("asKeyStatus").textContent === "Key for this session only"', 'the session key status');
+          const html = await wc.executeJavaScript('document.documentElement.outerHTML + document.getElementById("asKey").value');
+          if (html.includes(secret)) throw new Error('the session key reached the Settings page');
+          await wc.executeJavaScript('document.getElementById("asKeyRow").scrollIntoView({ block: "center" }); true');
+          await settle(200);
+          await shot('assistant-settings-key.png', wc);
+        });
+        if (!ran) console.log('  (session key status skipped: this profile already has an OpenAI key)');
+
+        // The person types a key and keeps it for this session only: "Use for
+        // this session only" without a keyring, the checkbox with one.
+        await withOpenAI(async (secret, untouched) => {
+          wc.reload();
+          await settle(300);
+          await waitLoad(wc);
+          await waitFor(wc, 'document.getElementById("asProvider").value === "openai" && document.getElementById("asKeyStatus").textContent === "No key"', 'the OpenAI key row');
+          await wc.executeJavaScript(`(() => {
+            const $ = (id) => document.getElementById(id);
+            $('asKey').value = ${JSON.stringify(secret)};
+            if (!$('asKeySessionRow').hidden) $('asKeySessionOnly').checked = true;
+            ($('asKeySession').hidden ? $('asKeySave') : $('asKeySession')).click();
+            return true;
+          })()`);
+          const res = await waitFor(wc, `(() => {
+            const status = document.getElementById('asKeyStatus').textContent;
+            const error = document.getElementById('asErrorRow').hidden ? '' : document.getElementById('asError').textContent;
+            return status === 'Key for this session only' || error ? { status, error, typed: document.getElementById('asKey').value } : null;
+          })()`, 'the key to be kept');
+          if (!untouched()) throw new Error('assistant-keys.json changed for a key typed for this session only');
+          if (res.error) throw new Error('keeping the key for this session failed: ' + res.error);
+          const info = assistant.settingsInfo();
+          if (res.typed) throw new Error('the key field was not emptied');
+          if (info.keys.openai !== true || info.sessionKeys.openai !== true) throw new Error('not kept for this session: ' + JSON.stringify(info.sessionKeys));
+          if (assistant.keys.get('openai') !== secret) throw new Error('the typed key does not come back');
+          if (!assistant.state(w).configured) throw new Error('not configured with the typed session key');
+        });
+
+        // The switch changes the setting and changes it back.
+        wc.reload();
+        await settle(300);
+        await waitLoad(wc);
+        await waitFor(wc, 'document.getElementById("asKeyStatus").textContent !== ""', 'the settings');
+        await waitFor(wc, '!document.getElementById("agentConfirmRisky").closest(".row").hidden', 'the Agents section in agents mode');
+        const start = (await read()).riskyChecked;
+        const flip = async () => {
+          await wc.executeJavaScript('document.getElementById("agentConfirmRisky").click(); true');
+          await waitFor(wc, '!document.getElementById("agentConfirmRisky").disabled', 'the switch');
+          await settle(100);
+          return wc.executeJavaScript('({ checked: document.getElementById("agentConfirmRisky").checked, error: document.getElementById("agentConfirmRiskyError").hidden ? "" : document.getElementById("agentConfirmRiskyError").textContent })');
+        };
+        if (start !== agents.connectionInfo().confirmRisky) throw new Error('the switch does not show confirmRisky');
+        const first = await flip();
+        if (first.error) throw new Error('the switch failed: ' + first.error);
+        if (first.checked === start) throw new Error('the switch did not change');
+        if (agents.connectionInfo().confirmRisky !== first.checked) throw new Error('confirmRisky not saved: ' + agents.connectionInfo().confirmRisky);
+        const second = await flip();
+        if (second.error || second.checked !== start) throw new Error('the switch did not change back: ' + JSON.stringify(second));
+        if (agents.connectionInfo().confirmRisky !== start) throw new Error('confirmRisky not restored');
+        await wc.executeJavaScript('document.getElementById("agentConfirmRisky").scrollIntoView({ block: "center" }); true');
+        await settle(200);
+        await shot('assistant-settings-agents.png', wc);
+
+        await wc.executeJavaScript('document.getElementById("agentActivity").click(); true');
+        const deadline = Date.now() + 8000;
+        while (!wc.getURL().startsWith('biclutch://activity') && Date.now() < deadline) await settle(100);
+        if (!wc.getURL().startsWith('biclutch://activity')) throw new Error('activity button went to ' + wc.getURL());
+      } finally {
+        if (!page.wc.isDestroyed()) w.tabs.close(page.id);
+      }
     });
 
     await t('assistant: assistant-models lists the fake server\'s models; test() spends no tokens', async () => {

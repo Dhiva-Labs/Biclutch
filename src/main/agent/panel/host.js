@@ -109,13 +109,30 @@ class AssistantHost {
     };
   }
 
+  /** Whether the provider's key is kept for this session only (never on disk). */
+  _sessionOnly(id) {
+    return typeof this.keys.isSessionOnly === 'function' && this.keys.isSessionOnly(id) === true;
+  }
+
+  /** Whether a saved key for the provider is on disk, even under a key for this session. Never decrypts. */
+  _savedOnDisk(id) {
+    if (typeof this.keys.hasSaved === 'function') return this.keys.hasSaved(id) === true;
+    return this.keys.has(id) === true && !this._sessionOnly(id);
+  }
+
+  /** Only whether each key is set, and whether it is for this session only, ever leaves this process. */
   settingsInfo() {
     const keys = {};
-    for (const id of providers.PROVIDER_IDS) keys[id] = this.keys.has(id);
+    const sessionKeys = {};
+    for (const id of providers.PROVIDER_IDS) {
+      keys[id] = this.keys.has(id);
+      sessionKeys[id] = keys[id] && this._sessionOnly(id);
+    }
     return {
       presets: providers.PROVIDER_IDS.map(presetInfo),
       settings: this.saved(),
       keys,
+      sessionKeys,
       keyStore: this.keys.available(),
     };
   }
@@ -140,15 +157,31 @@ class AssistantHost {
     return this.settingsInfo();
   }
 
-  setKey(provider, key) {
-    this.keys.set(checkProvider(provider), key);
+  /**
+   * Saves the provider's key, or with `{ sessionOnly: true }` keeps it in
+   * memory for this session only (also where keys can't be saved encrypted).
+   */
+  setKey(provider, key, opts) {
+    const id = checkProvider(provider);
+    const sessionOnly = opts && typeof opts === 'object' ? opts.sessionOnly : undefined;
+    if (sessionOnly !== undefined && typeof sessionOnly !== 'boolean') throw new Error('sessionOnly must be true or false.');
+    this.keys.set(id, key, sessionOnly ? { sessionOnly: true } : undefined);
     this.pushState();
     return this.settingsInfo();
   }
 
+  /**
+   * Removes the key in use: the one for this session when there is one (a
+   * saved key under it is used again), else the saved key. Open panels are
+   * told to refresh even when removing it fails partway.
+   */
   clearKey(provider) {
-    this.keys.clear(checkProvider(provider));
-    this.pushState();
+    const id = checkProvider(provider);
+    try {
+      this.keys.clear(id);
+    } finally {
+      this.pushState();
+    }
     return this.settingsInfo();
   }
 
@@ -278,7 +311,9 @@ class AssistantHost {
       providerLabel: preset.label,
       model: config.model || '',
       busy: slot.assistant.busy,
-      keyWeak: !!(preset.needsKey && store.weak),
+      // Only a key that is on disk can be weakly stored: never one kept for
+      // this session only, and never where saving is refused (store.ok false).
+      keyWeak: !!(preset.needsKey && store.ok !== false && store.weak && this._savedOnDisk(config.provider)),
       messages: slot.transcript.map((m) => ({ ...m })),
       tab: this.tabInfo(win),
       mode: (this.ctx.stores.settings.get() || {}).mode || null,

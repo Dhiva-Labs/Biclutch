@@ -283,6 +283,27 @@ svg { display: block; }
   font-size: 12px; font-weight: 600; background: var(--agent); color: var(--agent-on);
 }
 #agentbar-takeback:hover { filter: brightness(1.08); }
+/* The agent is waiting for the person's yes or no before a risky action.
+   Deny takes the Take back button's place, so a reflex click lands on no. */
+#agentbar.ask {
+  background: color-mix(in srgb, var(--warn) 18%, var(--bg-toolbar));
+  border-bottom-color: color-mix(in srgb, var(--warn) 45%, var(--bg-toolbar));
+}
+#agentbar.ask svg { color: var(--warn); animation: none; }
+#agentbar.ask #agentbar-text { font-weight: 600; }
+#agentbar-allow, #agentbar-deny {
+  flex: none; height: 22px; padding: 0 14px; border-radius: 11px; font-size: 12px; font-weight: 600;
+}
+#agentbar-allow { border: 1px solid color-mix(in srgb, var(--fg) 35%, transparent); color: var(--fg); }
+#agentbar-allow:hover:not(:disabled) { background: var(--tab-hover); }
+#agentbar-deny { background: var(--fg); color: var(--bg-toolbar); }
+#agentbar-deny:hover:not(:disabled) { filter: brightness(1.15); }
+/* A tab whose agent is waiting for an answer: an amber, pulsing badge. */
+.tab.agent-ask .agent-ring { border-color: var(--warn); background: var(--warn); animation: agent-ask-pulse 1s ease-out infinite; }
+@keyframes agent-ask-pulse {
+  from { box-shadow: 0 0 0 0 var(--warn); }
+  to { box-shadow: 0 0 0 6px transparent; }
+}
 
 /* ---- overlay (suggestions / find bar / shield panel / toast) ---- */
 #overlay { position: relative; }

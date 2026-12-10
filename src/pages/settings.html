@@ -89,6 +89,18 @@
           </form>
         </div>
       </div>
+      <div class="row agents-only" hidden>
+        <div class="grow">
+          <div class="label">Ask before risky actions</div>
+          <div class="sub multiline">Your agent asks you before it clicks things like Buy, Pay, Send, Post or Delete.</div>
+          <div class="sub multiline warn" id="agentConfirmRiskyError" hidden></div>
+        </div>
+        <label class="switch"><input type="checkbox" id="agentConfirmRisky" checked><span class="knob"></span></label>
+      </div>
+      <div class="row">
+        <div class="grow"><div class="label">Agent activity</div><div class="sub">What your agent did in your tabs, newest first</div></div>
+        <button type="button" id="agentActivity" class="small">View agent activity</button>
+      </div>
       <div class="row">
         <div class="grow"><div class="sub multiline">Agents can never type into password or payment fields, and never see your cookies.</div></div>
       </div>
@@ -136,12 +148,15 @@
         <div class="grow">
           <div class="label" id="asKeyLabel">API key</div>
           <div class="sub status" id="asKeyStatus"></div>
+          <div class="sub multiline warn" id="asKeyNoStore" hidden>Your system has no keyring, so keys can't be saved encrypted.</div>
           <div class="sub multiline warn" id="asKeyWeak" hidden>Your system keyring isn't available, so the key is only obfuscated on disk.</div>
-          <form class="inline-form" id="asKeyForm">
+          <form class="inline-form flow" id="asKeyForm">
             <input type="password" id="asKey" placeholder="Paste your API key" spellcheck="false" autocomplete="off">
             <button type="submit" id="asKeySave" class="small primary">Save key</button>
+            <button type="submit" id="asKeySession" class="small primary" title="Biclutch forgets the key when it quits" hidden>Use for this session only</button>
             <button type="button" id="asKeyClear" class="small" hidden>Remove key</button>
           </form>
+          <label class="check-line" id="asKeySessionRow" title="Biclutch forgets the key when it quits" hidden><input type="checkbox" id="asKeySessionOnly"> This session only (don't save)</label>
         </div>
       </div>
       <div class="row">

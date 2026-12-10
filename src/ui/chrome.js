@@ -15,7 +15,13 @@ const toastEl = $('toast');
 const agentBtn = $('btn-agent');
 const agentBar = $('agentbar');
 const agentText = $('agentbar-text');
+const allowBtn = $('agentbar-allow');
+const denyBtn = $('agentbar-deny');
+const takeBackBtn = $('agentbar-takeback');
 const assistantBtn = $('btn-assistant');
+// Allow stays disabled this long after a question appears, so a click meant
+// for something else (Take back sits in the same place) cannot say yes.
+const ALLOW_ARM_MS = 700;
 
 let activeInfo = null;
 let activeId = null;
@@ -23,6 +29,11 @@ let incognito = false;
 // Latest agent:state from the main process; tabs is keyed by tab id.
 // running is false when no outside agent can connect, with the reason in error.
 let agentState = { mode: null, tabs: {}, running: true, error: '' };
+// The approval question showing in the agent bar ({ id, tabId, text }), and
+// the ids of questions this window has already seen.
+let shownAsk = null;
+let allowTimer = null;
+const seenAsks = new Set();
 // Whether this window's assistant panel is open (panel:state).
 let panelOpen = false;
 let suggestions = [];
@@ -301,12 +312,38 @@ function agentTab(id) {
   return id != null && Object.prototype.hasOwnProperty.call(tabs, id) ? tabs[id] : null;
 }
 
+/** The approval question waiting on tab `id`: { id, tabId, text } or null. */
+function askOf(id) {
+  const a = agentTab(id);
+  const p = a && a.pending;
+  if (p && typeof p === 'object' && typeof p.id === 'string' && p.id) return { id: p.id, tabId: id, text: String(p.text || '') };
+  const top = agentState.pending;
+  if (a && top && Number(top.tabId) === Number(id) && typeof top.id === 'string' && top.id) {
+    return { id: top.id, tabId: id, text: String(top.text || '') };
+  }
+  return null;
+}
+
 function renderAgentBadges() {
   for (const [id, { el }] of tabEls) {
     const a = agentTab(id);
+    const ask = askOf(id);
     el.classList.toggle('agent', !!a);
     el.classList.toggle('agent-busy', !!(a && a.busy));
+    el.classList.toggle('agent-ask', !!ask);
+    // A question on a tab the person is not looking at: tell them where.
+    if (ask && !seenAsks.has(ask.id)) {
+      seenAsks.add(ask.id);
+      if (id !== activeId) showToast('Your agent is waiting for your answer in another tab');
+    }
   }
+}
+
+function answerAsk(allow) {
+  if (!shownAsk) return;
+  allowBtn.disabled = true;
+  denyBtn.disabled = true;
+  biclutch.send('agent:approve', { id: shownAsk.id, allow: allow === true });
 }
 
 function renderAgent() {
@@ -330,11 +367,38 @@ function renderAgent() {
   agentBar.hidden = !cur;
   agentBar.classList.toggle('busy', !!(cur && cur.busy));
   agentBar.classList.toggle('warn', down);
+  const ask = cur ? askOf(activeId) : null;
+  renderAsk(ask);
   const detail = down ? downText : cur && cur.last;
-  const text = detail ? `Your agent can use this tab · ${detail}` : 'Your agent can use this tab';
+  const text = ask ? `Your agent wants to ${ask.text}`
+    : detail ? `Your agent can use this tab · ${detail}` : 'Your agent can use this tab';
   agentText.textContent = text;
   agentText.title = text;
   renderAssistantBtn();
+}
+
+/** Allow and Deny in place of Take back while the agent waits for an answer. */
+function renderAsk(ask) {
+  agentBar.classList.toggle('ask', !!ask);
+  allowBtn.hidden = !ask;
+  denyBtn.hidden = !ask;
+  takeBackBtn.hidden = !!ask;
+  if (!ask) {
+    shownAsk = null;
+    clearTimeout(allowTimer);
+    return;
+  }
+  if (shownAsk && shownAsk.id === ask.id) return;
+  shownAsk = ask;
+  seenAsks.add(ask.id);
+  denyBtn.disabled = false;
+  allowBtn.disabled = true;
+  clearTimeout(allowTimer);
+  allowTimer = setTimeout(() => { allowBtn.disabled = false; }, ALLOW_ARM_MS);
+  // Deny is the default: Enter or Space on the focused button says no. Focus
+  // is never taken from the address bar or the find bar while the person types there.
+  const typing = omniEditing || (findOpen && document.activeElement === findInput);
+  if (!typing) denyBtn.focus({ preventScroll: true });
 }
 
 // The panel works on handed-over tabs, so it is offered in agents mode only.
@@ -347,9 +411,11 @@ function renderAssistantBtn() {
 
 agentBtn.addEventListener('click', () => biclutch.send('agent:toggle-share'));
 assistantBtn.addEventListener('click', () => biclutch.send('panel:toggle'));
-$('agentbar-takeback').addEventListener('click', () => {
+takeBackBtn.addEventListener('click', () => {
   if (activeId != null) biclutch.send('agent:take-back', activeId);
 });
+allowBtn.addEventListener('click', () => answerAsk(true));
+denyBtn.addEventListener('click', () => answerAsk(false));
 
 /* ---------- suggestions ---------- */
 function highlight(target, text, query) {
@@ -617,9 +683,10 @@ biclutch.on('agent:state', (state) => {
     tabs,
     running: state.running !== false,
     error: typeof state.error === 'string' ? state.error : '',
+    pending: state.pending && typeof state.pending === 'object' ? state.pending : null,
   };
-  renderAgentBadges();
   renderAgent();
+  renderAgentBadges();
 });
 biclutch.on('panel:state', (state) => {
   panelOpen = !!(state && state.open);
@@ -628,6 +695,13 @@ biclutch.on('panel:state', (state) => {
 
 window.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  if (!shieldPanel.hidden) closeShieldPanel();
+  // Escape in the address bar or the find bar closes their own things (the
+  // suggestions, the bar); it never answers the agent's question, which is
+  // why renderAsk leaves focus there.
+  const own = e.defaultPrevented || e.target === omni || e.target === findInput;
+  // Escape answers no to the agent's question, first when focus is on the bar.
+  if (shownAsk && !own && agentBar.contains(document.activeElement)) answerAsk(false);
+  else if (!shieldPanel.hidden) closeShieldPanel();
   else if (findOpen) closeFind();
+  else if (shownAsk && !own) answerAsk(false);
 });

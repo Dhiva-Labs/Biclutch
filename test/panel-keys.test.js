@@ -353,27 +353,234 @@ describe('SecretStore', () => {
 
 describe('SecretStore.available()', () => {
   test('reports ok and the backend', () => {
-    assert.deepStrictEqual(store({ backend: 'gnome_libsecret' }).s.available(), { ok: true, backend: 'gnome_libsecret', weak: false });
-    assert.deepStrictEqual(store({ backend: 'kwallet6' }).s.available(), { ok: true, backend: 'kwallet6', weak: false });
+    assert.deepStrictEqual(store({ backend: 'gnome_libsecret' }).s.available(), { ok: true, backend: 'gnome_libsecret', weak: false, sessionOnlyAvailable: true });
+    assert.deepStrictEqual(store({ backend: 'kwallet6' }).s.available(), { ok: true, backend: 'kwallet6', weak: false, sessionOnlyAvailable: true });
   });
 
   test('is weak with the basic_text backend (Linux without a keyring)', () => {
-    assert.deepStrictEqual(store({ backend: 'basic_text' }).s.available(), { ok: true, backend: 'basic_text', weak: true });
+    assert.deepStrictEqual(store({ backend: 'basic_text' }).s.available(), { ok: true, backend: 'basic_text', weak: true, sessionOnlyAvailable: true });
   });
 
   test('reports not ok when encryption is unavailable', () => {
-    assert.deepStrictEqual(store({ available: false, backend: 'unknown' }).s.available(), { ok: false, backend: 'unknown', weak: false });
+    assert.deepStrictEqual(store({ available: false, backend: 'unknown' }).s.available(), { ok: false, backend: 'unknown', weak: false, sessionOnlyAvailable: true });
   });
 
   test('without getSelectedStorageBackend (macOS, Windows) names the platform store', () => {
-    assert.deepStrictEqual(store({ platform: 'darwin' }).s.available(), { ok: true, backend: 'keychain', weak: false });
-    assert.deepStrictEqual(store({ platform: 'win32' }).s.available(), { ok: true, backend: 'dpapi', weak: false });
-    assert.deepStrictEqual(store({ platform: 'linux' }).s.available(), { ok: true, backend: 'unknown', weak: false });
+    assert.deepStrictEqual(store({ platform: 'darwin' }).s.available(), { ok: true, backend: 'keychain', weak: false, sessionOnlyAvailable: true });
+    assert.deepStrictEqual(store({ platform: 'win32' }).s.available(), { ok: true, backend: 'dpapi', weak: false, sessionOnlyAvailable: true });
+    assert.deepStrictEqual(store({ platform: 'linux' }).s.available(), { ok: true, backend: 'unknown', weak: false, sessionOnlyAvailable: true });
   });
 
   test('a throwing getSelectedStorageBackend falls back to the platform store', () => {
     const safeStorage = fakeSafeStorage();
     safeStorage.getSelectedStorageBackend = () => { throw new Error('not supported'); };
-    assert.deepStrictEqual(store({ safeStorage, platform: 'darwin' }).s.available(), { ok: true, backend: 'keychain', weak: false });
+    assert.deepStrictEqual(store({ safeStorage, platform: 'darwin' }).s.available(), { ok: true, backend: 'keychain', weak: false, sessionOnlyAvailable: true });
+  });
+});
+
+describe('SecretStore: keys for this session only', () => {
+  const OTHER = 'sk-openai-1234567890';
+
+  test('a session key is kept in memory: has, get and isSessionOnly see it, nothing is written', () => {
+    const { s, file, safeStorage } = store();
+    s.set('anthropic', KEY, { sessionOnly: true });
+    assert.strictEqual(s.has('anthropic'), true);
+    assert.strictEqual(s.get('anthropic'), KEY);
+    assert.strictEqual(s.isSessionOnly('anthropic'), true);
+    assert.strictEqual(s.isSessionOnly('openai'), false);
+    assert.strictEqual(fs.existsSync(file), false, 'no keys file was created');
+    assert.strictEqual(fs.existsSync(path.dirname(file)), false, 'not even its folder');
+    assert.strictEqual(safeStorage.encrypted, 0);
+    assert.strictEqual(safeStorage.decrypted, 0);
+  });
+
+  test('works when encryption is unavailable (Linux without a keyring, basic_text)', () => {
+    const { s, file, safeStorage } = store({ available: false, backend: 'basic_text' });
+    assert.deepStrictEqual(s.available(), { ok: false, backend: 'basic_text', weak: true, sessionOnlyAvailable: true });
+    assert.throws(() => s.set('anthropic', KEY), /Secure storage isn't available.*this session only/);
+    assert.strictEqual(s.has('anthropic'), false);
+    s.set('anthropic', `  ${KEY}\n`, { sessionOnly: true });
+    assert.strictEqual(s.get('anthropic'), KEY, 'trimmed like a saved key');
+    assert.strictEqual(s.has('anthropic'), true);
+    s.set('openai', OTHER, { sessionOnly: true });
+    assert.strictEqual(s.get('openai'), OTHER);
+    assert.strictEqual(fs.existsSync(file), false);
+    assert.strictEqual(safeStorage.encrypted, 0);
+  });
+
+  test('a restart (a new store on the same file) forgets session keys', () => {
+    const { s, file, safeStorage } = store();
+    s.set('openai', OTHER);
+    s.set('anthropic', KEY, { sessionOnly: true });
+    const again = new SecretStore({ file, safeStorage });
+    assert.strictEqual(again.has('anthropic'), false);
+    assert.strictEqual(again.get('anthropic'), '');
+    assert.strictEqual(again.isSessionOnly('anthropic'), false);
+    assert.strictEqual(again.get('openai'), OTHER, 'the saved key is still there');
+  });
+
+  test('the keys file never holds a session key and is left byte for byte as it was', () => {
+    const { s, file } = store();
+    s.set('openai', OTHER);
+    const before = fs.readFileSync(file);
+    const ino = fs.statSync(file).ino;
+    s.set('anthropic', KEY, { sessionOnly: true });
+    s.set('gemini', 'gemini-session-key-123', { sessionOnly: true });
+    s.get('anthropic');
+    s.has('gemini');
+    const raw = fs.readFileSync(file);
+    assert.deepStrictEqual(raw, before, 'the file bytes are unchanged');
+    assert.strictEqual(fs.statSync(file).ino, ino, 'the file was not replaced');
+    assert.ok(!raw.toString('utf8').includes(KEY));
+    assert.ok(!raw.toString('utf8').includes(Buffer.from(KEY).toString('base64').slice(0, 20)), 'not even encoded');
+    assert.deepStrictEqual(Object.keys(JSON.parse(raw.toString('utf8'))), ['openai']);
+    assert.deepStrictEqual(fs.readdirSync(path.dirname(file)), ['assistant-keys.json']);
+  });
+
+  test('clear forgets a session key; an empty session key clears too', () => {
+    const { s, file } = store({ available: false });
+    s.set('anthropic', KEY, { sessionOnly: true });
+    s.clear('anthropic');
+    assert.strictEqual(s.has('anthropic'), false);
+    assert.strictEqual(s.get('anthropic'), '');
+    assert.strictEqual(s.isSessionOnly('anthropic'), false);
+    s.set('anthropic', KEY, { sessionOnly: true });
+    s.set('anthropic', '   ', { sessionOnly: true });
+    assert.strictEqual(s.has('anthropic'), false);
+    s.set('anthropic', KEY, { sessionOnly: true });
+    s.set('anthropic', '');
+    assert.strictEqual(s.has('anthropic'), false);
+    assert.strictEqual(fs.existsSync(file), false);
+  });
+
+  test('a session key wins over a saved key; clear drops the session key first, then the saved one', () => {
+    const { s, file } = store();
+    s.set('anthropic', 'sk-ant-saved-key-0001');
+    s.set('anthropic', KEY, { sessionOnly: true });
+    assert.strictEqual(s.get('anthropic'), KEY);
+    assert.strictEqual(s.isSessionOnly('anthropic'), true);
+    assert.strictEqual(s.hasSaved('anthropic'), true, 'the saved key is still on disk under it');
+    assert.deepStrictEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))), ['anthropic'], 'the saved key stays on disk');
+    const before = fs.readFileSync(file);
+    s.clear('anthropic');
+    assert.deepStrictEqual(fs.readFileSync(file), before, 'forgetting the session key leaves the file alone');
+    assert.strictEqual(s.isSessionOnly('anthropic'), false);
+    assert.strictEqual(s.has('anthropic'), true);
+    assert.strictEqual(s.get('anthropic'), 'sk-ant-saved-key-0001', 'the saved key is used again');
+    s.clear('anthropic');
+    assert.strictEqual(s.has('anthropic'), false);
+    assert.strictEqual(s.hasSaved('anthropic'), false);
+    assert.strictEqual(s.get('anthropic'), '');
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {});
+  });
+
+  test('an empty key removes both keys; an empty session key leaves the saved key alone', () => {
+    const { s, file } = store();
+    s.set('anthropic', 'sk-ant-saved-key-0001');
+    s.set('anthropic', KEY, { sessionOnly: true });
+    s.set('anthropic', '', { sessionOnly: true });
+    assert.strictEqual(s.isSessionOnly('anthropic'), false);
+    assert.strictEqual(s.get('anthropic'), 'sk-ant-saved-key-0001');
+    s.set('anthropic', KEY, { sessionOnly: true });
+    s.set('anthropic', '');
+    assert.strictEqual(s.has('anthropic'), false);
+    assert.strictEqual(s.hasSaved('anthropic'), false);
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {});
+  });
+
+  test('hasSaved sees only the file and never decrypts', () => {
+    const { s, safeStorage } = store();
+    s.set('anthropic', KEY, { sessionOnly: true });
+    assert.strictEqual(s.hasSaved('anthropic'), false, 'a session key is not saved');
+    s.set('openai', OTHER);
+    assert.strictEqual(s.hasSaved('openai'), true);
+    assert.strictEqual(s.hasSaved('gemini'), false);
+    for (const bad of ['OpenAI', '__proto__', '', null, undefined]) assert.strictEqual(s.hasSaved(bad), false, String(bad));
+    assert.strictEqual(safeStorage.decrypted, 0);
+  });
+
+  test('saving a key for good replaces the session key', () => {
+    const { s, file, safeStorage } = store();
+    s.set('anthropic', 'sk-ant-session-key-01', { sessionOnly: true });
+    s.set('anthropic', KEY, { sessionOnly: false });
+    assert.strictEqual(s.isSessionOnly('anthropic'), false);
+    assert.strictEqual(s.get('anthropic'), KEY);
+    assert.strictEqual(new SecretStore({ file, safeStorage }).get('anthropic'), KEY);
+  });
+
+  test('a failed save keeps the session key', () => {
+    const { s, safeStorage } = store();
+    s.set('anthropic', KEY, { sessionOnly: true });
+    safeStorage.available = false;
+    assert.throws(() => s.set('anthropic', 'sk-ant-other-key-01'), /Secure storage isn't available/);
+    assert.strictEqual(s.get('anthropic'), KEY);
+    assert.strictEqual(s.isSessionOnly('anthropic'), true);
+  });
+
+  test('providers are independent', () => {
+    const { s } = store();
+    s.set('anthropic', KEY, { sessionOnly: true });
+    s.set('openai', OTHER);
+    s.clear('anthropic');
+    assert.strictEqual(s.get('openai'), OTHER);
+    assert.strictEqual(s.isSessionOnly('openai'), false);
+  });
+
+  test('session keys are checked like saved keys, and bad options are refused', () => {
+    const { s } = store();
+    const opts = { sessionOnly: true };
+    assert.throws(() => s.set('openai', 12345, opts), { message: 'The key must be text.' });
+    assert.throws(() => s.set('openai', 'k'.repeat(8193), opts), { message: 'That key is too long.' });
+    assert.throws(() => s.set('openai', 'sk-abc\r\nX-Evil: 1', opts), /characters a key can't contain/);
+    for (const bad of ['OpenAI', '__proto__', '../etc', '', null]) {
+      assert.throws(() => s.set(bad, KEY, opts), { message: 'That isn\'t a known assistant provider.' }, String(bad));
+      assert.strictEqual(s.isSessionOnly(bad), false);
+    }
+    assert.throws(() => s.set('openai', KEY, { sessionOnly: 'yes' }), { message: 'sessionOnly must be true or false.' });
+    assert.throws(() => s.set('openai', KEY, { sessionOnly: 1 }), { message: 'sessionOnly must be true or false.' });
+    assert.throws(() => s.set('openai', KEY, 'session'), { message: 'The key options are not valid.' });
+    assert.strictEqual(s.has('openai'), false);
+    s.set('openai', KEY, {});
+    assert.strictEqual(s.isSessionOnly('openai'), false, 'no sessionOnly means saved');
+  });
+
+  test('clear forgets the session key without reading the file, so an unreadable file can\'t stop it', () => {
+    const { s, file } = store();
+    s.set('anthropic', KEY, { sessionOnly: true });
+    const original = fs.readFileSync;
+    let reads = 0;
+    fs.readFileSync = (target, ...rest) => {
+      if (target === file) {
+        reads += 1;
+        throw Object.assign(new Error('EIO: simulated'), { code: 'EIO' });
+      }
+      return original(target, ...rest);
+    };
+    try {
+      s.clear('anthropic');
+      assert.strictEqual(reads, 0, 'the file was not read');
+      assert.throws(() => s.clear('anthropic'), { message: READ_FAILED }, 'with no session key left, clear needs the file');
+    } finally {
+      fs.readFileSync = original;
+    }
+    assert.strictEqual(s.has('anthropic'), false);
+    assert.strictEqual(s.get('anthropic'), '');
+  });
+
+  test('an empty key that can\'t reach the file keeps the session key too', () => {
+    const { s, file } = store();
+    s.set('anthropic', KEY, { sessionOnly: true });
+    const original = fs.readFileSync;
+    fs.readFileSync = (target, ...rest) => {
+      if (target === file) throw Object.assign(new Error('EIO: simulated'), { code: 'EIO' });
+      return original(target, ...rest);
+    };
+    try {
+      assert.throws(() => s.set('anthropic', ''), { message: READ_FAILED });
+    } finally {
+      fs.readFileSync = original;
+    }
+    assert.strictEqual(s.isSessionOnly('anthropic'), true);
+    assert.strictEqual(s.get('anthropic'), KEY);
   });
 });
