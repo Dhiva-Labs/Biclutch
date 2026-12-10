@@ -26,7 +26,7 @@ It adds:
 ## Using it
 
 1. Open Biclutch and switch it to Browse with agents.
-2. Click **Hand to agent** on the tab you want the agent to use.
+2. Click the two-rings button (**Hand this tab to your agent**) on the tab you want the agent to use.
 3. In VS Code, open Chat in Agent mode. Biclutch is in the MCP server list
    (**MCP: List Servers**). Start it if needed and allow it when asked.
 4. Ask the agent to work in your tab. Take the tab back in Biclutch whenever

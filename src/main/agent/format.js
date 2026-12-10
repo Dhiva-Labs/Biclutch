@@ -2,7 +2,7 @@
 
 // Turns page-driver results into the compact text agents read.
 
-const NO_TABS_HINT = 'No tabs are available to you. Ask the person to click "Hand to agent" on the tab they want '
+const NO_TABS_HINT = 'No tabs are available to you. Ask the person to click the two-rings button ("Hand this tab to your agent") on the tab they want '
   + 'help with, or open a new tab yourself with open_tab.';
 
 // JSON quoting keeps a name or value containing quotes on one unambiguous line.

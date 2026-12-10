@@ -10,7 +10,7 @@ hand over.
 1. Install and open Biclutch.
 2. Switch it to **Browse with agents**: the **Agents** half of the switch in
    its toolbar, or `Ctrl+Shift+M` (`Cmd+Shift+M` on a Mac).
-3. On a tab you want the agent to use, click **Hand to agent**. You can take
+3. On a tab you want the agent to use, click the two-rings button (**Hand this tab to your agent**). You can take
    it back at any time.
 
 ## 2. Use it here

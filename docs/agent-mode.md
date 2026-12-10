@@ -83,7 +83,7 @@ The `agents.token` field is never accepted from `pages:set-settings`; only
 
 An agent can act only on a tab that is accessible:
 
-- **shared**: the person clicked "Hand to agent" on it, or
+- **shared**: the person clicked the two-rings button ("Hand this tab to your agent") on it, or
 - **agent**: the agent opened it with `open_tab`, or a page opened it while the
   agent was acting on one of its tabs (see "New tabs" below).
 
@@ -317,7 +317,7 @@ queued.
 
 | tool | input | result |
 |---|---|---|
-| `list_tabs` | `{}` | Accessible tabs (`tabId`, title, url, access). If none, a hint: ask the person to click "Hand to agent", or use `open_tab`. |
+| `list_tabs` | `{}` | Accessible tabs (`tabId`, title, url, access). If none, a hint: ask the person to click the two-rings button ("Hand this tab to your agent"), or use `open_tab`. |
 | `open_tab` | `{ url }` | `tabId` of a new background tab opened by the agent. http(s) only; blocked hosts refused. A redirect to a page agents cannot use fails without echoing its address. |
 | `navigate` | `{ tabId, url?, action? }` | `action`: `back`, `forward` or `reload`. Exactly one of `url` / `action`. Back and forward check the history entry they go to first (and go to exactly that entry); one agents cannot use is refused without echoing its address. If any navigate ends up on a page agents cannot use (a redirect, say), it fails without echoing that address either. |
 | `snapshot` | `{ tabId }` | Formatted snapshot text. |

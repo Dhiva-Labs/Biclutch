@@ -119,7 +119,7 @@ test('formatTabs lists tabId, access, title and url', () => {
 test('formatTabs with no tabs gives the hand-off hint', () => {
   assert.equal(formatTabs([]), NO_TABS_HINT);
   assert.equal(formatTabs(undefined), NO_TABS_HINT);
-  assert.match(NO_TABS_HINT, /Hand to agent/);
+  assert.match(NO_TABS_HINT, /Hand this tab to your agent/);
   assert.match(NO_TABS_HINT, /open_tab/);
 });
 
