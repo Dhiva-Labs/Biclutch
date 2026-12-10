@@ -7,9 +7,10 @@ There are two additions:
    against the existing tools (`src/main/agent/tools.js`) with an AI provider the person
    configures: Claude, OpenAI, Gemini, OpenRouter, Ollama, LM Studio, or any
    OpenAI-compatible endpoint.
-2. **Direct connection from Claude sessions**: besides the HTTP MCP endpoint (Claude Code), a
-   stdio MCP bridge (`biclutch --mcp-stdio`) lets Claude Desktop and other stdio MCP clients
-   connect. A "Connect Claude Desktop" button writes the entry into Claude Desktop's config.
+2. **Direct connection from Claude sessions**: besides the HTTP MCP endpoint, a stdio MCP
+   bridge (`biclutch --mcp-stdio`) lets Claude Code, Claude Desktop and other stdio MCP clients
+   connect without the token on any command line. An "Add to Claude Desktop" button in
+   Settings > Agents writes the entry into Claude Desktop's config.
 
 ## Panel engine (`src/main/agent/panel/`)
 
@@ -37,12 +38,7 @@ Only the Claude models are hard-coded. Every other provider lists its models thr
 
 ### `anthropic.js`: Claude provider
 
-It uses the official `@anthropic-ai/sdk` (installed, v1.19), as recommended in the Claude API
-reference at
-`/tmp/claude-1000/bundled-skills/2.1.334/78950b7890a6122b8fd0ba2a78cf4919/claude-api/`.
-Read `typescript/claude-api/README.md`, `typescript/claude-api/tool-use.md`,
-`typescript/claude-api/streaming.md` and `shared/tool-use-concepts.md` (section "Eager input
-streaming") before writing it.
+It uses the official `@anthropic-ai/sdk`.
 
 - `new Anthropic({ apiKey, maxRetries: 2 })`, injectable for tests.
 - One model turn is
@@ -159,22 +155,31 @@ Keys never leave the main process. IPC returns only `has` and `available()`, nev
 ## stdio bridge (`src/main/agent/stdio-bridge.js`)
 
 ```js
-async function runStdioBridge({ settingsFile, input, output, fetchImpl, errorLog })  // resolves when input ends
+async function runStdioBridge({ settingsFile, input, output, fetchImpl, errorLog, requestTimeoutMs })  // resolves when input ends
 ```
 
 - MCP stdio transport: newline-delimited JSON-RPC on `input`, replies on `output`. Only JSON
-  goes to `output`; diagnostics go to `errorLog`.
-- For each message, re-read `settingsFile`, because the token may have been regenerated. Take
+  goes to `output`; diagnostics go to `errorLog`, and the token is never logged.
+- For each message, re-read `settingsFile`, because the token or port may have changed. Take
   `mode`, `agents.port` and `agents.token` from it and POST the message to
   `http://127.0.0.1:<port>/mcp` with `Authorization: Bearer <token>`,
   `Content-Type: application/json` and `Accept: application/json, text/event-stream`.
-  Never send an Origin header.
-- Requests (with an `id`) write the server's JSON reply plus `\n`. Notifications (no `id`) write nothing.
-- If `mode !== 'agents'`, the settings file is missing, or the connection is refused, a
-  request gets the JSON-RPC error `{ code: -32000, message: 'Biclutch is not running with "Browse with agents" turned on. Open Biclutch and choose Browse with agents.' }`.
+  Never send an Origin header, and never follow a redirect.
+- **No default port.** Each install picks its own port the first time agents mode starts
+  (`agents.port` is 0 until then). A missing, zero or invalid port means Biclutch is not
+  running, so the token is never sent to a guessed port where another program could be
+  listening.
+- Requests (with an `id`) write the server's JSON reply plus `\n`. Notifications (no `id`)
+  and the client's own responses write nothing.
+- A request gets the JSON-RPC error
+  `{ code: -32000, message: 'Biclutch is not running with "Browse with agents" turned on. Open Biclutch and choose Browse with agents.' }`
+  when `mode !== 'agents'`, the settings file is missing or not JSON, the port is missing,
+  zero or invalid, there is no token yet, or the connection is refused.
   A 401 gets `{ code: -32000, message: 'Biclutch rejected the connection token.' }`.
+  No reply within 120 s gets `Biclutch did not answer within 120 s.`
 - Messages are handled in order, one at a time. Invalid JSON lines get the JSON-RPC parse
-  error `-32700` with `id: null`.
+  error `-32700` with `id: null`. Batches get `-32600`. A message over 1 MiB is answered
+  without being forwarded.
 
 ## Claude Desktop config (`src/main/agent/desktop-config.js`)
 
@@ -195,16 +200,64 @@ function removeDesktopEntry({ configPath })
 
 Main decides `command` and `args`. In a packaged build that is `process.execPath` and
 `['--mcp-stdio']`. In development it is the Electron binary plus `[appPath, '--mcp-stdio']`.
+When Biclutch runs with `--profile-dir`, `--profile-dir=<userData>` is appended so the bridge
+reads that profile's `settings.json` (port and token).
 
-## IPC and UI (written after the agent-mode review lands)
+## Settings and keys
 
-- Chrome: `panel:toggle` (send). There is a toolbar "Assistant" button, and the panel is a
-  380 px right-hand `WebContentsView` that loads `biclutch://panel`.
-- Panel page: `pages:assistant-state` and `pages:assistant-send` (text), `pages:assistant-stop`
-  and `pages:assistant-reset`. Events are pushed on the `assistant:event` channel.
-- Settings, "Assistant" section:
-  - `pages:assistant-settings` (get) and `pages:assistant-save` with `{ provider, baseUrl, model, effort, fallbacks }`
-  - `pages:assistant-set-key` (provider, key) and `pages:assistant-clear-key` (provider)
-  - `pages:assistant-models` and `pages:assistant-test`
-- Settings, "Agents" section: `pages:agents-desktop-status` and `pages:agents-desktop-install`
-  (confirmed by the person in the UI).
+`src/main/state.js` defaults:
+
+```js
+assistant: { provider: 'anthropic', baseUrl: '', model: '', effort: 'high', fallbacks: true },
+```
+
+API keys live in `<userData>/assistant-keys.json` through `SecretStore`, never in
+`settings.json`, and are never sent to any page.
+
+## IPC and UI
+
+### Panel
+
+A 380 px right-hand `WebContentsView` per window (preload `src/pages/preload-pages.js`) that
+loads `biclutch://panel` (`src/pages/panel.html`). A toolbar "Assistant" button opens and
+closes it.
+
+- Chrome to main: `panel:toggle` (send, no args). Main to chrome: `panel:state` `{ open: boolean }`.
+- Panel page (`ipcMain.handle`; the sender must be a `biclutch://` page):
+  - `pages:assistant-state` returns
+    `{ configured, providerLabel, model, busy, keyWeak, messages: [{ role: 'user' | 'assistant' | 'tool' | 'error', text, name?, ok? }], tab }`,
+    where `tab` is `{ tabId, title, url, access: 'shared' | 'agent' | null }` or `null`.
+  - `pages:assistant-send` (text) returns `{ ok: true }`. It throws
+    `The assistant is still working.` or `Set up the assistant in Settings first.`
+  - `pages:assistant-stop` and `pages:assistant-reset` return `true`.
+  - `pages:assistant-handoff` hands the window's active tab to agents (`bridge.share`) and
+    returns `{ tab }`.
+  - `pages:assistant-open-settings` opens `biclutch://settings` in a new tab of that window
+    and returns `true`.
+- Main to panel, on channel `assistant:event`: the loop events above, plus `{ type: 'tab', tab }`
+  whenever the window's active tab or its agent access changes. `preload-pages.js` exposes
+  `biclutchPages.on(channel, cb)` for `assistant:event` only, and only on `biclutch:` pages.
+
+### Settings, "Assistant" section
+
+- `pages:assistant-settings` returns
+  `{ presets: [{ id, label, kind, needsKey, local, baseUrl, models, defaultModel, vision }], settings: { provider, baseUrl, model, effort, fallbacks }, keys: { [providerId]: boolean }, keyStore: { ok, backend, weak } }`.
+- `pages:assistant-save` (`{ provider, baseUrl, model, effort, fallbacks }`),
+  `pages:assistant-set-key` (`{ provider, key }`) and `pages:assistant-clear-key` (provider)
+  return the same shape.
+- `pages:assistant-models` (`{ provider, baseUrl }`) returns `{ models: string[] }`, or throws a
+  plain message.
+- `pages:assistant-test` returns `{ ok, message }` without spending tokens: Claude lists its
+  models (`client.models.list`), OpenAI-compatible providers call `listModels`.
+
+### Settings, "Agents" section
+
+- `pages:agents-info` returns `connectionInfo()`, which also has `notice` (may be empty),
+  `stdio: { command, args }`, `claudeCodeStdioCommand`
+  (`claude mcp add biclutch -- "<command>" <args...>`, recommended first because it has no
+  token on the command line) and `desktopJson`
+  (`{ "mcpServers": { "biclutch": { "command", "args" } } }`).
+- `pages:agents-desktop-status`, `pages:agents-desktop-install` and `pages:agents-desktop-remove`
+  return `{ supported, path, exists, installed, command, args }`. Before installing, the page
+  asks: "Add Biclutch to Claude Desktop's config? A backup of the file is kept."
+- The chrome's `agent:state` payload also has `running` (boolean) and `error` (string).

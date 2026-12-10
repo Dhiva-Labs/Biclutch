@@ -17,6 +17,7 @@ time in Settings.
 |---|---|---|
 | Fast, private browsing, ad and tracker blocking, secure DNS, reader mode | ✅ | ✅ |
 | Hand a tab to your AI agent | — | ✅ |
+| Built-in AI assistant | — | ✅ |
 | Local agent connection (MCP) | Off: nothing listens on your computer | On `127.0.0.1` only, token protected |
 
 ## How hand-off works
@@ -34,14 +35,39 @@ list, and they never type into password or payment fields.
 ## Connect an agent
 
 Turn on **Browse with agents**, then copy the connection details from the
-welcome page or **Settings > Agents**. For Claude Code:
+welcome page or **Settings > Agents**. Biclutch must be running for an agent
+to connect.
+
+**Claude Code** (recommended): copy the stdio command from Settings. It looks
+like this, with the path of Biclutch on your computer:
 
 ```bash
-claude mcp add --transport http biclutch http://127.0.0.1:47821/mcp --header "Authorization: Bearer <token>"
+claude mcp add biclutch -- "/path/to/biclutch" --mcp-stdio
 ```
 
-Any MCP client that supports HTTP servers works the same way. The full design
-is in [docs/agent-mode.md](docs/agent-mode.md).
+Claude Code starts Biclutch's small stdio bridge, which reads the connection
+token from Biclutch's settings each time. The token never appears on your
+command line or in Claude Code's config.
+
+**Claude Desktop**: click **Add to Claude Desktop** in Settings > Agents. It
+adds Biclutch to Claude Desktop's config and keeps a backup of the file. Then
+restart Claude Desktop.
+
+**Other MCP clients**: use the same stdio command, or the HTTP endpoint
+`http://127.0.0.1:<port>/mcp` with the header `Authorization: Bearer <token>`.
+Each install picks its own port; Settings shows it.
+
+The full design is in [docs/agent-mode.md](docs/agent-mode.md).
+
+## Built-in assistant
+
+Click **Assistant** in the toolbar for a chat panel beside the page. It works in
+the tabs you hand over, with the same rules as any other agent. Choose a
+provider in **Settings > Assistant**: Claude, OpenAI, Gemini, OpenRouter,
+Ollama, LM Studio, or any other OpenAI-compatible server. Ollama and LM Studio
+run on your computer and need no API key. Keys are stored encrypted with your
+system's keychain where available, and are never shown to web pages. Details
+are in [docs/assistant.md](docs/assistant.md).
 
 ## Build from source
 
@@ -61,13 +87,14 @@ Installers: `npm run dist` builds packages for the machine you run it on.
 
 Biclutch is an Electron app built on [Flint Browser](https://github.com/Dhiva-Labs/FlintBrowser):
 every tab is an isolated, sandboxed Chromium `WebContentsView`. The agent
-connection is an MCP server inside the app (`src/main/agent/`). Page reading
-runs in an isolated JavaScript world the page cannot see, and input reaches the
-page as trusted browser events.
+connection is an MCP server inside the app (`src/main/agent/`), and the
+built-in assistant runs its agent loop against the same tools
+(`src/main/agent/panel/`). Page reading runs in an isolated JavaScript world
+the page cannot see, and input reaches the page as trusted browser events.
 
-Planned: a built-in AI panel, and a background mode that runs agent work in the
-lightweight [Obscura](https://github.com/h4ckf0r0day/obscura) engine with your
-session copied in locally.
+Planned: a background mode that runs agent work in the lightweight
+[Obscura](https://github.com/h4ckf0r0day/obscura) engine with your session
+copied in locally.
 
 ## License
 

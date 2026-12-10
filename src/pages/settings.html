@@ -21,7 +21,34 @@
         </select>
       </div>
       <div class="row agents-only" hidden>
-        <div class="grow"><div class="label">Status</div><div class="sub status" id="agentStatus"></div></div>
+        <div class="grow">
+          <div class="label">Status</div>
+          <div class="sub status" id="agentStatus"></div>
+          <div class="sub multiline warn" id="agentNotice" hidden></div>
+        </div>
+      </div>
+      <div class="row agents-only" hidden>
+        <div class="grow">
+          <div class="label">Claude Code (recommended)</div>
+          <div class="sub multiline">Claude Code starts Biclutch's connector itself, so no token appears on the command line.</div>
+          <pre class="code" id="agentStdioCommand"></pre>
+        </div>
+        <button type="button" id="agentStdioCommandCopy" class="small">Copy</button>
+      </div>
+      <div class="row top agents-only" hidden>
+        <div class="grow">
+          <div class="label">Claude Desktop</div>
+          <div class="sub status" id="desktopStatus"></div>
+          <div class="sub multiline">Or add this to its config file yourself:</div>
+          <div class="code-line">
+            <pre class="code" id="desktopJson"></pre>
+            <button type="button" id="desktopJsonCopy" class="small">Copy</button>
+          </div>
+        </div>
+        <div class="actions">
+          <button type="button" id="desktopInstall" class="small primary" hidden>Add to Claude Desktop</button>
+          <button type="button" id="desktopRemove" class="small" hidden>Remove</button>
+        </div>
       </div>
       <div class="row agents-only" hidden>
         <div class="grow"><div class="label">Endpoint</div><div class="sub mono" id="agentEndpoint"></div></div>
@@ -35,8 +62,20 @@
         </div>
       </div>
       <div class="row agents-only" hidden>
-        <div class="grow"><div class="label">Claude Code</div><pre class="code" id="agentCommand"></pre></div>
+        <div class="grow">
+          <div class="label">Claude Code over HTTP</div>
+          <div class="sub multiline warn">This puts the token on a command line, where other users of this computer could see it while it runs.</div>
+          <pre class="code" id="agentCommand"></pre>
+        </div>
         <button type="button" id="agentCommandCopy" class="small">Copy</button>
+      </div>
+      <div class="row agents-only" hidden>
+        <div class="grow">
+          <div class="label">Other MCP clients over HTTP</div>
+          <div class="sub multiline">For clients that connect to a URL. It holds the token, so keep it private.</div>
+          <pre class="code" id="agentJson"></pre>
+        </div>
+        <button type="button" id="agentJsonCopy" class="small">Copy</button>
       </div>
       <div class="row agents-only" hidden>
         <div class="grow">
@@ -52,6 +91,68 @@
       </div>
       <div class="row">
         <div class="grow"><div class="sub multiline">Agents can never type into password or payment fields, and never see your cookies.</div></div>
+      </div>
+    </div>
+
+    <h2>Assistant</h2>
+    <div class="card" id="assistantCard">
+      <div class="row" id="asModeRow" hidden>
+        <div class="grow"><div class="sub multiline">The assistant panel is there when Mode above is Browse with agents. Open it with the chat-bubble button in the toolbar.</div></div>
+      </div>
+      <div class="row">
+        <div class="grow"><div class="label">Provider</div><div class="sub">The AI service that runs the assistant</div></div>
+        <select id="asProvider"></select>
+      </div>
+      <div class="row" id="asBaseUrlRow" hidden>
+        <div class="grow"><div class="label">Base URL</div><div class="sub" id="asBaseUrlSub"></div></div>
+        <input type="url" id="asBaseUrl" class="wide" spellcheck="false" autocomplete="off">
+      </div>
+      <div class="row">
+        <div class="grow">
+          <div class="label">Model</div>
+          <div class="sub" id="asModelSub"></div>
+          <div class="inline-form flow">
+            <select id="asModelSelect" hidden></select>
+            <button type="button" id="asLoadModels" class="small" hidden>Load models</button>
+            <input type="text" id="asModel" placeholder="Model name" spellcheck="false" autocomplete="off">
+          </div>
+        </div>
+      </div>
+      <div class="row" id="asEffortRow" hidden>
+        <div class="grow"><div class="label">Effort</div><div class="sub">How much Claude thinks before it acts. Higher is slower and uses more tokens.</div></div>
+        <select id="asEffort">
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+          <option value="xhigh">Extra high</option>
+          <option value="max">Max</option>
+        </select>
+      </div>
+      <div class="row" id="asFallbacksRow" hidden>
+        <div class="grow"><div class="label">Retry declined requests on another Claude model</div><div class="sub">When a model declines a request, another Claude model tries it</div></div>
+        <label class="switch"><input type="checkbox" id="asFallbacks"><span class="knob"></span></label>
+      </div>
+      <div class="row" id="asKeyRow">
+        <div class="grow">
+          <div class="label" id="asKeyLabel">API key</div>
+          <div class="sub status" id="asKeyStatus"></div>
+          <div class="sub multiline warn" id="asKeyWeak" hidden>Your system keyring isn't available, so the key is only obfuscated on disk.</div>
+          <form class="inline-form" id="asKeyForm">
+            <input type="password" id="asKey" placeholder="Paste your API key" spellcheck="false" autocomplete="off">
+            <button type="submit" id="asKeySave" class="small primary">Save key</button>
+            <button type="button" id="asKeyClear" class="small" hidden>Remove key</button>
+          </form>
+        </div>
+      </div>
+      <div class="row">
+        <div class="grow"><div class="label">Test connection</div><div class="sub status" id="asTestResult">Checks the provider and key without using any tokens</div></div>
+        <button type="button" id="asTest" class="small">Test connection</button>
+      </div>
+      <div class="row" id="asErrorRow" hidden>
+        <div class="grow"><div class="sub status bad" id="asError"></div></div>
+      </div>
+      <div class="row">
+        <div class="grow"><div class="sub multiline">Your API key stays on this computer and goes only to the provider you choose. The assistant uses only tabs you hand over and never sees passwords.</div></div>
       </div>
     </div>
 

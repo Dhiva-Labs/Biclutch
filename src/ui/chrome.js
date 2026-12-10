@@ -15,12 +15,16 @@ const toastEl = $('toast');
 const agentBtn = $('btn-agent');
 const agentBar = $('agentbar');
 const agentText = $('agentbar-text');
+const assistantBtn = $('btn-assistant');
 
 let activeInfo = null;
 let activeId = null;
 let incognito = false;
 // Latest agent:state from the main process; tabs is keyed by tab id.
-let agentState = { mode: null, tabs: {} };
+// running is false when no outside agent can connect, with the reason in error.
+let agentState = { mode: null, tabs: {}, running: true, error: '' };
+// Whether this window's assistant panel is open (panel:state).
+let panelOpen = false;
 let suggestions = [];
 let sugSel = 0;
 let sugQuery = '';
@@ -307,22 +311,42 @@ function renderAgentBadges() {
 
 function renderAgent() {
   const cur = agentTab(activeId);
+  const agentsOn = agentState.mode === 'agents';
+  // While the agent connection is down no outside agent can connect and no
+  // tab can be handed over, from here or from the panel (bridge.share refuses).
+  const down = agentsOn && agentState.running === false;
+  const downReason = String(agentState.error || 'The agent connection isn\'t running').replace(/\.?\s*$/, '.');
+  const downText = `${downReason} Agents can't connect and tabs can't be handed over.`;
   // Private-window tabs can never be handed over, so the button would do nothing there.
-  agentBtn.hidden = agentState.mode !== 'agents' || incognito;
+  agentBtn.hidden = !agentsOn || incognito;
   agentBtn.classList.toggle('shared', !!cur);
+  agentBtn.classList.toggle('warn', down);
   const web = !!activeInfo && /^https?:/.test(activeInfo.url);
   agentBtn.disabled = !cur && !web;
-  agentBtn.title = cur ? 'Take back this tab'
+  const action = cur ? 'Take back this tab'
     : web ? 'Hand this tab to your agent' : 'Agents can only use web pages';
+  agentBtn.title = down ? `${downText}\n${action}` : action;
 
   agentBar.hidden = !cur;
   agentBar.classList.toggle('busy', !!(cur && cur.busy));
-  const text = cur && cur.last ? `Your agent can use this tab · ${cur.last}` : 'Your agent can use this tab';
+  agentBar.classList.toggle('warn', down);
+  const detail = down ? downText : cur && cur.last;
+  const text = detail ? `Your agent can use this tab · ${detail}` : 'Your agent can use this tab';
   agentText.textContent = text;
   agentText.title = text;
+  renderAssistantBtn();
+}
+
+// The panel works on handed-over tabs, so it is offered in agents mode only.
+// It stays visible while open so it can always be closed from here.
+function renderAssistantBtn() {
+  assistantBtn.hidden = !panelOpen && (agentState.mode !== 'agents' || incognito);
+  assistantBtn.classList.toggle('open', panelOpen);
+  assistantBtn.setAttribute('aria-pressed', panelOpen ? 'true' : 'false');
 }
 
 agentBtn.addEventListener('click', () => biclutch.send('agent:toggle-share'));
+assistantBtn.addEventListener('click', () => biclutch.send('panel:toggle'));
 $('agentbar-takeback').addEventListener('click', () => {
   if (activeId != null) biclutch.send('agent:take-back', activeId);
 });
@@ -588,9 +612,18 @@ biclutch.on('toast', ({ text }) => showToast(text));
 biclutch.on('agent:state', (state) => {
   if (!state || typeof state !== 'object') return;
   const tabs = state.tabs && typeof state.tabs === 'object' ? state.tabs : {};
-  agentState = { mode: state.mode || null, tabs };
+  agentState = {
+    mode: state.mode || null,
+    tabs,
+    running: state.running !== false,
+    error: typeof state.error === 'string' ? state.error : '',
+  };
   renderAgentBadges();
   renderAgent();
+});
+biclutch.on('panel:state', (state) => {
+  panelOpen = !!(state && state.open);
+  renderAssistantBtn();
 });
 
 window.addEventListener('keydown', (e) => {

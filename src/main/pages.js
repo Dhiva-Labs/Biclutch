@@ -8,7 +8,7 @@ const { protocol, net } = require('electron');
 const { STUB_SCHEME } = require('./adblock');
 
 const PAGES_DIR = path.join(__dirname, '..', 'pages');
-const KNOWN = new Set(['home', 'settings', 'history', 'bookmarks', 'downloads', 'about', 'reader', 'welcome']);
+const KNOWN = new Set(['home', 'settings', 'history', 'bookmarks', 'downloads', 'about', 'reader', 'welcome', 'panel']);
 
 function registerScheme() {
   // Electron accepts a single call, so every privileged scheme is listed here.

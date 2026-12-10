@@ -35,6 +35,14 @@ function fmtDate(ts) {
 
 const go = (url) => call('pages:navigate', url);
 
+// Electron prefixes errors thrown by an ipcMain handler; show only the message.
+function errText(err) {
+  const msg = String((err && err.message) || err || '')
+    .replace(/^Error invoking remote method '[^']*': /, '')
+    .replace(/^[A-Za-z]*Error: /, '');
+  return msg || 'Something went wrong.';
+}
+
 /* ================= agent connection (welcome + settings) ================= */
 const TOKEN_MASK = '•'.repeat(16);
 const flashTimers = new WeakMap();
@@ -89,17 +97,26 @@ function connectionPanel(ids) {
     if (!info) { status.textContent = 'Unavailable'; return; }
     status.textContent = info.running ? `Running on ${endpointOf(info)}`
       : info.error ? String(info.error) : 'Not running';
+    if (ids.notice) {
+      const notice = typeof info.notice === 'string' ? info.notice : '';
+      $(ids.notice).textContent = notice;
+      $(ids.notice).hidden = !notice;
+    }
     $(ids.endpoint).textContent = endpointOf(info);
     $(ids.token).textContent = !token() ? 'Not created yet' : revealed ? token() : TOKEN_MASK;
     $(ids.reveal).textContent = revealed ? 'Hide' : 'Reveal';
     $(ids.command).textContent = shown(info.claudeCodeCommand || '');
+    if (ids.stdio) $(ids.stdio).textContent = shown(info.claudeCodeStdioCommand || '');
     if (ids.json) $(ids.json).textContent = shown(mcpJsonText(info));
+    if (ids.desktopJson) $(ids.desktopJson).textContent = shown(info.desktopJson || '');
   }
 
   $(ids.reveal).addEventListener('click', () => { revealed = !revealed; paint(); });
   wireCopy($(ids.tokenCopy), token);
   wireCopy($(ids.commandCopy), () => (info && info.claudeCodeCommand) || '');
+  if (ids.stdio) wireCopy($(ids.stdioCopy), () => (info && info.claudeCodeStdioCommand) || '');
   if (ids.json) wireCopy($(ids.jsonCopy), () => mcpJsonText(info));
+  if (ids.desktopJson) wireCopy($(ids.desktopJsonCopy), () => (info && info.desktopJson) || '');
 
   return { set(next) { info = next || null; paint(); } };
 }
@@ -107,9 +124,9 @@ function connectionPanel(ids) {
 /* ================= welcome ================= */
 if (page === 'welcome') {
   const panel = connectionPanel({
-    status: 'w-status', endpoint: 'w-endpoint', token: 'w-token', reveal: 'w-token-reveal',
+    status: 'w-status', notice: 'w-notice', endpoint: 'w-endpoint', token: 'w-token', reveal: 'w-token-reveal',
     tokenCopy: 'w-token-copy', command: 'w-command', commandCopy: 'w-command-copy',
-    json: 'w-json', jsonCopy: 'w-json-copy',
+    stdio: 'w-stdio', stdioCopy: 'w-stdio-copy', json: 'w-json', jsonCopy: 'w-json-copy',
   });
   const choices = [$('choose-browse'), $('choose-agents')];
 
@@ -144,6 +161,372 @@ if (page === 'welcome') {
     }, () => { });
   });
   $('start-browsing').addEventListener('click', () => go('biclutch://home'));
+}
+
+/* ================= assistant panel ================= */
+if (page === 'panel') {
+  const list = $('pn-list');
+  const scroller = $('pn-scroll');
+  const input = $('pn-input');
+  const sendBtn = $('pn-send');
+  const working = $('pn-working');
+
+  let meta = null;          // last pages:assistant-state (header, setup and tab fields)
+  let busy = false;
+  let stopping = false;
+  let loaded = false;       // events that arrive before the first snapshot are already in it
+  let liveText = null;      // the assistant message that text deltas go into
+  let pendingReset = false; // "New chat" during a run: reset once it has stopped
+  let discarding = false;   // after a reset, late events of the old run are dropped until the next start
+  let stick = true;         // follow new content unless the person scrolled up to read
+  const pendingTools = [];  // tool lines still waiting for their result, oldest first
+
+  const hostOf = (url) => { try { return new URL(url).host.replace(/^www\./, ''); } catch { return ''; } };
+
+  // What a tool step looks like to the person. Typed text is never shown.
+  function toolLabel(name, args) {
+    const a = args && typeof args === 'object' ? args : {};
+    const where = typeof a.url === 'string' ? hostOf(a.url) || a.url : '';
+    switch (name) {
+      case 'list_tabs': return 'Checking which tabs it can use';
+      case 'open_tab': return where ? `Opening ${where}` : 'Opening a tab';
+      case 'navigate':
+        if (a.action === 'back') return 'Going back';
+        if (a.action === 'forward') return 'Going forward';
+        if (a.action === 'reload') return 'Reloading the page';
+        return where ? `Going to ${where}` : 'Going to a page';
+      case 'snapshot': return 'Looking at the page';
+      case 'click': return 'Clicking';
+      case 'type': return 'Typing';
+      case 'press_key': return typeof a.key === 'string' && a.key ? `Pressing ${a.key}` : 'Pressing a key';
+      case 'select_option': return 'Choosing an option';
+      case 'scroll': return a.direction === 'up' ? 'Scrolling up' : 'Scrolling down';
+      case 'read_page': return 'Reading the page';
+      case 'wait_for': return typeof a.text === 'string' && a.text ? `Waiting for "${a.text}"` : 'Waiting';
+      case 'screenshot': return 'Taking a screenshot';
+      case 'release_tab': return 'Giving the tab back';
+      default: return String(name || 'Working');
+    }
+  }
+
+  /* ---- scrolling ---- */
+  const nearBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48;
+  scroller.addEventListener('scroll', () => { stick = nearBottom(); });
+  function scrollDown(force) {
+    if (force) stick = true;
+    if (stick) scroller.scrollTop = scroller.scrollHeight;
+  }
+
+  /* ---- messages (always text, never HTML) ---- */
+  function addMessage(role, text) {
+    const m = el('div', `msg ${role}`, text);
+    list.appendChild(m);
+    return m;
+  }
+
+  function addNote(text) { return addMessage('note', text); }
+
+  function toolLine(label) {
+    const row = el('div', 'msg tool pending');
+    const mark = el('span', 'tool-mark');
+    const body = el('span', 'tool-body');
+    body.append(el('span', 'tool-label', label), el('span', 'tool-detail'));
+    row.append(mark, body);
+    return row;
+  }
+
+  function settleTool(row, name, ok, summary) {
+    row.classList.remove('pending');
+    row.classList.toggle('ok', !!ok);
+    row.classList.toggle('bad', !ok);
+    const mark = row.querySelector('.tool-mark');
+    mark.textContent = ok ? '✓' : '✗';
+    const detail = [String(name || ''), summary ? String(summary) : ''].filter(Boolean).join(' · ');
+    row.querySelector('.tool-detail').textContent = detail;
+    row.title = detail;
+  }
+
+  function addTool(name, args) {
+    const row = toolLine(toolLabel(name, args));
+    list.appendChild(row);
+    pendingTools.push({ name, row });
+  }
+
+  function finishTool(name, ok, summary) {
+    const i = pendingTools.findIndex((t) => t.name === name);
+    let row;
+    if (i >= 0) {
+      row = pendingTools[i].row;
+      pendingTools.splice(i, 1);
+    } else {
+      row = toolLine(toolLabel(name));
+      list.appendChild(row);
+    }
+    settleTool(row, name, ok, summary);
+  }
+
+  // A run that ends leaves no spinner behind.
+  function endPendingTools() {
+    for (const { row } of pendingTools.splice(0)) row.classList.replace('pending', 'ended');
+  }
+
+  /* ---- state ---- */
+  function renderWorking() {
+    working.hidden = !busy || !!liveText || pendingTools.length > 0;
+  }
+
+  function renderControls() {
+    const configured = !!(meta && meta.configured);
+    const empty = !list.firstChild;
+    $('pn-setup').hidden = !meta || configured;
+    $('pn-hello').hidden = !meta || !configured || !empty || busy;
+    input.disabled = !configured;
+    input.placeholder = configured ? 'Ask the assistant' : 'Set up the assistant first';
+    sendBtn.textContent = busy ? (stopping ? 'Stopping' : 'Stop') : 'Send';
+    sendBtn.classList.toggle('primary', !busy);
+    sendBtn.classList.toggle('stop', busy);
+    sendBtn.disabled = busy ? stopping : !configured;
+    sendBtn.title = busy ? 'Stop the assistant' : 'Send (Enter)';
+    renderWorking();
+  }
+
+  function setBusy(on) {
+    busy = !!on;
+    if (!busy) stopping = false;
+    renderControls();
+  }
+
+  function renderTab(tab) {
+    const t = tab && typeof tab === 'object' ? tab : null;
+    const url = t ? String(t.url || '') : '';
+    const web = /^https?:/i.test(url);
+    let where = '';
+    if (web) where = hostOf(url);
+    else if (url.startsWith('biclutch:')) where = 'Biclutch page';
+    else if (url) where = url.split(':')[0] + ' page';
+    $('pn-tab-title').textContent = t ? String(t.title || url || 'Untitled') : 'No tab';
+    $('pn-tab-host').textContent = where;
+    $('pn-tab').title = t ? [t.title, url].filter(Boolean).join('\n') : '';
+    const access = t && (t.access === 'shared' || t.access === 'agent') ? t.access : null;
+    const badge = $('pn-tab-state');
+    badge.hidden = !access;
+    badge.classList.toggle('shared', access === 'shared');
+    badge.classList.toggle('opened', access === 'agent');
+    badge.textContent = access === 'shared' ? 'handed over' : access === 'agent' ? 'opened by assistant' : '';
+    badge.title = access ? 'The assistant can use this tab' : '';
+    $('pn-handoff').hidden = !t || !!access || !web;
+  }
+
+  function applyMeta(s) {
+    if (!s || typeof s !== 'object') return;
+    meta = s;
+    $('pn-model').textContent = !s.configured ? 'Not set up yet'
+      : [s.providerLabel, s.model].filter(Boolean).join(' · ');
+    $('pn-weak').hidden = !s.keyWeak;
+    renderTab(s.tab);
+    renderControls();
+  }
+
+  function renderSnapshot(s) {
+    applyMeta(s);
+    list.textContent = '';
+    liveText = null;
+    pendingTools.length = 0;
+    const messages = Array.isArray(s && s.messages) ? s.messages : [];
+    for (const m of messages) {
+      if (!m || typeof m !== 'object') continue;
+      const text = typeof m.text === 'string' ? m.text : '';
+      if (m.role === 'tool') {
+        const done = typeof m.ok === 'boolean';
+        // A step still running carries its arguments as JSON text; a finished one, its summary.
+        let args = null;
+        if (!done && text) { try { args = JSON.parse(text); } catch { /* label without them */ } }
+        const row = toolLine(toolLabel(m.name, args));
+        list.appendChild(row);
+        if (done) settleTool(row, m.name, m.ok, text);
+        else pendingTools.push({ name: m.name, row });
+      } else if (m.role === 'user' || m.role === 'assistant' || m.role === 'error') {
+        addMessage(m.role, text);
+      }
+    }
+    busy = !!(s && s.busy);
+    // Mid-run, deltas continue the assistant message the snapshot ends with.
+    const last = list.lastElementChild;
+    if (busy && last && last.classList.contains('assistant')) liveText = last;
+    if (!busy) endPendingTools();
+    setBusy(busy);
+    scrollDown(true);
+  }
+
+  const refreshMeta = () => call('pages:assistant-state').then(applyMeta, () => { });
+
+  /* ---- events ---- */
+  function onEvent(ev) {
+    if (!ev || typeof ev !== 'object' || !loaded) return;
+    if (ev.type === 'start') discarding = false;
+    if (discarding && ev.type !== 'tab') {
+      if (ev.type === 'done') setBusy(false);
+      return;
+    }
+    switch (ev.type) {
+      case 'start':
+        liveText = null;
+        setBusy(true);
+        break;
+      case 'text':
+        if (typeof ev.delta !== 'string' || !ev.delta) return;
+        if (!liveText) liveText = addMessage('assistant', '');
+        liveText.append(ev.delta);
+        break;
+      case 'tool':
+        liveText = null;
+        addTool(ev.name, ev.args);
+        break;
+      case 'tool_result':
+        liveText = null;
+        finishTool(ev.name, ev.ok, ev.summary);
+        break;
+      case 'error':
+        liveText = null;
+        addMessage('error', String(ev.message || 'Something went wrong.'));
+        break;
+      case 'done':
+        liveText = null;
+        endPendingTools();
+        if (ev.stopReason === 'stopped') addNote('Stopped');
+        setBusy(false);
+        if (pendingReset) newChat();
+        break;
+      case 'tab':
+        renderTab(ev.tab);
+        // A tab switch often follows a visit to Settings, so pick up provider changes too.
+        refreshMeta();
+        return;
+      default:
+        return;
+    }
+    renderControls();
+    scrollDown(false);
+  }
+
+  /* ---- actions ---- */
+  function autosize() {
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(input.scrollHeight + 2, 160)}px`;
+  }
+
+  // After a call settles, trust the snapshot about whether a run is still going.
+  async function syncBusy() {
+    try {
+      const s = await call('pages:assistant-state');
+      if (!s) return; // the panel is closing
+      applyMeta(s);
+      if (!s.busy && busy) {
+        setBusy(false);
+        if (pendingReset) newChat();
+      }
+    } catch { /* keep the current view */ }
+  }
+
+  async function send() {
+    const text = input.value.trim();
+    if (!text || busy || !(meta && meta.configured)) return;
+    const mine = addMessage('user', text);
+    input.value = '';
+    autosize();
+    setBusy(true);
+    scrollDown(true);
+    try {
+      await call('pages:assistant-send', text);
+    } catch (err) {
+      mine.remove();
+      if (!input.value) { input.value = text; autosize(); }
+      addMessage('error', errText(err));
+      scrollDown(true);
+    }
+    await syncBusy();
+  }
+
+  async function stop() {
+    if (!busy || stopping) return;
+    stopping = true;
+    renderControls();
+    try { await call('pages:assistant-stop'); } catch { /* the done event or the snapshot decides */ }
+    await syncBusy();
+  }
+
+  async function newChat() {
+    if (busy) {
+      pendingReset = true;
+      stop();
+      return;
+    }
+    pendingReset = false;
+    try {
+      await call('pages:assistant-reset');
+    } catch (err) {
+      addMessage('error', errText(err));
+      scrollDown(true);
+      return;
+    }
+    list.textContent = '';
+    liveText = null;
+    pendingTools.length = 0;
+    discarding = true;
+    renderControls();
+    input.focus();
+  }
+
+  $('pn-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (busy) stop();
+    else send();
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+    e.preventDefault();
+    if (!busy) send();
+  });
+  input.addEventListener('input', autosize);
+  $('pn-new').addEventListener('click', () => newChat());
+  const openSettings = () => call('pages:assistant-open-settings').catch(() => { });
+  $('pn-settings').addEventListener('click', openSettings);
+  $('pn-setup-btn').addEventListener('click', openSettings);
+  $('pn-handoff').addEventListener('click', async () => {
+    const btn = $('pn-handoff');
+    btn.disabled = true;
+    try {
+      const res = await call('pages:assistant-handoff');
+      const tab = res && res.tab;
+      renderTab(tab);
+      // bridge.share explains the refusal (private window, blocked site, the
+      // agent connection not running) in a toast in the toolbar.
+      if (!tab || !tab.access) {
+        addMessage('error', 'This tab wasn\'t handed over. The message in the toolbar says why.');
+      }
+    } catch (err) {
+      addMessage('error', errText(err));
+    } finally {
+      btn.disabled = false;
+      renderControls();
+      scrollDown(true);
+    }
+  });
+
+  window.addEventListener('focus', refreshMeta);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshMeta(); });
+
+  biclutchPages.on('assistant:event', onEvent);
+  call('pages:assistant-state').then((s) => {
+    renderSnapshot(s);
+    loaded = true;
+    if (meta && meta.configured) input.focus();
+  }, (err) => {
+    loaded = true;
+    meta = { configured: false };
+    renderControls();
+    addMessage('error', `The assistant isn't available: ${errText(err)}`);
+  });
 }
 
 /* ================= home ================= */
@@ -268,8 +651,11 @@ if (page === 'settings') {
 
   /* agents */
   const panel = connectionPanel({
-    status: 'agentStatus', endpoint: 'agentEndpoint', token: 'agentToken', reveal: 'agentTokenReveal',
-    tokenCopy: 'agentTokenCopy', command: 'agentCommand', commandCopy: 'agentCommandCopy',
+    status: 'agentStatus', notice: 'agentNotice', endpoint: 'agentEndpoint', token: 'agentToken',
+    reveal: 'agentTokenReveal', tokenCopy: 'agentTokenCopy', command: 'agentCommand', commandCopy: 'agentCommandCopy',
+    stdio: 'agentStdioCommand', stdioCopy: 'agentStdioCommandCopy',
+    json: 'agentJson', jsonCopy: 'agentJsonCopy',
+    desktopJson: 'desktopJson', desktopJsonCopy: 'desktopJsonCopy',
   });
   let agentMode = null;
   let blocked = [];
@@ -326,9 +712,62 @@ if (page === 'settings') {
     $('agentModeSub').textContent = on ? 'Hand a tab to your agent with the two-rings button.'
       : agentMode === 'browse' ? 'Agents are off. Nothing listens on your computer.'
         : 'Pick how you want to use agents.';
-    if (on) panel.set(info);
+    if (on) { panel.set(info); refreshDesktop(); }
+    $('asModeRow').hidden = on;
     renderBlocked();
   }
+
+  /* Claude Desktop */
+  let desktop = null;
+
+  function renderDesktop(errorText) {
+    const status = $('desktopStatus');
+    const st = desktop && typeof desktop === 'object' ? desktop : null;
+    const supported = !!st && st.supported !== false;
+    // desktopStatus() reports a config file it can't read or parse in `error`.
+    // Adding or removing would then only fail after the person confirmed, so
+    // both buttons stay hidden until the file is fixed.
+    const configError = supported && typeof st.error === 'string' ? st.error : '';
+    const bad = errorText || configError;
+    status.classList.toggle('ok', !bad && supported && !!st.installed);
+    status.classList.toggle('bad', !!bad);
+    if (errorText) status.textContent = errorText;
+    else if (!st) status.textContent = 'Checking';
+    else if (!supported) status.textContent = 'Claude Desktop isn\'t available for this system. Other MCP clients can use the JSON below.';
+    else if (configError) status.textContent = st.path ? `${configError} Config: ${st.path}` : configError;
+    else if (st.installed) status.textContent = `Added. Restart Claude Desktop to connect. Config: ${st.path}`;
+    else if (st.exists) status.textContent = `Not added yet. Config: ${st.path}`;
+    else status.textContent = `Claude Desktop's config file wasn't found. Adding Biclutch creates ${st.path}`;
+    $('desktopInstall').hidden = !supported || !!configError || !!st.installed;
+    $('desktopRemove').hidden = !supported || !!configError || !st.installed;
+  }
+
+  async function refreshDesktop() {
+    try {
+      desktop = await call('pages:agents-desktop-status');
+      renderDesktop();
+    } catch (err) {
+      renderDesktop(errText(err));
+    }
+  }
+
+  async function changeDesktop(btn, channel, question) {
+    if (!confirm(question)) return;
+    btn.disabled = true;
+    try {
+      desktop = await call(channel);
+      renderDesktop();
+    } catch (err) {
+      renderDesktop(errText(err));
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  $('desktopInstall').addEventListener('click', () => changeDesktop($('desktopInstall'), 'pages:agents-desktop-install',
+    'Add Biclutch to Claude Desktop\'s config? A backup of the file is kept.'));
+  $('desktopRemove').addEventListener('click', () => changeDesktop($('desktopRemove'), 'pages:agents-desktop-remove',
+    'Remove Biclutch from Claude Desktop\'s config? A backup of the file is kept.'));
 
   const modeOf = (info, fallback) => (info && typeof info.mode !== 'undefined' ? info.mode : fallback);
 
@@ -373,6 +812,216 @@ if (page === 'settings') {
     input.value = '';
     if (blocked.includes(host)) { $('blockedHint').textContent = ''; return; }
     await saveBlocked([...blocked, host]);
+  });
+
+  /* assistant */
+  const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+  const TEST_HINT = $('asTestResult').textContent;
+  let assistant = null;                    // last pages:assistant-settings result
+  let loaded = { provider: '', models: [] }; // models fetched with "Load models"
+  let asPending = Promise.resolve();
+
+  const presetOf = (id) => {
+    const list = assistant && Array.isArray(assistant.presets) ? assistant.presets : [];
+    return list.find((p) => p.id === id) || list[0] || null;
+  };
+  const showsBaseUrl = (p) => !!p && (p.id === 'custom' || !!p.local);
+
+  function asError(text) {
+    $('asError').textContent = text || '';
+    $('asErrorRow').hidden = !text;
+  }
+
+  function resetTest() {
+    const out = $('asTestResult');
+    out.textContent = TEST_HINT;
+    out.classList.remove('ok', 'bad');
+  }
+
+  // Leaves the field the person is typing in alone.
+  function setValue(input, value) {
+    if (document.activeElement !== input) input.value = value;
+  }
+
+  function fillModels(p, current) {
+    const claude = p.kind === 'anthropic';
+    const models = !claude && loaded.provider === p.id ? loaded.models
+      : Array.isArray(p.models) ? p.models : [];
+    const sel = $('asModelSelect');
+    sel.textContent = '';
+    const first = el('option', null, claude && p.defaultModel ? `Default (${p.defaultModel})` : 'Choose a model');
+    first.value = '';
+    sel.appendChild(first);
+    for (const m of models) {
+      const o = el('option', null, m);
+      o.value = m;
+      sel.appendChild(o);
+    }
+    sel.value = models.includes(current) ? current : '';
+    sel.hidden = !models.length;
+    $('asLoadModels').hidden = claude;
+    $('asModel').placeholder = claude && p.defaultModel ? p.defaultModel : 'Model name';
+    $('asModelSub').textContent = claude ? 'Pick a Claude model, or type any model name'
+      : models.length ? `${models.length} models from ${p.label}. Pick one, or type a model name`
+        : 'Load the provider\'s models, or type a model name';
+  }
+
+  function renderAssistant(data) {
+    if (!data || !Array.isArray(data.presets) || !data.presets.length) return;
+    assistant = data;
+    const st = data.settings || {};
+    const sel = $('asProvider');
+    if (sel.options.length !== data.presets.length) {
+      sel.textContent = '';
+      for (const p of data.presets) {
+        const o = el('option', null, p.label);
+        o.value = p.id;
+        sel.appendChild(o);
+      }
+    }
+    const p = presetOf(st.provider);
+    sel.value = p.id;
+    const claude = p.kind === 'anthropic';
+
+    $('asBaseUrlRow').hidden = !showsBaseUrl(p);
+    setValue($('asBaseUrl'), st.baseUrl || '');
+    $('asBaseUrl').placeholder = p.baseUrl || 'http://127.0.0.1:8080/v1';
+    $('asBaseUrlSub').textContent = p.local ? `Leave empty for ${p.baseUrl}` : 'The address of any OpenAI-compatible API';
+
+    setValue($('asModel'), st.model || '');
+    fillModels(p, st.model || '');
+
+    $('asEffortRow').hidden = !claude;
+    $('asFallbacksRow').hidden = !claude;
+    $('asEffort').value = EFFORTS.includes(st.effort) ? st.effort : 'high';
+    $('asFallbacks').checked = st.fallbacks !== false;
+
+    // Only whether a key is saved ever reaches this page, never the key.
+    const has = !!(data.keys && data.keys[p.id]);
+    const store = data.keyStore || {};
+    $('asKeyRow').hidden = !!p.local;
+    $('asKeyLabel').textContent = p.needsKey ? 'API key' : 'API key (optional)';
+    const keyStatus = $('asKeyStatus');
+    keyStatus.textContent = store.ok === false ? 'Keys can\'t be stored safely on this computer, so a key can\'t be saved.'
+      : has ? 'Key saved' : 'No key';
+    keyStatus.classList.toggle('ok', has);
+    keyStatus.classList.toggle('bad', store.ok === false);
+    $('asKeyWeak').hidden = !store.weak;
+    $('asKeySave').disabled = store.ok === false;
+    $('asKeyClear').hidden = !has;
+  }
+
+  function assistantForm() {
+    const p = presetOf($('asProvider').value);
+    return {
+      provider: p ? p.id : $('asProvider').value,
+      baseUrl: showsBaseUrl(p) ? $('asBaseUrl').value.trim() : '',
+      model: $('asModel').value.trim(),
+      effort: $('asEffort').value,
+      fallbacks: $('asFallbacks').checked,
+    };
+  }
+
+  function saveAssistant(patch) {
+    asError('');
+    resetTest();
+    const next = { ...assistantForm(), ...patch };
+    asPending = asPending.then(async () => {
+      try {
+        renderAssistant(await call('pages:assistant-save', next));
+      } catch (err) {
+        asError(errText(err));
+      }
+    });
+    return asPending;
+  }
+
+  call('pages:assistant-settings').then(renderAssistant, (err) => asError(errText(err)));
+
+  $('asProvider').addEventListener('change', () => {
+    loaded = { provider: '', models: [] };
+    // The old provider's address and model mean nothing to the new one.
+    $('asBaseUrl').value = '';
+    $('asModel').value = '';
+    saveAssistant({ provider: $('asProvider').value, baseUrl: '', model: '' });
+  });
+  $('asBaseUrl').addEventListener('change', () => {
+    loaded = { provider: '', models: [] };
+    saveAssistant();
+  });
+  $('asModelSelect').addEventListener('change', () => {
+    $('asModel').value = $('asModelSelect').value;
+    saveAssistant();
+  });
+  $('asModel').addEventListener('change', () => saveAssistant());
+  $('asEffort').addEventListener('change', () => saveAssistant());
+  $('asFallbacks').addEventListener('change', () => saveAssistant());
+
+  $('asLoadModels').addEventListener('click', async () => {
+    const btn = $('asLoadModels');
+    const { provider, baseUrl } = assistantForm();
+    btn.disabled = true;
+    asError('');
+    try {
+      const res = await call('pages:assistant-models', { provider, baseUrl });
+      const models = Array.isArray(res && res.models) ? res.models.filter((m) => typeof m === 'string' && m) : [];
+      loaded = { provider, models };
+      if (!models.length) asError('The provider listed no models. Type a model name instead.');
+      const p = presetOf(provider);
+      if (p && p.id === $('asProvider').value) fillModels(p, $('asModel').value.trim());
+    } catch (err) {
+      asError(errText(err));
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('asKeyForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = $('asKey');
+    const key = input.value.trim();
+    if (!key) { asError('Paste a key first.'); return; }
+    asError('');
+    resetTest();
+    try {
+      renderAssistant(await call('pages:assistant-set-key', { provider: $('asProvider').value, key }));
+      input.value = '';
+      flash($('asKeySave'), 'Saved');
+    } catch (err) {
+      asError(errText(err));
+    }
+  });
+
+  $('asKeyClear').addEventListener('click', async () => {
+    const p = presetOf($('asProvider').value);
+    if (!confirm(`Remove the saved API key for ${p ? p.label : 'this provider'}?`)) return;
+    asError('');
+    resetTest();
+    try {
+      renderAssistant(await call('pages:assistant-clear-key', $('asProvider').value));
+    } catch (err) {
+      asError(errText(err));
+    }
+  });
+
+  $('asTest').addEventListener('click', async () => {
+    const btn = $('asTest');
+    const out = $('asTestResult');
+    btn.disabled = true;
+    out.classList.remove('ok', 'bad');
+    out.textContent = 'Testing';
+    try {
+      await asPending; // a field that just changed is saved first
+      const res = await call('pages:assistant-test');
+      const ok = !!(res && res.ok);
+      out.textContent = (res && res.message) || (ok ? 'Connected' : 'Could not connect');
+      out.classList.add(ok ? 'ok' : 'bad');
+    } catch (err) {
+      out.textContent = errText(err);
+      out.classList.add('bad');
+    } finally {
+      btn.disabled = false;
+    }
   });
 }
 

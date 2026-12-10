@@ -32,6 +32,15 @@ const SETTINGS_DEFAULTS = {
       'pass.proton.me', 'keepersecurity.com', 'keepersecurity.eu', 'nordpass.com',
     ],
   },
+  // Built-in assistant panel (docs/assistant.md). API keys are never kept
+  // here: they live encrypted in <userData>/assistant-keys.json.
+  assistant: {
+    provider: 'anthropic', // a preset id from src/main/agent/panel/providers.js
+    baseUrl: '', // used only by presets that need no key (Ollama, LM Studio, custom)
+    model: '', // '' means the preset's default model
+    effort: 'high', // low | medium | high | xhigh | max (Claude only)
+    fallbacks: true, // Claude refusal fallbacks
+  },
 };
 
 class JsonStore {

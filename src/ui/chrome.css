@@ -21,6 +21,7 @@
   --agent: #7c6cf0;
   --agent-soft: rgba(124, 108, 240, 0.16);
   --agent-on: #ffffff;
+  --warn: #c27c0e;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -42,6 +43,7 @@
     --agent: #a99cff;
     --agent-soft: rgba(169, 156, 255, 0.18);
     --agent-on: #17142b;
+    --warn: #e3b341;
   }
 }
 body.incognito {
@@ -230,6 +232,14 @@ svg { display: block; }
 
 #toolbar > #btn-agent.shared,
 #toolbar > #btn-agent.shared:hover:not(:disabled) { background: var(--agent-soft); color: var(--agent); }
+/* No outside agent can connect: a warning dot on the hand-off button. */
+#toolbar > #btn-agent.warn::after {
+  content: ''; position: absolute; top: 5px; right: 5px; width: 8px; height: 8px;
+  border-radius: 50%; background: var(--warn); box-shadow: 0 0 0 2px var(--bg-toolbar);
+}
+#toolbar > #btn-agent.warn:not(.shared) { color: var(--warn); }
+#toolbar > #btn-assistant.open,
+#toolbar > #btn-assistant.open:hover:not(:disabled) { background: var(--agent-soft); color: var(--agent); }
 
 #btn-shield .shield-check { opacity: 0; }
 #btn-shield.on { color: var(--accent); }
@@ -267,6 +277,7 @@ svg { display: block; }
 #agentbar.busy svg { animation: agent-blink 1.2s ease-in-out infinite; }
 @keyframes agent-blink { 50% { opacity: 0.35; } }
 #agentbar-text { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#agentbar.warn svg { color: var(--warn); }
 #agentbar-takeback {
   flex: none; height: 22px; padding: 0 12px; border-radius: 11px;
   font-size: 12px; font-weight: 600; background: var(--agent); color: var(--agent-on);

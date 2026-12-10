@@ -6,13 +6,13 @@ const SEND = new Set([
   'omni:resolve', 'omni:navigate', 'tabs:new', 'tabs:close', 'tabs:activate', 'tabs:reopen',
   'nav:go', 'find:start', 'find:stop', 'chrome:overlay', 'win:ctl', 'menu:popup', 'downloads:open',
   'tabs:move', 'tabs:mute', 'tabs:zoom-reset', 'settings:open',
-  'agent:toggle-share', 'agent:take-back',
+  'agent:toggle-share', 'agent:take-back', 'panel:toggle',
 ]);
 const INVOKE = new Set(['omni:suggest', 'tab:star', 'shield:info', 'shield:toggle-site', 'shield:clear-site']);
 const ON = new Set([
   'chrome:init', 'chrome:maximized', 'chrome:focus-omni', 'chrome:blur-omni', 'chrome:find-open',
   'tabs:update', 'active:update', 'find:result', 'downloads:badge', 'toast',
-  'agent:state',
+  'agent:state', 'panel:state',
 ]);
 
 contextBridge.exposeInMainWorld('biclutch', {

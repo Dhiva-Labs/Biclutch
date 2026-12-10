@@ -4,19 +4,7 @@
 
 const path = require('path');
 const fs = require('fs');
-const { app, session, nativeTheme } = require('electron');
-
-const pages = require('./pages');
-const doh = require('./doh');
-const reader = require('./reader');
-const { product } = require('./product');
-const { createStores } = require('./state');
-const { AdBlocker } = require('./adblock');
-const { DownloadManager } = require('./downloads');
-const { WindowManager } = require('./windows');
-const { buildMenus } = require('./menus');
-const { registerIpc } = require('./ipc');
-const { AgentBridge } = require('./agent/bridge');
+const { app } = require('electron');
 
 const argv = process.argv.slice(app.isPackaged ? 1 : 2);
 const SMOKE = argv.includes('--smoke');
@@ -29,16 +17,95 @@ function extractUrls(args) {
   return args.filter((a) => /^(https?|biclutch):\/\//i.test(a) || (a.endsWith('.html') && fs.existsSync(a)));
 }
 
-pages.registerScheme();
-
-if (!SMOKE && !app.requestSingleInstanceLock()) {
-  app.quit();
+if (process.argv.includes('--mcp-stdio')) {
+  runMcpStdio();
 } else {
-  boot();
+  require('./pages').registerScheme();
+  if (!SMOKE && !app.requestSingleInstanceLock()) {
+    app.quit();
+  } else {
+    boot();
+  }
+}
+
+/**
+ * `biclutch --mcp-stdio`: the stdio MCP bridge for Claude Desktop and other
+ * stdio clients (docs/assistant.md). It forwards to the running browser's MCP
+ * endpoint and never opens a window, takes the single-instance lock or
+ * registers schemes. stdout carries only JSON-RPC; diagnostics go to stderr.
+ */
+function runMcpStdio() {
+  if (process.platform === 'darwin' && app.dock) app.dock.hide();
+  app.disableHardwareAcceleration();
+  const profileDir = app.getPath('userData');
+  const settingsFile = path.join(profileDir, 'settings.json');
+  // Chromium keeps "Local State" and crash reports in userData, and the
+  // browser may be running on that folder right now: this process writes its
+  // own in a subfolder the browser never uses and only ever reads
+  // settings.json. It stays inside the person's own profile, not the shared
+  // temp folder, where another user could create the folder first.
+  const scratchDir = path.join(profileDir, 'mcp-stdio');
+  try {
+    fs.mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
+  } catch { /* Chromium creates it, or reports why it can't */ }
+  app.setPath('userData', scratchDir);
+  const { runStdioBridge } = require('./agent/stdio-bridge');
+  // Pipe writes finish asynchronously: exit once the last reply is out.
+  const exitAfterFlush = (code) => {
+    const timer = setTimeout(() => app.exit(code), 2000);
+    try {
+      process.stdout.write('', () => { clearTimeout(timer); app.exit(code); });
+    } catch {
+      clearTimeout(timer);
+      app.exit(code);
+    }
+  };
+  runStdioBridge({
+    settingsFile,
+    input: process.stdin,
+    output: process.stdout,
+    errorLog: process.stderr,
+  }).then(() => exitAfterFlush(0), (err) => {
+    try { process.stderr.write(`[biclutch --mcp-stdio] ${(err && err.stack) || err}\n`); } catch { /* stderr closed */ }
+    exitAfterFlush(1);
+  });
+}
+
+/** How Claude Desktop and Claude Code start this install's stdio bridge. */
+function stdioCommand() {
+  const args = app.isPackaged ? ['--mcp-stdio'] : [app.getAppPath(), '--mcp-stdio'];
+  // The bridge has to read the same settings.json (port and token) as this profile.
+  if (profileArg) args.push(`--profile-dir=${app.getPath('userData')}`);
+  // The bridge starts Chromium too. Where its sandbox can't start (Linux
+  // without a SUID chrome-sandbox and with user namespaces restricted, as on
+  // Ubuntu 24.04), the browser has to run with --no-sandbox, and so does the
+  // bridge, or it aborts before writing any JSON. It opens no web content.
+  if (app.commandLine.hasSwitch('no-sandbox')) args.push('--no-sandbox');
+  // An AppImage runs from a mount point that changes every launch; the
+  // AppImage file itself is the stable command.
+  const appImage = process.env.APPIMAGE;
+  const command = app.isPackaged && process.platform === 'linux' && appImage && path.isAbsolute(appImage)
+    && fs.existsSync(appImage) ? appImage : process.execPath;
+  return { command, args };
 }
 
 function boot() {
+  const { session, nativeTheme } = require('electron');
+  const pages = require('./pages');
+  const doh = require('./doh');
+  const reader = require('./reader');
+  const { product } = require('./product');
+  const { createStores } = require('./state');
+  const { AdBlocker } = require('./adblock');
+  const { DownloadManager } = require('./downloads');
+  const { WindowManager } = require('./windows');
+  const { buildMenus } = require('./menus');
+  const { registerIpc } = require('./ipc');
+  const { AgentBridge } = require('./agent/bridge');
+  const { AssistantHost } = require('./agent/panel/host');
+
   const ctx = {};
+  ctx.stdioCommand = stdioCommand;
 
   app.on('second-instance', (event, argv2) => {
     const w = ctx.wm && ctx.wm.focused();
@@ -158,6 +225,7 @@ function boot() {
     ctx.menus = menus;
 
     ctx.agents = new AgentBridge(ctx);
+    ctx.assistant = new AssistantHost(ctx);
 
     dl.onChange = (summary) => wm.broadcast('downloads:badge', summary);
 

@@ -34,7 +34,11 @@
       <h1 class="welcome-title">Connect your agent</h1>
       <div class="card">
         <div class="row">
-          <div class="grow"><div class="label">Status</div><div class="sub status" id="w-status"></div></div>
+          <div class="grow">
+            <div class="label">Status</div>
+            <div class="sub status" id="w-status"></div>
+            <div class="sub multiline warn" id="w-notice" hidden></div>
+          </div>
         </div>
         <div class="row">
           <div class="grow"><div class="label">Endpoint</div><div class="sub mono" id="w-endpoint"></div></div>
@@ -48,11 +52,22 @@
         </div>
       </div>
 
-      <h2>Claude Code</h2>
+      <h2>Claude Code (recommended)</h2>
+      <div class="code-block">
+        <pre id="w-stdio"></pre>
+        <button type="button" class="small" id="w-stdio-copy">Copy</button>
+      </div>
+      <p class="hint-line">Claude Code starts Biclutch's connector itself, so no token appears on the command line.</p>
+
+      <h2>Claude Code over HTTP</h2>
       <div class="code-block">
         <pre id="w-command"></pre>
         <button type="button" class="small" id="w-command-copy">Copy</button>
       </div>
+      <p class="hint-line warn">This puts the token on a command line, where other users of this computer could see it while it runs.</p>
+
+      <h2>Claude Desktop</h2>
+      <p class="hint-line">Open Settings, then Agents, and click Add to Claude Desktop. Biclutch adds itself to Claude Desktop's config and keeps a backup of the file.</p>
 
       <h2>Other MCP clients</h2>
       <div class="code-block">
@@ -67,7 +82,7 @@
         <li>Take it back any time from the violet bar.</li>
       </ol>
 
-      <p class="notice">A built-in AI panel is coming in a later update.</p>
+      <p class="notice">Prefer not to connect an agent? Use the built-in assistant: click the chat-bubble button in the toolbar, then choose an AI provider in Settings.</p>
       <div class="welcome-actions"><button type="button" class="primary" id="start-browsing">Start browsing</button></div>
     </section>
 

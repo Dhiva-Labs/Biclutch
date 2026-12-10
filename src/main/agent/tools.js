@@ -142,6 +142,18 @@ function checkedUrl(bridge, url) {
   return check.url;
 }
 
+/** The history entry `step` (-1 or 1) away from the current one: { index, url }, or null. */
+function historyEntry(history, step) {
+  try {
+    const index = history.getActiveIndex() + step;
+    if (!Number.isInteger(index) || index < 0) return null;
+    const entry = history.getEntryAtIndex(index);
+    return entry && typeof entry.url === 'string' && entry.url ? { index, url: entry.url } : null;
+  } catch {
+    return null;
+  }
+}
+
 const tabQueues = new WeakMap(); // bridge -> Map(tabId -> queue tail)
 
 function createTools(bridge, driver = require('./page-driver')) {
@@ -240,25 +252,33 @@ function createTools(bridge, driver = require('./page-driver')) {
           bridge.activity(tabId, `Opening ${where(target)}`);
           if (typeof tab.load === 'function') tab.load(target);
           else wc.loadURL(target).catch(() => { /* the page shows the error */ });
+        } else if (action === 'reload') {
+          bridge.activity(tabId, 'Reloading');
+          wc.reload();
         } else {
-          const history = wc.navigationHistory || wc;
-          if (action === 'back') {
-            if (!history.canGoBack()) throw new Error('There is no earlier page in this tab.');
-            bridge.activity(tabId, 'Going back');
-            history.goBack();
-          } else if (action === 'forward') {
-            if (!history.canGoForward()) throw new Error('There is no later page in this tab.');
-            bridge.activity(tabId, 'Going forward');
-            history.goForward();
-          } else {
-            bridge.activity(tabId, 'Reloading');
-            wc.reload();
+          // The page to go to is checked first: the tab's history can hold an
+          // internal page or a blocked site from before it was handed over.
+          const back = action === 'back';
+          const history = wc.navigationHistory;
+          const entry = history ? historyEntry(history, back ? -1 : 1) : null;
+          if (!entry) throw new Error(back ? 'There is no earlier page in this tab.' : 'There is no later page in this tab.');
+          const check = policy.checkAgentUrl(entry.url, bridge.blockedHosts());
+          // The address is left out: a blocked site's URL can carry tokens.
+          if (!check.ok) {
+            throw new Error(`The ${back ? 'earlier' : 'later'} page in this tab is one agents cannot use, so you cannot go ${action} to it. ${check.reason}`);
           }
+          bridge.activity(tabId, back ? 'Going back' : 'Going forward');
+          // goToIndex lands on exactly the entry checked above; goBack and
+          // goForward may skip entries a page added without a user gesture.
+          if (typeof history.goToIndex === 'function') history.goToIndex(entry.index);
+          else if (back) history.goBack();
+          else history.goForward();
         }
         await driver.settle(wc, NAV_SETTLE_MS, { signal });
         const now = urlOf(wc);
         const after = now ? policy.checkAgentUrl(now, bridge.blockedHosts()) : { ok: true };
-        if (!after.ok) throw new Error(`The tab is now on ${now}, which agents cannot use. ${after.reason}`);
+        // As in open_tab, the address is left out: a redirect to a blocked site can carry tokens in its URL.
+        if (!after.ok) throw new Error(`Tab ${tabId} ended up on a page agents cannot use, so you cannot use it. ${after.reason}`);
         const title = titleOf(wc);
         return textResult(`Now at ${now || target || '(unknown)'}${title ? `\nTitle: ${title}` : ''}`);
       }),
@@ -276,16 +296,23 @@ function createTools(bridge, driver = require('./page-driver')) {
       }),
 
     tool('click',
-      'Click an element by its ref from the latest snapshot, with a real mouse click.',
+      'Click an element by its ref from the latest snapshot, with a real mouse click. A new tab the page opens '
+      + 'because of the click is yours, in the background; the result gives its tabId.',
       objectSchema({ tabId: TAB_ID, ref: REF }, ['tabId', 'ref']),
       {},
       async ({ tabId, ref }, ctx) => {
         const { wc, signal } = await useTab(tabId, ctx);
         bridge.activity(tabId, `Clicking ${ref}`);
+        const startedAt = Date.now();
         const info = await driver.click(wc, ref, { signal });
         let text = `Clicked ${label(info, ref)}\nURL: ${urlOf(wc)}`;
         if (info && info.coveredBy) text += `\nNote: ${info.coveredBy} was on top of it, so the click may have gone there.`;
         if (info && info.via === 'dom') text += '\nNote: the tab is in the background, so this was a simulated click; a few sites ignore those.';
+        // Tabs the page opened while the agent clicked (target=_blank links,
+        // window.open) are the agent's, behind the person's current tab.
+        for (const id of bridge.openedFrom(tabId, startedAt)) {
+          text += `\nOpened new tab ${id} in the background (you can use it).`;
+        }
         return textResult(text);
       }),
 

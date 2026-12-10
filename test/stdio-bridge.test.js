@@ -504,21 +504,40 @@ test('uses the injected fetchImpl with exactly the documented request', { timeou
   assert.strictEqual(calls[0].init.body, JSON.stringify(req(1, 'ping')));
 });
 
-test('a port that is missing or invalid in the settings falls back to 47821 like the bridge', { timeout: 10000 }, async () => {
+test('a port that is missing, zero or invalid in the settings means not running, and the token goes nowhere', { timeout: 10000 }, async () => {
   const urls = [];
   const fetchImpl = async (url, init) => {
     urls.push(url);
     return new Response(JSON.stringify({ jsonrpc: '2.0', id: JSON.parse(init.body).id, result: {} }), { status: 200 });
   };
   const b = startBridge({ fetchImpl });
-  writeSettings({ mode: 'agents', agents: { token: TOKEN_A } });
-  send(b.input, req(1, 'ping'));
-  await b.out.next(1);
-  writeSettings({ mode: 'agents', agents: { port: 'nope', token: TOKEN_A } });
-  send(b.input, req(2, 'ping'));
+  const ports = [undefined, null, 0, -1, 65536, 70000, 1.5, 'nope', '', [], {}];
+  let id = 0;
+  for (const port of ports) {
+    id++;
+    const agents = { token: TOKEN_A };
+    if (port !== undefined) agents.port = port;
+    writeSettings({ mode: 'agents', agents });
+    send(b.input, req(id, 'ping'));
+    send(b.input, note('notifications/initialized'));
+    assert.deepStrictEqual(await b.out.next(id), { jsonrpc: '2.0', id, error: { code: -32000, message: NOT_RUNNING } },
+      `port ${JSON.stringify(port)}`);
+  }
+  // The settings file before agents mode first started: the default port 0.
+  writeSettings(agentsSettings(0));
+  send(b.input, req(++id, 'tools/list'));
+  assert.deepStrictEqual(await b.out.next(id), { jsonrpc: '2.0', id, error: { code: -32000, message: NOT_RUNNING } });
+  assert.deepStrictEqual(urls, []);
+  assert.ok(b.logs.some((line) => /no valid agents port/.test(line)), b.logs.join('\n'));
+  assert.ok(!b.logs.some((line) => line.includes(TOKEN_A)), 'the token is never logged');
+
+  // Once Biclutch has picked its port, the same bridge reaches it.
+  writeSettings(agentsSettings(31234));
+  send(b.input, req(++id, 'ping'));
   b.input.end();
   await b.done;
-  assert.deepStrictEqual(urls, ['http://127.0.0.1:47821/mcp', 'http://127.0.0.1:47821/mcp']);
+  assert.deepStrictEqual(urls, ['http://127.0.0.1:31234/mcp']);
+  assert.strictEqual(b.out.lines.length, id);
 });
 
 test('a request that gets no answer times out with an error reply', { timeout: 10000 }, async () => {

@@ -20,13 +20,29 @@ const INVOKE = new Set([
   'pages:set-default', 'pages:clear-data', 'pages:choose-download-dir',
   'pages:stats',
   'pages:agents-info', 'pages:set-mode', 'pages:agents-regenerate-token', 'pages:agents-blocked',
+  'pages:agents-desktop-status', 'pages:agents-desktop-install', 'pages:agents-desktop-remove',
+  // assistant panel (biclutch://panel)
+  'pages:assistant-state', 'pages:assistant-send', 'pages:assistant-stop', 'pages:assistant-reset',
+  'pages:assistant-handoff', 'pages:assistant-open-settings',
+  // assistant settings (biclutch://settings)
+  'pages:assistant-settings', 'pages:assistant-save', 'pages:assistant-set-key', 'pages:assistant-clear-key',
+  'pages:assistant-models', 'pages:assistant-test',
 ]);
+// Events the main process pushes to internal pages.
+const ON = new Set(['assistant:event']);
 
 if (location.protocol === 'biclutch:') {
   contextBridge.exposeInMainWorld('biclutchPages', {
     invoke: (channel, ...args) => (INVOKE.has(channel)
       ? ipcRenderer.invoke(channel, ...args)
       : Promise.reject(new Error('channel not allowed'))),
+    // Passes only the payload, never the IPC event. Returns an unsubscribe function.
+    on: (channel, cb) => {
+      if (!ON.has(channel) || typeof cb !== 'function') return () => { };
+      const listener = (event, payload) => cb(payload);
+      ipcRenderer.on(channel, listener);
+      return () => ipcRenderer.removeListener(channel, listener);
+    },
   });
 } else if (location.protocol === 'http:' || location.protocol === 'https:') {
   applyCosmetics();

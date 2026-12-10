@@ -10,7 +10,7 @@ const { PROVIDERS } = require('./doh');
 const { clearSiteData } = require('./sitedata');
 
 function registerIpc(ctx) {
-  const { wm, stores, blocker, dl, menus, reader, doh, agents } = ctx;
+  const { wm, stores, blocker, dl, menus, reader, doh, agents, assistant } = ctx;
 
   const chromeWin = (event) => wm.byChromeWebContents(event.sender);
   const requireChrome = (event) => {
@@ -25,6 +25,13 @@ function registerIpc(ctx) {
     // Both the calling frame and its top-level page must be internal.
     if (!url.startsWith('biclutch://') || !top.startsWith('biclutch://')) throw new Error('not an internal page');
     return url;
+  };
+  // The assistant panel's own view (biclutch://panel), never a tab.
+  const requirePanel = (event) => {
+    requirePages(event);
+    const w = wm.byPanelWebContents(event.sender);
+    if (!w) throw new Error('not the assistant panel');
+    return w;
   };
 
   // ---------- chrome UI ----------
@@ -166,6 +173,7 @@ function registerIpc(ctx) {
   // ---------- agent hand-off (docs/agent-mode.md) ----------
 
   ipcMain.on('agent:toggle-share', (event) => agents.toggleShare(requireChrome(event)));
+  ipcMain.on('panel:toggle', (event) => requireChrome(event).togglePanel());
   ipcMain.on('agent:take-back', (event, tabId) => {
     const w = requireChrome(event);
     const tab = w.tabs.byWebContentsId(Number(tabId));
@@ -256,6 +264,46 @@ function registerIpc(ctx) {
   });
   ipcMain.handle('pages:agents-regenerate-token', (event) => { requirePages(event); return agents.regenerateToken(); });
   ipcMain.handle('pages:agents-blocked', (event, list) => { requirePages(event); return agents.setBlockedHosts(list); });
+
+  // Claude Desktop's config (docs/assistant.md). The page asks the person first.
+  ipcMain.handle('pages:agents-desktop-status', (event) => { requirePages(event); return agents.desktopStatus(); });
+  ipcMain.handle('pages:agents-desktop-install', (event) => { requirePages(event); return agents.installDesktop(); });
+  ipcMain.handle('pages:agents-desktop-remove', (event) => { requirePages(event); return agents.removeDesktop(); });
+
+  // ---------- assistant panel (biclutch://panel) ----------
+
+  ipcMain.handle('pages:assistant-state', (event) => {
+    requirePages(event);
+    // A closing window's panel asks once more as it hides: answer it quietly
+    // instead of logging an error. A tab still gets the error.
+    if (!wm.byPanelWebContents(event.sender) && !wm.byTabWebContents(event.sender)) return null;
+    return assistant.state(requirePanel(event));
+  });
+  ipcMain.handle('pages:assistant-send', (event, text) => assistant.send(requirePanel(event), text));
+  ipcMain.handle('pages:assistant-stop', (event) => assistant.stop(requirePanel(event)));
+  ipcMain.handle('pages:assistant-reset', (event) => assistant.reset(requirePanel(event)));
+  ipcMain.handle('pages:assistant-handoff', (event) => assistant.handoff(requirePanel(event)));
+  ipcMain.handle('pages:assistant-open-settings', (event) => {
+    requirePanel(event).tabs.create('biclutch://settings');
+    return true;
+  });
+
+  // ---------- assistant settings (keys never leave the main process) ----------
+
+  ipcMain.handle('pages:assistant-settings', (event) => { requirePages(event); return assistant.settingsInfo(); });
+  ipcMain.handle('pages:assistant-save', (event, patch) => { requirePages(event); return assistant.save(patch); });
+  ipcMain.handle('pages:assistant-set-key', (event, arg) => {
+    requirePages(event);
+    const { provider, key } = arg && typeof arg === 'object' ? arg : {};
+    return assistant.setKey(provider, key);
+  });
+  ipcMain.handle('pages:assistant-clear-key', (event, provider) => { requirePages(event); return assistant.clearKey(provider); });
+  ipcMain.handle('pages:assistant-models', (event, arg) => {
+    requirePages(event);
+    const { provider, baseUrl } = arg && typeof arg === 'object' ? arg : {};
+    return assistant.models({ provider, baseUrl });
+  });
+  ipcMain.handle('pages:assistant-test', (event) => { requirePages(event); return assistant.test(); });
 
   ipcMain.handle('pages:history', (event, q) => { requirePages(event); return stores.history.query(q, 300); });
   ipcMain.handle('pages:history-delete', (event, url) => { requirePages(event); stores.history.remove(url); return true; });

@@ -10,8 +10,6 @@
 const fs = require('fs');
 const { StringDecoder } = require('string_decoder');
 
-// Same fallback as bridge.js when the settings hold no usable port.
-const DEFAULT_PORT = 47821;
 // The MCP server refuses bodies over 1 MiB; bigger messages are answered here.
 const MAX_MESSAGE_BYTES = 1024 * 1024;
 // A line still growing past this is dropped unread so memory stays bounded.
@@ -175,8 +173,14 @@ async function readTarget(settingsFile) {
     throw new BridgeError(NOT_RUNNING, `Browse with agents is off (mode is ${JSON.stringify(mode === undefined ? null : mode)}).`);
   }
   const agents = isPlainObject(settings.agents) ? settings.agents : {};
+  // Each install picks its own port the first time agents mode starts. With
+  // none recorded nothing is listening yet, and the token must never go to a
+  // guessed port, where another program could be waiting for it.
   const n = Number(agents.port);
-  const port = Number.isInteger(n) && n > 0 && n < 65536 ? n : DEFAULT_PORT;
+  if (!Number.isInteger(n) || n <= 0 || n >= 65536) {
+    throw new BridgeError(NOT_RUNNING, 'The settings file has no valid agents port: agents mode has not started yet.');
+  }
+  const port = n;
   const token = typeof agents.token === 'string' ? agents.token : '';
   // Biclutch writes the token before it starts listening, so none means not started.
   if (!token) throw new BridgeError(NOT_RUNNING, 'The settings file has no agents token yet.');

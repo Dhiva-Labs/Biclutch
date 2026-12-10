@@ -14,6 +14,7 @@ const { McpServer } = require('./mcp-server');
 const { createTools } = require('./tools');
 const driver = require('./page-driver');
 const policy = require('./policy');
+const desktop = require('./desktop-config');
 
 // Each install listens on its own random port, picked from below the usual
 // ephemeral ranges (32768+ on Linux, 49152+ on Windows and macOS) the first
@@ -44,6 +45,15 @@ function randomPort(avoid) {
   let port;
   do port = crypto.randomInt(PORT_MIN, PORT_MAX + 1); while (port === avoid);
   return port;
+}
+
+/** A shell word: plain when safe, otherwise in double quotes. */
+function shellWord(value, always = false, platform = process.platform) {
+  const text = String(value);
+  if (!always && /^[A-Za-z0-9_\-.,/:=@%+]+$/.test(text)) return text;
+  // Windows paths keep their backslashes; they cannot contain a double quote.
+  if (platform === 'win32') return `"${text.replace(/"/g, '\\"')}"`;
+  return `"${text.replace(/(["\\$`])/g, '\\$1')}"`;
 }
 
 class AgentBridge {
@@ -188,6 +198,9 @@ class AgentBridge {
     const st = this.status();
     const token = (this.settings.agents && this.settings.agents.token) || '';
     const ready = !!(st.url && token);
+    // The stdio bridge (`--mcp-stdio`) reads the port and token from the
+    // settings file itself, so these carry no token.
+    const stdio = this.stdioCommand();
     return {
       ...st,
       token,
@@ -196,7 +209,65 @@ class AgentBridge {
       mcpJson: ready ? JSON.stringify({
         mcpServers: { biclutch: { type: 'http', url: st.url, headers: { Authorization: `Bearer ${token}` } } },
       }, null, 2) : '',
+      stdio,
+      claudeCodeStdioCommand: stdio.command
+        ? `claude mcp add biclutch -- ${[shellWord(stdio.command, true), ...stdio.args.map((a) => shellWord(a))].join(' ')}`
+        : '',
+      desktopJson: stdio.command
+        ? JSON.stringify({ mcpServers: { biclutch: { command: stdio.command, args: stdio.args } } }, null, 2)
+        : '',
     };
+  }
+
+  /** { command, args } that start this install's stdio MCP bridge (main.js decides). */
+  stdioCommand() {
+    const fn = this.ctx.stdioCommand;
+    const value = typeof fn === 'function' ? fn() : null;
+    if (!value || typeof value.command !== 'string' || !value.command) return { command: '', args: [] };
+    return { command: value.command, args: Array.isArray(value.args) ? value.args.map(String) : [] };
+  }
+
+  // ---------- Claude Desktop config ----------
+
+  /** Claude Desktop's config file; tests point BICLUTCH_CLAUDE_DESKTOP_CONFIG elsewhere. */
+  desktopConfigPath() {
+    const override = process.env.BICLUTCH_CLAUDE_DESKTOP_CONFIG;
+    if (typeof override === 'string' && override) return override;
+    return desktop.claudeDesktopConfigPath({});
+  }
+
+  /** { supported, path, exists, installed, command, args, error } */
+  desktopStatus() {
+    const { command, args } = this.stdioCommand();
+    let configPath;
+    try {
+      configPath = this.desktopConfigPath();
+    } catch (err) {
+      return { supported: false, path: '', exists: false, installed: false, command, args, error: err.message };
+    }
+    const st = desktop.desktopStatus({ configPath });
+    return {
+      supported: !!command && ['darwin', 'win32', 'linux'].includes(process.platform),
+      path: st.path,
+      exists: st.exists,
+      installed: st.installed,
+      command,
+      args,
+      error: st.error || '',
+    };
+  }
+
+  /** Adds (or updates) the biclutch entry in Claude Desktop's config. Throws a plain message. */
+  installDesktop() {
+    const { command, args } = this.stdioCommand();
+    if (!command) throw new Error('This copy of Biclutch can\'t tell how to start itself.');
+    desktop.installDesktopEntry({ configPath: this.desktopConfigPath(), command, args });
+    return this.desktopStatus();
+  }
+
+  removeDesktop() {
+    desktop.removeDesktopEntry({ configPath: this.desktopConfigPath() });
+    return this.desktopStatus();
   }
 
   regenerateToken() {

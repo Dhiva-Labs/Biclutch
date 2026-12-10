@@ -55,11 +55,20 @@ function fakeTabWc(id, url = 'https://example.com/') {
     getTitle() { return wc.title; },
     loadURL(u) { wc.calls.push(['loadURL', u]); wc.url = u; return Promise.resolve(); },
     reload() { wc.calls.push(['reload']); },
+    // Like Electron's NavigationHistory: getEntryAtIndex is null out of bounds.
     navigationHistory: {
-      back: false,
-      forward: false,
-      canGoBack() { return this.back; },
-      canGoForward() { return this.forward; },
+      entries: [url],
+      index: 0,
+      getActiveIndex() { return this.index; },
+      getEntryAtIndex(i) {
+        const entryUrl = this.entries[i];
+        return entryUrl === undefined ? null : { url: entryUrl, title: '' };
+      },
+      goToIndex(i) {
+        wc.calls.push(['goToIndex', i]);
+        this.index = i;
+        wc.url = this.entries[i];
+      },
       goBack() { wc.calls.push(['goBack']); },
       goForward() { wc.calls.push(['goForward']); },
     },
@@ -92,6 +101,8 @@ function setup({ blocked = ['lastpass.com'], accessible } = {}) {
     takeBack(t, reason) { log.push(['takeBack', t, reason]); },
     grants: new Map([[7, 'shared'], [9, 'agent']]),
     accessOf(t) { return this.grants.get(t.id) || null; },
+    popups: [],
+    openedFrom(tabId, since) { log.push(['openedFrom', tabId, since]); return this.popups; },
   };
   const calls = [];
   const record = (name, result) => async (...args) => {
@@ -344,11 +355,21 @@ describe('URL rules', () => {
     }
   });
 
-  test('navigate fails when the tab ends up on a page agents cannot use', async () => {
+  test('navigate fails when the tab ends up on a page agents cannot use, without echoing it', async () => {
     const { tab, wc, call } = setup();
-    tab.load = (url) => { wc.url = 'https://lastpass.com/login'; };
-    await assert.rejects(call('navigate', { tabId: 7, url: 'https://example.com/redirect' }),
-      /^Error: The tab is now on https:\/\/lastpass\.com\/login, which agents cannot use\. Agents are blocked on lastpass\.com in Settings\.$/);
+    tab.load = (url) => { wc.url = 'https://lastpass.com/login?token=abc123'; };
+    await assert.rejects(call('navigate', { tabId: 7, url: 'https://example.com/redirect' }), (err) => {
+      assert.equal(err.message, 'Tab 7 ended up on a page agents cannot use, so you cannot use it. Agents are blocked on lastpass.com in Settings.');
+      assert.doesNotMatch(err.message, /login|token|abc123/);
+      return true;
+    });
+    // A reload that lands somewhere blocked is reported the same way.
+    tab.load = undefined;
+    wc.url = 'https://example.com/';
+    wc.reload = () => { wc.url = 'file:///home/me/notes.txt'; };
+    await assert.rejects(call('navigate', { tabId: 7, action: 'reload' }), {
+      message: 'Tab 7 ended up on a page agents cannot use, so you cannot use it. Agents can only use http and https pages.',
+    });
   });
 
   test('open_tab fails when the new tab is redirected to a page agents cannot use, without echoing it', async () => {
@@ -397,16 +418,87 @@ describe('results', () => {
     assert.equal(text, 'Now at https://example.com/next\nTitle: Example');
   });
 
-  test('navigate back, forward and reload use the tab history', async () => {
-    const { wc, call } = setup();
+  test('navigate back and forward go to the neighbouring history entry; reload reloads', async () => {
+    const { wc, log, call } = setup();
+    const history = wc.navigationHistory;
     await assert.rejects(call('navigate', { tabId: 7, action: 'back' }), { message: 'There is no earlier page in this tab.' });
     await assert.rejects(call('navigate', { tabId: 7, action: 'forward' }), { message: 'There is no later page in this tab.' });
-    wc.navigationHistory.back = true;
-    wc.navigationHistory.forward = true;
+    assert.equal(log.filter((e) => e[0] === 'activity').length, 0);
+    history.entries = ['https://example.com/a', 'https://example.com/b', 'https://example.com/c'];
+    history.index = 1;
+    wc.url = history.entries[1];
+    assert.equal(textOf(await call('navigate', { tabId: 7, action: 'back' })), 'Now at https://example.com/a\nTitle: Example');
+    assert.equal(textOf(await call('navigate', { tabId: 7, action: 'forward' })), 'Now at https://example.com/b\nTitle: Example');
+    assert.equal(textOf(await call('navigate', { tabId: 7, action: 'forward' })), 'Now at https://example.com/c\nTitle: Example');
+    await assert.rejects(call('navigate', { tabId: 7, action: 'forward' }), { message: 'There is no later page in this tab.' });
+    await call('navigate', { tabId: 7, action: 'reload' });
+    assert.deepStrictEqual(wc.calls, [['goToIndex', 0], ['goToIndex', 1], ['goToIndex', 2], ['reload']]);
+    assert.deepStrictEqual(log.filter((e) => e[0] === 'activity').map((e) => e[2]),
+      ['Going back', 'Going forward', 'Going forward', 'Reloading']);
+  });
+
+  test('navigate back and forward refuse a history entry agents cannot use, without going there or echoing it', async () => {
+    const cases = [
+      ['back', 'biclutch://settings', 'The earlier page in this tab is one agents cannot use, so you cannot go back to it. Agents can only use http and https pages.'],
+      ['back', 'file:///home/me/notes.txt', 'The earlier page in this tab is one agents cannot use, so you cannot go back to it. Agents can only use http and https pages.'],
+      ['back', 'https://user:pw@example.com/', 'The earlier page in this tab is one agents cannot use, so you cannot go back to it. URLs with a user name or password in them are not allowed.'],
+      ['forward', 'https://eu.lastpass.com/vault?token=abc123', 'The later page in this tab is one agents cannot use, so you cannot go forward to it. Agents are blocked on eu.lastpass.com in Settings.'],
+      ['forward', 'about:blank', 'The later page in this tab is one agents cannot use, so you cannot go forward to it. Agents can only use http and https pages.'],
+    ];
+    for (const [action, bad, message] of cases) {
+      const { wc, log, calls, call } = setup();
+      const history = wc.navigationHistory;
+      history.entries = action === 'back' ? [bad, 'https://example.com/'] : ['https://example.com/', bad];
+      history.index = action === 'back' ? 1 : 0;
+      await assert.rejects(call('navigate', { tabId: 7, action }), (err) => {
+        assert.equal(err.message, message, bad);
+        assert.ok(!err.message.includes('token=abc123') && !err.message.includes('/vault'), bad);
+        return true;
+      });
+      assert.deepStrictEqual(wc.calls, [], bad);
+      assert.equal(wc.url, 'https://example.com/', bad);
+      assert.equal(log.filter((e) => e[0] === 'activity').length, 0, bad);
+      assert.equal(calls.length, 0, bad);
+    }
+  });
+
+  test('navigate back reads the blocked hosts at call time and checks only the neighbouring entry', async () => {
+    const { bridge, wc, call } = setup({ blocked: [] });
+    const history = wc.navigationHistory;
+    history.entries = ['biclutch://settings', 'https://news.example/', 'https://example.com/'];
+    history.index = 2;
+    bridge.blocked = ['news.example'];
+    await assert.rejects(call('navigate', { tabId: 7, action: 'back' }), /Agents are blocked on news\.example in Settings\.$/);
+    bridge.blocked = [];
+    // An internal page further back does not stop going back one step.
+    assert.equal(textOf(await call('navigate', { tabId: 7, action: 'back' })), 'Now at https://news.example/\nTitle: Example');
+    await assert.rejects(call('navigate', { tabId: 7, action: 'back' }), /^Error: The earlier page in this tab is one agents cannot use/);
+    assert.deepStrictEqual(wc.calls, [['goToIndex', 1]]);
+  });
+
+  test('navigate back and forward without a usable history API say there is no such page', async () => {
+    const broken = [
+      undefined,
+      { getActiveIndex() { throw new Error('destroyed'); }, getEntryAtIndex() { return null; } },
+      { getActiveIndex() { return 1; }, getEntryAtIndex() { return { url: '', title: '' }; } },
+    ];
+    for (const history of broken) {
+      const { wc, call } = setup();
+      wc.navigationHistory = history;
+      await assert.rejects(call('navigate', { tabId: 7, action: 'back' }), { message: 'There is no earlier page in this tab.' });
+      await assert.rejects(call('navigate', { tabId: 7, action: 'forward' }), { message: 'There is no later page in this tab.' });
+    }
+  });
+
+  test('navigate back and forward fall back to goBack and goForward when goToIndex is missing', async () => {
+    const { wc, call } = setup();
+    const history = wc.navigationHistory;
+    history.entries = ['https://example.com/a', 'https://example.com/b', 'https://example.com/c'];
+    history.index = 1;
+    delete history.goToIndex;
     await call('navigate', { tabId: 7, action: 'back' });
     await call('navigate', { tabId: 7, action: 'forward' });
-    await call('navigate', { tabId: 7, action: 'reload' });
-    assert.deepStrictEqual(wc.calls, [['goBack'], ['goForward'], ['reload']]);
+    assert.deepStrictEqual(wc.calls, [['goBack'], ['goForward']]);
   });
 
   test('snapshot returns the formatted snapshot', async () => {
@@ -422,6 +514,35 @@ describe('results', () => {
     fakeDriver.click = async () => ({ role: 'link', name: '', coveredBy: 'div#cookie "Accept"' });
     const text = textOf(await call('click', { tabId: 7, ref: 'e8' }));
     assert.equal(text, 'Clicked link e8\nURL: https://example.com/\nNote: div#cookie "Accept" was on top of it, so the click may have gone there.');
+  });
+
+  test('click names the tabs the page opened while the agent clicked', async () => {
+    const { bridge, log, fakeDriver, call } = setup();
+    let clickedAt = 0;
+    fakeDriver.click = async () => {
+      log.push(['click']);
+      clickedAt = Date.now();
+      return { role: 'link', name: 'Docs', via: 'dom' };
+    };
+    bridge.popups = [12, 15];
+    const before = Date.now();
+    const text = textOf(await call('click', { tabId: 7, ref: 'e4' }));
+    assert.equal(text, 'Clicked link "Docs"\nURL: https://example.com/'
+      + '\nNote: the tab is in the background, so this was a simulated click; a few sites ignore those.'
+      + '\nOpened new tab 12 in the background (you can use it).'
+      + '\nOpened new tab 15 in the background (you can use it).');
+    const asked = log.find((e) => e[0] === 'openedFrom');
+    assert.equal(asked[1], 7);
+    // The time is taken before the click, and the bridge is asked after it.
+    assert.ok(asked[2] >= before && asked[2] <= clickedAt, `${before} <= ${asked[2]} <= ${clickedAt}`);
+    assert.ok(log.indexOf(asked) > log.findIndex((e) => e[0] === 'click'));
+  });
+
+  test('a click that opens no tab says nothing about tabs', async () => {
+    const { log, call } = setup();
+    const text = textOf(await call('click', { tabId: 7, ref: 'e3' }));
+    assert.ok(!/new tab/.test(text));
+    assert.equal(log.filter((e) => e[0] === 'openedFrom').length, 1);
   });
 
   test('type passes clear and submit and reports what it did', async () => {

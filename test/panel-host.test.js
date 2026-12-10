@@ -1,0 +1,628 @@
+'use strict';
+
+const { test, describe, after } = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const sdk = require('@anthropic-ai/sdk');
+const { AssistantHost, TRANSCRIPT_CAP } = require('../src/main/agent/panel/host');
+
+const Anthropic = sdk.default || sdk.Anthropic;
+
+const TMP_ROOT = path.join(__dirname, '..', '.tmp');
+fs.mkdirSync(TMP_ROOT, { recursive: true });
+const tmp = fs.mkdtempSync(path.join(TMP_ROOT, 'biclutch-host-'));
+after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+const BUSY = 'The assistant is still working.';
+const NOT_SET_UP = 'Set up the assistant in Settings first.';
+const KEY = 'sk-test-abcdefghijklmnop';
+
+// ---- fakes ----
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((res) => { resolve = res; });
+  return { promise, resolve };
+}
+
+function fakeSafeStorage() {
+  return {
+    isEncryptionAvailable: () => true,
+    getSelectedStorageBackend: () => 'gnome_libsecret',
+    encryptString: (s) => Buffer.from(`ENC:${Buffer.from(s, 'utf8').toString('hex')}`),
+    decryptString: (buf) => Buffer.from(Buffer.from(buf).toString('utf8').slice(4), 'hex').toString('utf8'),
+  };
+}
+
+function fakeSettings(initial = {}) {
+  return {
+    data: { mode: 'agents', ...initial },
+    get() { return this.data; },
+    set(patch) {
+      for (const [k, v] of Object.entries(patch)) {
+        this.data[k] = v && typeof v === 'object' && !Array.isArray(v) ? { ...(this.data[k] || {}), ...v } : v;
+      }
+      return this.data;
+    },
+    flush() { },
+  };
+}
+
+function fakeTab(id = 12, { title = 'Inbox', url = 'https://mail.example.com/' } = {}) {
+  return {
+    id,
+    pendingUrl: null,
+    wc: { getTitle: () => title, getURL: () => url },
+    currentUrl() { return url; },
+  };
+}
+
+function fakeWindow(id = 1, tab = fakeTab()) {
+  const sent = [];
+  return {
+    id,
+    tabs: { active: tab },
+    sent,
+    panelView: {
+      webContents: {
+        isDestroyed: () => false,
+        send: (channel, event) => sent.push({ channel, event }),
+      },
+    },
+  };
+}
+
+function fakeBridge() {
+  const access = new Map();
+  return {
+    access,
+    shared: [],
+    accessOf(tab) { return access.get(tab.id) || null; },
+    share(tab, win) {
+      this.shared.push({ tab, win });
+      access.set(tab.id, 'shared');
+      return true;
+    },
+  };
+}
+
+const TOOLS = [
+  { name: 'list_tabs', handler: async () => ({ content: [{ type: 'text', text: 'Tabs you can use: tabId 12' }] }) },
+  { name: 'snapshot', handler: async ({ tabId }) => ({ content: [{ type: 'text', text: `Page: Inbox (tab ${tabId})` }] }) },
+];
+
+/** An OpenAI-kind provider factory whose turns are scripted. */
+function scripted(steps) {
+  const log = { created: [], userTexts: [], turns: 0 };
+  const factory = ({ preset, config, key }) => {
+    log.created.push({ preset, config, key });
+    return {
+      newHistory: () => [],
+      addUserText(history, text) { log.userTexts.push(text); history.push({ role: 'user', text }); },
+      async turn(args) {
+        log.turns += 1;
+        const step = steps.shift();
+        if (!step) throw new Error('The script ran out of turns.');
+        return step(args);
+      },
+      addToolResults(history, results) { history.push({ role: 'tool', results }); },
+    };
+  };
+  return { factory, log };
+}
+
+const callTool = (name, args) => () => ({ stopReason: 'tool_use', toolCalls: [{ id: `c-${name}`, name, args }] });
+const say = (...chunks) => ({ onText }) => {
+  for (const c of chunks) onText(c);
+  return { stopReason: 'end', toolCalls: [] };
+};
+
+let dirCount = 0;
+function makeHost({ settings = {}, steps = [], deps = {}, mode } = {}) {
+  dirCount += 1;
+  const userData = path.join(tmp, `profile-${dirCount}`);
+  const stores = { settings: fakeSettings(mode === undefined ? {} : { mode }) };
+  if (Object.keys(settings).length) stores.settings.data.assistant = settings;
+  const agents = fakeBridge();
+  const script = scripted(steps);
+  const host = new AssistantHost({ stores, agents }, {
+    safeStorage: fakeSafeStorage(),
+    userData,
+    tools: TOOLS,
+    createOpenAI: script.factory,
+    createAnthropic: script.factory,
+    ...deps,
+  });
+  return { host, stores, agents, script, userData };
+}
+
+const CUSTOM = { provider: 'custom', baseUrl: 'http://127.0.0.1:9/v1', model: 'fake-model' };
+
+async function runToEnd(host, win) {
+  await host.idle(win);
+  return win.sent.filter((s) => s.event.type !== 'tab').map((s) => s.event);
+}
+
+// ---- tests ----
+
+describe('settings', () => {
+  test('settingsInfo lists every preset, the defaults and key presence only', () => {
+    const { host } = makeHost();
+    const info = host.settingsInfo();
+    assert.deepStrictEqual(info.presets.map((p) => p.id), ['anthropic', 'openai', 'gemini', 'openrouter', 'ollama', 'lmstudio', 'custom']);
+    const claude = info.presets[0];
+    assert.strictEqual(claude.kind, 'anthropic');
+    assert.strictEqual(claude.needsKey, true);
+    assert.strictEqual(claude.defaultModel, 'claude-opus-5-5');
+    assert.ok(claude.models.includes('claude-haiku-5-5'));
+    const ollama = info.presets.find((p) => p.id === 'ollama');
+    assert.deepStrictEqual(
+      { kind: ollama.kind, needsKey: ollama.needsKey, local: ollama.local, baseUrl: ollama.baseUrl, models: ollama.models, vision: ollama.vision },
+      { kind: 'openai', needsKey: false, local: true, baseUrl: 'http://127.0.0.1:11434/v1', models: [], vision: false },
+    );
+    assert.deepStrictEqual(info.settings, { provider: 'anthropic', baseUrl: '', model: '', effort: 'high', fallbacks: true });
+    assert.strictEqual(Object.values(info.keys).every((v) => v === false), true);
+    assert.deepStrictEqual(info.keyStore, { ok: true, backend: 'gnome_libsecret', weak: false });
+  });
+
+  test('save rejects unknown providers, non-http base URLs, bad effort, fallbacks and long models', () => {
+    const { host, stores } = makeHost();
+    const bad = [
+      [{ provider: 'evil' }, /known assistant provider/],
+      [{ provider: '__proto__' }, /known assistant provider/],
+      [{ provider: 42 }, /known assistant provider/],
+      [{ baseUrl: 'file:///etc/passwd' }, /http:\/\/ or https:\/\//],
+      [{ baseUrl: 'javascript:alert(1)' }, /http:\/\/ or https:\/\//],
+      [{ baseUrl: 'http://user:pw@host/v1' }, /user name or password/],
+      [{ effort: 'extreme' }, /Effort must be one of/],
+      [{ fallbacks: 'yes' }, /true or false/],
+      [{ model: 'x'.repeat(201) }, /too long/],
+      [{ model: 7 }, /must be text/],
+      [null, /Nothing to save/],
+    ];
+    for (const [patch, pattern] of bad) {
+      assert.throws(() => host.save(patch), pattern, JSON.stringify(patch));
+    }
+    assert.strictEqual(stores.settings.data.assistant, undefined);
+  });
+
+  test('save merges a partial patch, normalizes and returns the settings info', () => {
+    const { host, stores } = makeHost();
+    let info = host.save({ provider: 'ollama', baseUrl: ' http://127.0.0.1:11434/v1/ ', model: ' llama3 ' });
+    assert.deepStrictEqual(info.settings, { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'llama3', effort: 'high', fallbacks: true });
+    info = host.save({ effort: 'max', fallbacks: false, ignored: 'x' });
+    assert.deepStrictEqual(stores.settings.data.assistant, { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'llama3', effort: 'max', fallbacks: false });
+    assert.strictEqual(info.settings.effort, 'max');
+    assert.strictEqual('ignored' in stores.settings.data.assistant, false);
+    host.save({ model: 'x'.repeat(200) });
+    assert.strictEqual(stores.settings.data.assistant.model.length, 200);
+  });
+
+  test('keys go to <userData>/assistant-keys.json, never into settings or any reply', () => {
+    const { host, stores, userData } = makeHost();
+    const info = host.setKey('openai', KEY);
+    assert.strictEqual(info.keys.openai, true);
+    assert.strictEqual(info.keys.anthropic, false);
+    assert.ok(!JSON.stringify(info).includes(KEY));
+    assert.ok(!JSON.stringify(stores.settings.data).includes(KEY));
+    const file = path.join(userData, 'assistant-keys.json');
+    const raw = fs.readFileSync(file, 'utf8');
+    assert.ok(raw.includes('openai') && !raw.includes(KEY));
+    assert.strictEqual(host.keys.get('openai'), KEY);
+    assert.strictEqual(host.clearKey('openai').keys.openai, false);
+    assert.throws(() => host.setKey('evil', KEY), /known assistant provider/);
+    assert.throws(() => host.clearKey(undefined), /known assistant provider/);
+  });
+});
+
+describe('state and send', () => {
+  test('state says configured only with a key, base URL and model as the preset needs', () => {
+    const { host, stores } = makeHost();
+    const win = fakeWindow();
+    let st = host.state(win);
+    assert.strictEqual(st.configured, false);
+    assert.strictEqual(st.providerLabel, 'Claude (Anthropic)');
+    assert.strictEqual(st.model, 'claude-opus-5-5');
+    assert.strictEqual(st.busy, false);
+    assert.strictEqual(st.keyWeak, false);
+    assert.deepStrictEqual(st.messages, []);
+    assert.deepStrictEqual(st.tab, { tabId: 12, title: 'Inbox', url: 'https://mail.example.com/', access: null });
+    host.setKey('anthropic', KEY);
+    assert.strictEqual(host.state(win).configured, true);
+
+    stores.settings.data.assistant = { provider: 'custom', baseUrl: '', model: 'm' };
+    assert.strictEqual(host.state(win).configured, false);
+    stores.settings.data.assistant = { provider: 'custom', baseUrl: 'http://127.0.0.1:1/v1', model: '' };
+    assert.strictEqual(host.state(win).configured, false);
+    stores.settings.data.assistant = { ...CUSTOM };
+    st = host.state(win);
+    assert.strictEqual(st.configured, true);
+    assert.strictEqual(st.providerLabel, 'Other OpenAI-compatible');
+    assert.strictEqual(st.model, 'fake-model');
+  });
+
+  test('keyWeak is true for keyed presets on a basic_text key store', () => {
+    const safe = { ...fakeSafeStorage(), getSelectedStorageBackend: () => 'basic_text' };
+    const { host, stores } = makeHost({ deps: { safeStorage: safe } });
+    const win = fakeWindow();
+    assert.strictEqual(host.state(win).keyWeak, true);
+    stores.settings.data.assistant = { ...CUSTOM };
+    assert.strictEqual(host.state(win).keyWeak, false);
+  });
+
+  test('send refuses until the assistant is set up', async () => {
+    const { host } = makeHost();
+    await assert.rejects(host.send(fakeWindow(), 'hi'), { message: NOT_SET_UP });
+  });
+
+  test('send starts a run, forwards events in order on assistant:event, and keeps a transcript', async () => {
+    const { host, agents, script } = makeHost({
+      settings: CUSTOM,
+      steps: [callTool('list_tabs', {}), callTool('snapshot', { tabId: 12 }), say('All ', 'done.')],
+    });
+    const win = fakeWindow();
+    agents.access.set(12, 'shared');
+    const seen = [];
+    host.observe((w, e) => seen.push({ w, e }));
+    const res = await host.send(win, 'look at this page');
+    assert.deepStrictEqual(res, { ok: true });
+    assert.strictEqual(host.state(win).busy, true);
+    const events = await runToEnd(host, win);
+    assert.ok(win.sent.every((s) => s.channel === 'assistant:event'));
+    assert.deepStrictEqual(events.map((e) => e.type), ['start', 'tool', 'tool_result', 'tool', 'tool_result', 'text', 'text', 'done']);
+    assert.deepStrictEqual(events[1], { type: 'tool', name: 'list_tabs', args: {} });
+    assert.strictEqual(events[4].ok, true);
+    assert.strictEqual(events[7].stopReason, 'end');
+    assert.strictEqual(seen.length, win.sent.length);
+    assert.ok(seen.every((s) => s.w === win));
+
+    // The config, key and tab preamble reached the provider.
+    assert.strictEqual(script.log.created[0].config.model, 'fake-model');
+    assert.strictEqual(script.log.created[0].preset.label, 'Other OpenAI-compatible');
+    assert.match(script.log.userTexts[0], /^\[Current tab 12: "Inbox" https:\/\/mail\.example\.com\/: handed over\]\n\nlook at this page$/);
+
+    const st = host.state(win);
+    assert.strictEqual(st.busy, false);
+    assert.deepStrictEqual(st.messages, [
+      { role: 'user', text: 'look at this page' },
+      { role: 'tool', name: 'list_tabs', text: 'Tabs you can use: tabId 12', ok: true },
+      { role: 'tool', name: 'snapshot', text: 'Page: Inbox (tab 12)', ok: true },
+      { role: 'assistant', text: 'All done.' },
+    ]);
+  });
+
+  test('a second send while busy throws, stop ends the run as stopped', async () => {
+    const gate = deferred();
+    const { host } = makeHost({
+      settings: CUSTOM,
+      steps: [({ signal }) => new Promise((resolve) => {
+        signal.addEventListener('abort', () => resolve({ stopReason: 'stopped', toolCalls: [] }));
+        gate.resolve();
+      })],
+    });
+    const win = fakeWindow();
+    await host.send(win, 'first');
+    await gate.promise;
+    await assert.rejects(host.send(win, 'second'), { message: BUSY });
+    assert.strictEqual(host.stop(win), true);
+    const events = await runToEnd(host, win);
+    assert.deepStrictEqual(events.map((e) => e.type), ['start', 'done']);
+    assert.strictEqual(events[1].stopReason, 'stopped');
+    assert.strictEqual(host.stop(fakeWindow(99)), true);
+  });
+
+  test('empty and huge messages are refused before a run starts', async () => {
+    const { host } = makeHost({ settings: CUSTOM });
+    const win = fakeWindow();
+    await assert.rejects(host.send(win, '   '), /Type a message/);
+    await assert.rejects(host.send(win, 'x'.repeat(20001)), /too long/);
+    assert.deepStrictEqual(host.state(win).messages, []);
+  });
+
+  test('provider errors become error entries in the transcript', async () => {
+    const { host } = makeHost({ settings: CUSTOM, steps: [() => { throw new Error('Rate limited: try again in a moment.'); }] });
+    const win = fakeWindow();
+    await host.send(win, 'hi');
+    const events = await runToEnd(host, win);
+    assert.deepStrictEqual(events.map((e) => e.type), ['start', 'error', 'done']);
+    assert.deepStrictEqual(host.state(win).messages.at(-1), { role: 'error', text: 'Rate limited: try again in a moment.' });
+  });
+
+  test('reset clears the transcript and history, stopping a run first', async () => {
+    const gate = deferred();
+    const lengths = [];
+    const { host, script } = makeHost({
+      settings: CUSTOM,
+      steps: [
+        say('one'),
+        ({ signal }) => new Promise((resolve) => {
+          signal.addEventListener('abort', () => resolve({ stopReason: 'stopped', toolCalls: [] }));
+          gate.resolve();
+        }),
+        (args) => { lengths.push(args.history.length); return say('fresh')(args); },
+      ],
+    });
+    const win = fakeWindow();
+    await host.send(win, 'a');
+    await host.idle(win);
+    await host.send(win, 'b');
+    await gate.promise;
+    assert.strictEqual(await host.reset(win), true);
+    assert.deepStrictEqual(host.state(win).messages, []);
+    assert.strictEqual(host.state(win).busy, false);
+    await host.send(win, 'c');
+    await host.idle(win);
+    // The provider got a new history: only the newest person message is in it.
+    assert.deepStrictEqual(host.state(win).messages.map((m) => m.text), ['c', 'fresh']);
+    assert.strictEqual(script.log.userTexts.length, 3);
+    assert.deepStrictEqual(lengths, [1]);
+  });
+
+  test('the transcript keeps the newest entries only', async () => {
+    const steps = [];
+    for (let i = 0; i < TRANSCRIPT_CAP; i++) steps.push(say(`reply ${i}`));
+    const { host } = makeHost({ settings: CUSTOM, steps });
+    const win = fakeWindow();
+    for (let i = 0; i < TRANSCRIPT_CAP; i++) {
+      await host.send(win, `msg ${i}`);
+      await host.idle(win);
+    }
+    const msgs = host.state(win).messages;
+    assert.strictEqual(msgs.length, TRANSCRIPT_CAP);
+    assert.deepStrictEqual(msgs.at(-1), { role: 'assistant', text: `reply ${TRANSCRIPT_CAP - 1}` });
+    assert.deepStrictEqual(msgs[0], { role: 'user', text: `msg ${TRANSCRIPT_CAP / 2}` });
+  });
+
+  test('windows have separate assistants; forget stops and drops a window', async () => {
+    const gate = deferred();
+    const { host } = makeHost({
+      settings: CUSTOM,
+      steps: [({ signal }) => new Promise((resolve) => {
+        signal.addEventListener('abort', () => resolve({ stopReason: 'stopped', toolCalls: [] }));
+        gate.resolve();
+      })],
+    });
+    const a = fakeWindow(1);
+    const b = fakeWindow(2);
+    await host.send(a, 'busy here');
+    await gate.promise;
+    assert.strictEqual(host.state(b).busy, false);
+    const sentBefore = a.sent.length;
+    host.forget(a);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(a.sent.length, sentBefore, 'no events after the window is gone');
+    assert.deepStrictEqual(host.state(a).messages, []);
+  });
+});
+
+describe('tabs', () => {
+  test('tabChanged sends a tab event only when the tab or its access changed, and only with a panel', () => {
+    const { host, agents } = makeHost();
+    const win = fakeWindow();
+    host.tabChanged(win);
+    host.tabChanged(win);
+    assert.strictEqual(win.sent.length, 1);
+    assert.deepStrictEqual(win.sent[0], {
+      channel: 'assistant:event',
+      event: { type: 'tab', tab: { tabId: 12, title: 'Inbox', url: 'https://mail.example.com/', access: null } },
+    });
+    agents.access.set(12, 'agent');
+    host.tabChanged(win);
+    assert.strictEqual(win.sent.at(-1).event.tab.access, 'agent');
+    win.tabs.active = fakeTab(13, { title: 'Docs', url: 'https://docs.example.com/' });
+    host.tabChanged(win);
+    assert.strictEqual(win.sent.at(-1).event.tab.tabId, 13);
+    win.tabs.active = null;
+    host.tabChanged(win);
+    assert.deepStrictEqual(win.sent.at(-1).event, { type: 'tab', tab: null });
+    assert.strictEqual(win.sent.length, 4);
+
+    const noPanel = fakeWindow(5);
+    noPanel.panelView = null;
+    host.tabChanged(noPanel);
+    assert.strictEqual(noPanel.sent.length, 0);
+    const destroyed = fakeWindow(6);
+    destroyed.panelView.webContents.isDestroyed = () => true;
+    host.tabChanged(destroyed);
+    assert.strictEqual(destroyed.sent.length, 0);
+  });
+
+  test('a restored tab shows its pending title and address', () => {
+    const { host } = makeHost();
+    const tab = fakeTab(20, { url: 'https://later.example.com/' });
+    tab.pendingUrl = 'https://later.example.com/';
+    tab.pendingTitle = 'Later';
+    assert.deepStrictEqual(host.tabInfo(fakeWindow(1, tab)), { tabId: 20, title: 'Later', url: 'https://later.example.com/', access: null });
+  });
+
+  test('handoff shares the active tab through the bridge', () => {
+    const { host, agents } = makeHost();
+    const win = fakeWindow();
+    const res = host.handoff(win);
+    assert.strictEqual(agents.shared.length, 1);
+    assert.strictEqual(agents.shared[0].win, win);
+    assert.deepStrictEqual(res.tab, { tabId: 12, title: 'Inbox', url: 'https://mail.example.com/', access: 'shared' });
+    assert.strictEqual(win.sent.at(-1).event.tab.access, 'shared');
+    host.handoff(win);
+    assert.strictEqual(agents.shared.length, 1, 'an accessible tab is not shared again');
+    const empty = fakeWindow(2, null);
+    assert.deepStrictEqual(host.handoff(empty), { tab: null, shared: false });
+  });
+});
+
+describe('providers, models and test', () => {
+  test('the provider factory follows the preset kind', async () => {
+    const made = [];
+    const provider = (kind) => (opts) => {
+      made.push({ kind, opts });
+      return { newHistory: () => [], addUserText() { }, turn: async () => ({ stopReason: 'end', toolCalls: [] }), addToolResults() { } };
+    };
+    const { host } = makeHost({ deps: { createAnthropic: provider('anthropic'), createOpenAI: provider('openai') } });
+    host.setKey('anthropic', KEY);
+    const win = fakeWindow();
+    await host.send(win, 'hi');
+    await host.idle(win);
+    host.save({ provider: 'custom', baseUrl: 'http://127.0.0.1:2/v1', model: 'm' });
+    await host.send(win, 'hi');
+    await host.idle(win);
+    assert.deepStrictEqual(made.map((m) => m.kind), ['anthropic', 'openai']);
+    assert.strictEqual(made[0].opts.key, KEY);
+    assert.strictEqual(made[0].opts.config.effort, 'high');
+    assert.strictEqual(made[0].opts.config.fallbacks, true);
+    assert.strictEqual(made[1].opts.key, '');
+    assert.strictEqual(made[1].opts.config.baseUrl, 'http://127.0.0.1:2/v1');
+  });
+
+  test('models: Claude from the preset, others from GET /models with the saved key', async () => {
+    const calls = [];
+    const listModels = async (opts) => { calls.push(opts); return ['b-model', 'a-model']; };
+    const { host } = makeHost({ deps: { listModels } });
+    assert.deepStrictEqual((await host.models({ provider: 'anthropic' })).models, ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2']);
+    assert.strictEqual(calls.length, 0);
+
+    assert.deepStrictEqual(await host.models({ provider: 'custom', baseUrl: 'http://127.0.0.1:8080/v1/' }), { models: ['b-model', 'a-model'] });
+    assert.strictEqual(calls[0].baseUrl, 'http://127.0.0.1:8080/v1');
+    assert.strictEqual(calls[0].key, '');
+    assert.strictEqual(calls[0].preset.label, 'Other OpenAI-compatible');
+
+    host.setKey('openai', KEY);
+    await host.models({ provider: 'openai', baseUrl: 'http://evil.example/v1' });
+    assert.strictEqual(calls[1].baseUrl, 'https://api.openai.com/v1', 'a keyed preset never sends its key elsewhere');
+    assert.strictEqual(calls[1].key, KEY);
+
+    await host.models({ provider: 'ollama' });
+    assert.strictEqual(calls[2].baseUrl, 'http://127.0.0.1:11434/v1');
+
+    await assert.rejects(host.models({ provider: 'custom' }), /base URL/);
+    await assert.rejects(host.models({ provider: 'custom', baseUrl: 'ftp://x' }), /http:\/\/ or https:\/\//);
+    await assert.rejects(host.models({ provider: 'nope' }), /known assistant provider/);
+  });
+
+  test('models: an error quoting the key is masked', async () => {
+    const listModels = async ({ key }) => { throw new Error(`bad key ${key}`); };
+    const { host } = makeHost({ deps: { listModels } });
+    host.setKey('openai', KEY);
+    await assert.rejects(host.models({ provider: 'openai' }), { message: 'bad key [key]' });
+  });
+
+  test('test(): Claude lists models with the saved key, without spending tokens', async () => {
+    const keys = [];
+    let fail = null;
+    const anthropicClient = (key) => {
+      keys.push(key);
+      return { models: { list: async () => { if (fail) throw fail; return { data: [] }; } } };
+    };
+    const { host } = makeHost({ deps: { anthropicClient } });
+    let res = await host.test();
+    assert.strictEqual(res.ok, false);
+    assert.match(res.message, /API key/);
+    assert.strictEqual(keys.length, 0);
+
+    host.setKey('anthropic', KEY);
+    res = await host.test();
+    assert.strictEqual(res.ok, true);
+    assert.deepStrictEqual(keys, [KEY]);
+
+    fail = Object.create(Anthropic.AuthenticationError.prototype);
+    res = await host.test();
+    assert.deepStrictEqual(res, { ok: false, message: 'The Anthropic API key was rejected.' });
+  });
+
+  test('test(): OpenAI-compatible servers are checked with GET /models', async () => {
+    let result = ['fake-model'];
+    const listModels = async () => { if (result instanceof Error) throw result; return result; };
+    const { host } = makeHost({ settings: { provider: 'custom', baseUrl: 'http://127.0.0.1:3/v1', model: '' }, deps: { listModels } });
+    let res = await host.test();
+    assert.strictEqual(res.ok, true);
+    assert.match(res.message, /1 model available/);
+    assert.match(res.message, /Choose a model/);
+    host.save({ model: 'other' });
+    res = await host.test();
+    assert.match(res.message, /isn't in its list/);
+    result = new Error("Couldn't reach Other OpenAI-compatible at http://127.0.0.1:3/v1. Is it running?");
+    res = await host.test();
+    assert.deepStrictEqual(res, { ok: false, message: result.message });
+    host.save({ baseUrl: '' });
+    res = await host.test();
+    assert.strictEqual(res.ok, false);
+    assert.match(res.message, /base URL/);
+  });
+});
+
+describe('bridge: stdio connection details and Claude Desktop config', () => {
+  const { AgentBridge } = require('../src/main/agent/bridge');
+  const TOKEN = 'ab'.repeat(32);
+
+  function makeBridge({ stdio, mode = 'agents' } = {}) {
+    const settings = fakeSettings({ mode });
+    settings.data.agents = { port: 23456, token: TOKEN, blockedHosts: [] };
+    return new AgentBridge({
+      stores: { settings },
+      wm: { windows: [] },
+      product: { name: 'Biclutch', version: '0.0.0' },
+      stdioCommand: stdio === undefined ? () => ({ command: '/opt/Bi clutch/biclutch', args: ['/home/me/my app', '--mcp-stdio'] }) : stdio,
+    });
+  }
+
+  test('connectionInfo adds a token-free stdio command, Claude Code command and Desktop JSON', () => {
+    const info = makeBridge().connectionInfo();
+    assert.deepStrictEqual(info.stdio, { command: '/opt/Bi clutch/biclutch', args: ['/home/me/my app', '--mcp-stdio'] });
+    if (process.platform !== 'win32') {
+      assert.strictEqual(info.claudeCodeStdioCommand, 'claude mcp add biclutch -- "/opt/Bi clutch/biclutch" "/home/me/my app" --mcp-stdio');
+    }
+    assert.ok(!info.claudeCodeStdioCommand.includes(TOKEN));
+    assert.deepStrictEqual(JSON.parse(info.desktopJson), {
+      mcpServers: { biclutch: { command: '/opt/Bi clutch/biclutch', args: ['/home/me/my app', '--mcp-stdio'] } },
+    });
+    assert.ok(!info.desktopJson.includes(TOKEN));
+    assert.strictEqual(typeof info.notice, 'string');
+    assert.ok(info.claudeCodeCommand.includes(TOKEN), 'the HTTP command still carries the token');
+  });
+
+  test('without a stdio command the stdio fields are empty', () => {
+    const info = makeBridge({ stdio: null }).connectionInfo();
+    assert.deepStrictEqual(info.stdio, { command: '', args: [] });
+    assert.strictEqual(info.claudeCodeStdioCommand, '');
+    assert.strictEqual(info.desktopJson, '');
+  });
+
+  test('statePayload reports running and error', () => {
+    const st = makeBridge({ mode: 'browse' }).statePayload();
+    assert.deepStrictEqual(st, { mode: 'browse', running: false, error: '', tabs: {} });
+  });
+
+  test('desktop install and remove use BICLUTCH_CLAUDE_DESKTOP_CONFIG and keep other servers', () => {
+    const configPath = path.join(tmp, 'claude-desktop', 'claude_desktop_config.json');
+    const previous = process.env.BICLUTCH_CLAUDE_DESKTOP_CONFIG;
+    process.env.BICLUTCH_CLAUDE_DESKTOP_CONFIG = configPath;
+    try {
+      const bridge = makeBridge();
+      let st = bridge.desktopStatus();
+      assert.strictEqual(st.path, configPath);
+      assert.strictEqual(st.exists, false);
+      assert.strictEqual(st.installed, false);
+      assert.strictEqual(st.command, '/opt/Bi clutch/biclutch');
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(configPath, JSON.stringify({ mcpServers: { other: { command: 'x' } }, theme: 'dark' }));
+      st = bridge.installDesktop();
+      assert.strictEqual(st.installed, true);
+      const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      assert.deepStrictEqual(cfg.mcpServers.biclutch, { command: '/opt/Bi clutch/biclutch', args: ['/home/me/my app', '--mcp-stdio'] });
+      assert.deepStrictEqual(cfg.mcpServers.other, { command: 'x' });
+      assert.strictEqual(cfg.theme, 'dark');
+      assert.ok(fs.existsSync(`${configPath}.bak`));
+      st = bridge.removeDesktop();
+      assert.strictEqual(st.installed, false);
+      assert.deepStrictEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')).mcpServers, { other: { command: 'x' } });
+
+      fs.writeFileSync(configPath, '{ not json');
+      assert.throws(() => bridge.installDesktop(), /isn't valid JSON/);
+      assert.strictEqual(fs.readFileSync(configPath, 'utf8'), '{ not json');
+      assert.throws(() => makeBridge({ stdio: null }).installDesktop(), /start itself/);
+    } finally {
+      if (previous === undefined) delete process.env.BICLUTCH_CLAUDE_DESKTOP_CONFIG;
+      else process.env.BICLUTCH_CLAUDE_DESKTOP_CONFIG = previous;
+    }
+  });
+});

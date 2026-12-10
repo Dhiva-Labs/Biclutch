@@ -26,6 +26,7 @@
       "src/**/*",
       "scripts/smoke-run.js",
       "scripts/smoke-agents.js",
+      "scripts/smoke-assistant.js",
       "package.json",
       "build/adblock-engine.bin",
       "build/icon.png",
