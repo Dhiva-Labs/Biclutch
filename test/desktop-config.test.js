@@ -1,0 +1,418 @@
+'use strict';
+
+const { test, after } = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const {
+  claudeDesktopConfigPath,
+  desktopStatus,
+  installDesktopEntry,
+  removeDesktopEntry,
+  INVALID_JSON,
+  SERVERS_NOT_OBJECT,
+} = require('../src/main/agent/desktop-config');
+
+const TMP_ROOT = path.join(__dirname, '..', '.tmp');
+fs.mkdirSync(TMP_ROOT, { recursive: true });
+const root = fs.mkdtempSync(path.join(TMP_ROOT, 'biclutch-desktop-'));
+let counter = 0;
+
+after(() => {
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+const POSIX = process.platform !== 'win32';
+const COMMAND = '/opt/Biclutch/biclutch';
+const ARGS = ['--mcp-stdio'];
+
+/** A fresh folder and the config path inside it (not created). */
+function fresh() {
+  const dir = path.join(root, `case-${++counter}`);
+  fs.mkdirSync(dir, { recursive: true });
+  return { dir, configPath: path.join(dir, 'Claude', 'claude_desktop_config.json') };
+}
+
+function writeConfig(configPath, text, mode) {
+  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+  fs.writeFileSync(configPath, text);
+  if (mode !== undefined && POSIX) fs.chmodSync(configPath, mode);
+}
+
+const modeOf = (file) => fs.statSync(file).mode & 0o777;
+
+/** Files in the config folder other than the config and its backup. */
+function leftovers(configPath) {
+  const base = path.basename(configPath);
+  return fs.readdirSync(path.dirname(configPath)).filter((f) => f !== base && f !== `${base}.bak`);
+}
+
+const OTHER = {
+  globalShortcut: 'Ctrl+Space',
+  mcpServers: {
+    filesystem: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '/home/me'] },
+    github: { command: 'docker', args: ['run', '-i'], env: { GITHUB_TOKEN: 'ghp_secret' } },
+  },
+  preferences: { theme: 'dark', nested: { list: [1, 2.5, 'three', null, true] } },
+};
+
+// ---------------------------------------------------------------- paths
+
+test('config path on Linux uses XDG_CONFIG_HOME, else ~/.config', () => {
+  assert.strictEqual(
+    claudeDesktopConfigPath({ platform: 'linux', env: { XDG_CONFIG_HOME: '/xdg/conf' }, homedir: '/home/me' }),
+    '/xdg/conf/Claude/claude_desktop_config.json',
+  );
+  assert.strictEqual(
+    claudeDesktopConfigPath({ platform: 'linux', env: {}, homedir: '/home/me' }),
+    '/home/me/.config/Claude/claude_desktop_config.json',
+  );
+  assert.strictEqual(
+    claudeDesktopConfigPath({ platform: 'linux', env: { XDG_CONFIG_HOME: '' }, homedir: '/home/me' }),
+    '/home/me/.config/Claude/claude_desktop_config.json',
+  );
+  // The XDG spec says a relative value is ignored.
+  assert.strictEqual(
+    claudeDesktopConfigPath({ platform: 'linux', env: { XDG_CONFIG_HOME: 'relative/conf' }, homedir: '/home/me' }),
+    '/home/me/.config/Claude/claude_desktop_config.json',
+  );
+  assert.strictEqual(
+    claudeDesktopConfigPath({ platform: 'linux', env: {}, homedir: () => '/home/fn' }),
+    '/home/fn/.config/Claude/claude_desktop_config.json',
+  );
+});
+
+test('config path on macOS is under Application Support, whatever XDG says', () => {
+  assert.strictEqual(
+    claudeDesktopConfigPath({ platform: 'darwin', env: { XDG_CONFIG_HOME: '/xdg' }, homedir: '/Users/me' }),
+    '/Users/me/Library/Application Support/Claude/claude_desktop_config.json',
+  );
+});
+
+test('config path on Windows is under %APPDATA%', () => {
+  assert.strictEqual(
+    claudeDesktopConfigPath({ platform: 'win32', env: { APPDATA: 'C:\\Users\\me\\AppData\\Roaming' }, homedir: 'C:\\Users\\me' }),
+    'C:\\Users\\me\\AppData\\Roaming\\Claude\\claude_desktop_config.json',
+  );
+  // Windows environment names are not case sensitive.
+  assert.strictEqual(
+    claudeDesktopConfigPath({ platform: 'win32', env: { AppData: 'D:\\Roam' }, homedir: 'C:\\Users\\me' }),
+    'D:\\Roam\\Claude\\claude_desktop_config.json',
+  );
+  // No APPDATA: the standard location under the profile.
+  assert.strictEqual(
+    claudeDesktopConfigPath({ platform: 'win32', env: {}, homedir: 'C:\\Users\\me' }),
+    'C:\\Users\\me\\AppData\\Roaming\\Claude\\claude_desktop_config.json',
+  );
+});
+
+test('config path without a home folder throws instead of going relative', () => {
+  assert.throws(() => claudeDesktopConfigPath({ platform: 'linux', env: {}, homedir: '' }), /home folder/);
+});
+
+test('config path defaults come from this process', () => {
+  const p = claudeDesktopConfigPath();
+  assert.ok(path.isAbsolute(p));
+  assert.ok(p.endsWith('claude_desktop_config.json'));
+});
+
+// ---------------------------------------------------------------- status
+
+test('status of a missing file', () => {
+  const { configPath } = fresh();
+  assert.deepStrictEqual(desktopStatus({ configPath }), {
+    path: configPath, exists: false, installed: false, entry: null, error: '',
+  });
+});
+
+test('status with and without the biclutch entry', () => {
+  const { configPath } = fresh();
+  writeConfig(configPath, JSON.stringify(OTHER));
+  assert.deepStrictEqual(desktopStatus({ configPath }), {
+    path: configPath, exists: true, installed: false, entry: null, error: '',
+  });
+  const entry = { command: COMMAND, args: ARGS };
+  writeConfig(configPath, JSON.stringify({ ...OTHER, mcpServers: { ...OTHER.mcpServers, biclutch: entry } }));
+  assert.deepStrictEqual(desktopStatus({ configPath }), {
+    path: configPath, exists: true, installed: true, entry, error: '',
+  });
+});
+
+test('status of an invalid file reports the error instead of throwing', () => {
+  const { configPath } = fresh();
+  writeConfig(configPath, '{ "mcpServers": { ');
+  assert.deepStrictEqual(desktopStatus({ configPath }), {
+    path: configPath, exists: true, installed: false, entry: null, error: INVALID_JSON,
+  });
+  writeConfig(configPath, '{ "mcpServers": [] }');
+  assert.strictEqual(desktopStatus({ configPath }).error, SERVERS_NOT_OBJECT);
+  writeConfig(configPath, '');
+  assert.strictEqual(desktopStatus({ configPath }).error, INVALID_JSON);
+});
+
+// ---------------------------------------------------------------- install
+
+test('install creates the folder and a private file when there is none', () => {
+  const { configPath } = fresh();
+  const result = installDesktopEntry({ configPath, command: COMMAND, args: ARGS });
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')), {
+    mcpServers: { biclutch: { command: COMMAND, args: ARGS } },
+  });
+  assert.strictEqual(result.installed, true);
+  assert.deepStrictEqual(result.entry, { command: COMMAND, args: ARGS });
+  assert.strictEqual(result.backup, '');
+  assert.ok(!fs.existsSync(`${configPath}.bak`));
+  assert.deepStrictEqual(leftovers(configPath), []);
+  if (POSIX) assert.strictEqual(modeOf(configPath), 0o600);
+});
+
+test('install keeps every other key and server, backs up the original and keeps its mode', () => {
+  const { configPath } = fresh();
+  const original = `${JSON.stringify(OTHER, null, 4)}\n`;
+  writeConfig(configPath, original, 0o640);
+  const result = installDesktopEntry({ configPath, command: COMMAND, args: ARGS });
+
+  const after = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  assert.deepStrictEqual(after, {
+    ...OTHER,
+    mcpServers: { ...OTHER.mcpServers, biclutch: { command: COMMAND, args: ARGS } },
+  });
+  // Key order is kept, the new server goes last.
+  assert.deepStrictEqual(Object.keys(after), Object.keys(OTHER));
+  assert.deepStrictEqual(Object.keys(after.mcpServers), ['filesystem', 'github', 'biclutch']);
+
+  assert.strictEqual(result.backup, `${configPath}.bak`);
+  assert.strictEqual(fs.readFileSync(`${configPath}.bak`, 'utf8'), original);
+  if (POSIX) {
+    assert.strictEqual(modeOf(configPath), 0o640);
+    assert.strictEqual(modeOf(`${configPath}.bak`), 0o640);
+  }
+  assert.deepStrictEqual(leftovers(configPath), []);
+});
+
+test('install adds mcpServers when the file has none', () => {
+  const { configPath } = fresh();
+  writeConfig(configPath, '{"globalShortcut":"Alt+Space"}');
+  installDesktopEntry({ configPath, command: COMMAND, args: ARGS });
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')), {
+    globalShortcut: 'Alt+Space',
+    mcpServers: { biclutch: { command: COMMAND, args: ARGS } },
+  });
+});
+
+test('install replaces an older biclutch entry with exactly { command, args }', () => {
+  const { configPath } = fresh();
+  writeConfig(configPath, JSON.stringify({ mcpServers: { biclutch: { command: '/old/path', args: [], env: { X: '1' } }, other: { command: 'x' } } }));
+  installDesktopEntry({ configPath, command: COMMAND, args: ['/app', '--mcp-stdio'] });
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')).mcpServers, {
+    biclutch: { command: COMMAND, args: ['/app', '--mcp-stdio'] },
+    other: { command: 'x' },
+  });
+});
+
+test('install of an identical entry leaves the file alone', () => {
+  const { configPath } = fresh();
+  const text = JSON.stringify({ mcpServers: { biclutch: { args: ARGS, command: COMMAND } } });
+  writeConfig(configPath, text);
+  const result = installDesktopEntry({ configPath, command: COMMAND, args: ARGS });
+  assert.strictEqual(result.backup, '');
+  assert.strictEqual(result.installed, true);
+  assert.strictEqual(fs.readFileSync(configPath, 'utf8'), text);
+  assert.ok(!fs.existsSync(`${configPath}.bak`));
+});
+
+test('install never overwrites an invalid file', () => {
+  const { configPath } = fresh();
+  // An empty file is not valid JSON either.
+  for (const text of ['{ "mcpServers": { "a": 1, }', '[1, 2]', 'null', '"text"', '', '  \n', '\uFEFF']) {
+    writeConfig(configPath, text);
+    assert.throws(() => installDesktopEntry({ configPath, command: COMMAND, args: ARGS }), { message: INVALID_JSON });
+    assert.strictEqual(fs.readFileSync(configPath, 'utf8'), text);
+    assert.ok(!fs.existsSync(`${configPath}.bak`));
+  }
+  writeConfig(configPath, '{ "mcpServers": "nope" }');
+  assert.throws(() => installDesktopEntry({ configPath, command: COMMAND, args: ARGS }), { message: SERVERS_NOT_OBJECT });
+  assert.strictEqual(fs.readFileSync(configPath, 'utf8'), '{ "mcpServers": "nope" }');
+  assert.deepStrictEqual(leftovers(configPath), []);
+});
+
+test('install reads a file that starts with a byte order mark and keeps the mark', () => {
+  const { configPath } = fresh();
+  writeConfig(configPath, `\uFEFF${JSON.stringify({ mcpServers: { a: { command: 'a' } } })}`);
+  installDesktopEntry({ configPath, command: COMMAND, args: ARGS });
+  const text = fs.readFileSync(configPath, 'utf8');
+  assert.strictEqual(text.charCodeAt(0), 0xfeff);
+  assert.deepStrictEqual(Object.keys(JSON.parse(text.slice(1)).mcpServers), ['a', 'biclutch']);
+});
+
+test('install changes only the biclutch entry and leaves every other byte as it was', () => {
+  const ENTRY = { command: '/opt/b', args: ['--mcp-stdio'] };
+  const compact = JSON.stringify(ENTRY);
+  const pretty = (indent, unit = '  ', eol = '\n') => JSON.stringify(ENTRY, null, unit).replace(/\n/g, `${eol}${indent}`);
+  const cases = [
+    // [before, after]
+    // Big integers keep their digits; JSON.parse + JSON.stringify would change them.
+    [
+      '{\n  "preferences": {\n    "installId": 12345678901234567890,\n    "ratio": 1.50\n  },\n  "mcpServers": {\n    "a": {\n      "command": "a"\n    }\n  }\n}\n',
+      `{\n  "preferences": {\n    "installId": 12345678901234567890,\n    "ratio": 1.50\n  },\n  "mcpServers": {\n    "a": {\n      "command": "a"\n    },\n    "biclutch": ${pretty('    ')}\n  }\n}\n`,
+    ],
+    // One line stays one line, separators copied from the members before.
+    [
+      '{"preferences":{"installId":12345678901234567890},"mcpServers":{"a":{"command":"a"}, "b":{}}}',
+      `{"preferences":{"installId":12345678901234567890},"mcpServers":{"a":{"command":"a"}, "b":{}, "biclutch":${compact}}}`,
+    ],
+    // An older entry: only its value is replaced, tabs kept.
+    [
+      '{\n\t"x": 1e3,\n\t"mcpServers": {\n\t\t"biclutch": {\n\t\t\t"command": "/old"\n\t\t},\n\t\t"z": {}\n\t}\n}\n',
+      `{\n\t"x": 1e3,\n\t"mcpServers": {\n\t\t"biclutch": ${pretty('\t\t', '\t')},\n\t\t"z": {}\n\t}\n}\n`,
+    ],
+    // No mcpServers yet: added last, with this file's four-space indent.
+    [
+      '{\n    "globalShortcut": "Alt+Space"\n}\n',
+      `{\n    "globalShortcut": "Alt+Space",\n    "mcpServers": {\n        "biclutch": ${pretty('        ', '    ')}\n    }\n}\n`,
+    ],
+    [
+      '{"globalShortcut": "Alt+Space"}',
+      `{"globalShortcut": "Alt+Space", "mcpServers": {"biclutch":${compact}}}`,
+    ],
+    // Windows line endings stay Windows line endings.
+    [
+      '{\r\n  "globalShortcut": "",\r\n  "mcpServers": {\r\n    "a": {}\r\n  }\r\n}\r\n',
+      `{\r\n  "globalShortcut": "",\r\n  "mcpServers": {\r\n    "a": {},\r\n    "biclutch": ${pretty('    ', '  ', '\r\n')}\r\n  }\r\n}\r\n`,
+    ],
+    // Empty and null mcpServers, and an empty file object.
+    [
+      '{\n  "mcpServers": {},\n  "x": 1\n}\n',
+      `{\n  "mcpServers": {\n    "biclutch": ${pretty('    ')}\n  },\n  "x": 1\n}\n`,
+    ],
+    [
+      '{"mcpServers": null, "y": 2}',
+      `{"mcpServers": {"biclutch":${compact}}, "y": 2}`,
+    ],
+    [
+      '{}\n',
+      `{\n  "mcpServers": {\n    "biclutch": ${pretty('    ')}\n  }\n}\n`,
+    ],
+    // Duplicate keys: the last of each is the one that counts and the one edited.
+    [
+      '{"mcpServers":{"biclutch":{"command":"old"},"a":{}},"x":1,"mcpServers":{"biclutch":{"command":"older"},"q":1}}',
+      `{"mcpServers":{"biclutch":{"command":"old"},"a":{}},"x":1,"mcpServers":{"biclutch":${compact},"q":1}}`,
+    ],
+  ];
+  for (const [before, expected] of cases) {
+    const { configPath } = fresh();
+    writeConfig(configPath, before, 0o644);
+    const result = installDesktopEntry({ configPath, command: ENTRY.command, args: ENTRY.args });
+    assert.strictEqual(fs.readFileSync(configPath, 'utf8'), expected);
+    assert.strictEqual(result.installed, true);
+    assert.deepStrictEqual(result.entry, ENTRY);
+    assert.strictEqual(result.backup, `${configPath}.bak`);
+    assert.strictEqual(fs.readFileSync(`${configPath}.bak`, 'utf8'), before);
+    if (POSIX) assert.strictEqual(modeOf(configPath), 0o644);
+    assert.deepStrictEqual(leftovers(configPath), []);
+  }
+});
+
+test('install writes through a symlinked config and keeps the link', { skip: !POSIX }, () => {
+  const { dir, configPath } = fresh();
+  const real = path.join(dir, 'dotfiles', 'claude.json');
+  writeConfig(real, JSON.stringify(OTHER), 0o600);
+  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+  fs.symlinkSync(real, configPath);
+  installDesktopEntry({ configPath, command: COMMAND, args: ARGS });
+  assert.ok(fs.lstatSync(configPath).isSymbolicLink());
+  assert.ok(JSON.parse(fs.readFileSync(real, 'utf8')).mcpServers.biclutch);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(`${configPath}.bak`, 'utf8')), OTHER);
+  assert.strictEqual(modeOf(real), 0o600);
+});
+
+test('install checks its arguments', () => {
+  const { configPath } = fresh();
+  assert.throws(() => installDesktopEntry({ configPath, command: '', args: [] }), TypeError);
+  assert.throws(() => installDesktopEntry({ configPath, command: COMMAND, args: '--mcp-stdio' }), TypeError);
+  assert.throws(() => installDesktopEntry({ configPath, command: COMMAND, args: [1] }), TypeError);
+  assert.throws(() => installDesktopEntry({ command: COMMAND, args: [] }), TypeError);
+  assert.ok(!fs.existsSync(configPath));
+});
+
+// ---------------------------------------------------------------- remove
+
+test('remove cuts only the biclutch entry and leaves every other byte as it was', () => {
+  const entry = '"biclutch": {\n      "command": "/opt/b",\n      "args": ["--mcp-stdio"]\n    }';
+  const cases = [
+    // [before, after]: first, middle, last of several, and the only server.
+    [
+      `{\n    "mcpServers": {\n    ${entry},\n    "a": { "command": "a" },\n    "z": {"command":"z"}\n  },\n  "x": 1.50\n}\n`,
+      '{\n    "mcpServers": {\n    "a": { "command": "a" },\n    "z": {"command":"z"}\n  },\n  "x": 1.50\n}\n',
+    ],
+    [
+      `{"mcpServers":{"a":{"command":"a"},\n    ${entry} ,\n "z":{"command":"z"}}, "big": 12345678901234567890}`,
+      '{"mcpServers":{"a":{"command":"a"},\n    "z":{"command":"z"}}, "big": 12345678901234567890}',
+    ],
+    [
+      `{\n\t"keep": "\\"biclutch\\": {}",\n\t"mcpServers": {\n\t\t"a": {"command": "a"},\n\t\t${entry}\n\t}\n}`,
+      '{\n\t"keep": "\\"biclutch\\": {}",\n\t"mcpServers": {\n\t\t"a": {"command": "a"}\n\t}\n}',
+    ],
+    [
+      `{\n  "mcpServers": {\n    ${entry}\n  },\n  "globalShortcut": ""\n}\n`,
+      '{\n  "mcpServers": {},\n  "globalShortcut": ""\n}\n',
+    ],
+  ];
+  for (const [before, expected] of cases) {
+    const { configPath } = fresh();
+    writeConfig(configPath, before, 0o644);
+    const result = removeDesktopEntry({ configPath });
+    assert.strictEqual(fs.readFileSync(configPath, 'utf8'), expected);
+    assert.strictEqual(result.installed, false);
+    assert.strictEqual(result.backup, `${configPath}.bak`);
+    assert.strictEqual(fs.readFileSync(`${configPath}.bak`, 'utf8'), before);
+    if (POSIX) assert.strictEqual(modeOf(configPath), 0o644);
+    assert.deepStrictEqual(leftovers(configPath), []);
+  }
+});
+
+test('remove keeps a byte order mark', () => {
+  const { configPath } = fresh();
+  writeConfig(configPath, '\uFEFF{"mcpServers":{"biclutch":{"command":"b"},"a":{}}}');
+  removeDesktopEntry({ configPath });
+  assert.strictEqual(fs.readFileSync(configPath, 'utf8'), '\uFEFF{"mcpServers":{"a":{}}}');
+});
+
+test('remove with duplicate keys falls back to rewriting the parsed config', () => {
+  const { configPath } = fresh();
+  writeConfig(configPath, '{"mcpServers":{"biclutch":{"command":"old"},"a":{},"biclutch":{"command":"b"}}}');
+  removeDesktopEntry({ configPath });
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')), { mcpServers: { a: {} } });
+});
+
+test('remove when biclutch is not installed changes nothing', () => {
+  const { configPath } = fresh();
+  assert.strictEqual(removeDesktopEntry({ configPath }).exists, false);
+  assert.ok(!fs.existsSync(configPath), 'no file is created');
+  assert.ok(!fs.existsSync(path.dirname(configPath)), 'no folder is created');
+
+  const text = `${JSON.stringify(OTHER, null, 2)}\n`;
+  writeConfig(configPath, text);
+  const result = removeDesktopEntry({ configPath });
+  assert.strictEqual(result.backup, '');
+  assert.strictEqual(fs.readFileSync(configPath, 'utf8'), text);
+  assert.ok(!fs.existsSync(`${configPath}.bak`));
+});
+
+test('remove never overwrites an invalid file', () => {
+  const { configPath } = fresh();
+  writeConfig(configPath, '{ "mcpServers": { "biclutch": {} ');
+  assert.throws(() => removeDesktopEntry({ configPath }), { message: INVALID_JSON });
+  assert.strictEqual(fs.readFileSync(configPath, 'utf8'), '{ "mcpServers": { "biclutch": {} ');
+  assert.ok(!fs.existsSync(`${configPath}.bak`));
+});
+
+test('install then remove round-trips the other content', () => {
+  const { configPath } = fresh();
+  writeConfig(configPath, JSON.stringify(OTHER));
+  installDesktopEntry({ configPath, command: COMMAND, args: ARGS });
+  assert.strictEqual(desktopStatus({ configPath }).installed, true);
+  removeDesktopEntry({ configPath });
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')), OTHER);
+  assert.strictEqual(desktopStatus({ configPath }).installed, false);
+});

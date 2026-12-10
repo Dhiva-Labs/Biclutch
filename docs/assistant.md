@@ -1,0 +1,210 @@
+# Built-in assistant and direct agent connections (milestone 2)
+
+This builds on `docs/agent-mode.md`: same tools, same access rules, same never-expose rules.
+There are two additions:
+
+1. **Built-in assistant panel**: a chat side panel inside Biclutch. It runs an agent loop
+   against the existing tools (`src/main/agent/tools.js`) with an AI provider the person
+   configures: Claude, OpenAI, Gemini, OpenRouter, Ollama, LM Studio, or any
+   OpenAI-compatible endpoint.
+2. **Direct connection from Claude sessions**: besides the HTTP MCP endpoint (Claude Code), a
+   stdio MCP bridge (`biclutch --mcp-stdio`) lets Claude Desktop and other stdio MCP clients
+   connect. A "Connect Claude Desktop" button writes the entry into Claude Desktop's config.
+
+## Panel engine (`src/main/agent/panel/`)
+
+No Electron imports at module top level except `keys.js`, and even that takes `safeStorage`
+injected so it can be tested. Everything is unit-testable with fakes.
+
+### `providers.js`: presets
+
+```js
+const PRESETS = {
+  anthropic:  { kind: 'anthropic', label: 'Claude (Anthropic)', needsKey: true,
+                models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'],
+                defaultModel: 'claude-opus-5-5', vision: true },
+  openai:     { kind: 'openai', label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', needsKey: true, vision: true },
+  gemini:     { kind: 'openai', label: 'Google Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', needsKey: true, vision: true },
+  openrouter: { kind: 'openai', label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', needsKey: true, vision: true },
+  ollama:     { kind: 'openai', label: 'Ollama (on this computer)', baseUrl: 'http://127.0.0.1:11434/v1', needsKey: false, local: true, vision: false },
+  lmstudio:   { kind: 'openai', label: 'LM Studio (on this computer)', baseUrl: 'http://127.0.0.1:1234/v1', needsKey: false, local: true, vision: false },
+  custom:     { kind: 'openai', label: 'Other OpenAI-compatible', baseUrl: '', needsKey: false, vision: false },
+};
+```
+
+Only the Claude models are hard-coded. Every other provider lists its models through
+`GET {baseUrl}/models` (`listModels`), and the person can also type a model name.
+
+### `anthropic.js`: Claude provider
+
+It uses the official `@anthropic-ai/sdk` (installed, v1.19), as recommended in the Claude API
+reference at
+`/tmp/claude-1000/bundled-skills/2.1.334/78950b7890a6122b8fd0ba2a78cf4919/claude-api/`.
+Read `typescript/claude-api/README.md`, `typescript/claude-api/tool-use.md`,
+`typescript/claude-api/streaming.md` and `shared/tool-use-concepts.md` (section "Eager input
+streaming") before writing it.
+
+- `new Anthropic({ apiKey, maxRetries: 2 })`, injectable for tests.
+- One model turn is
+  `client.beta.messages.stream({ model, max_tokens: 64000, system, tools, messages, thinking: { type: 'adaptive' }, output_config: { effort }, cache_control: ... }, { signal })`,
+  with `await stream.finalMessage()`. Text deltas come from `stream.on('text', ...)`.
+- `system` is
+  `[{ type: 'text', text: SYSTEM_PROMPT, cache_control: { type: 'ephemeral' } }]`. It must stay
+  byte-identical across requests: no dates and no tab info in it.
+- Tools are converted from the MCP definitions as `{ name, description, input_schema, eager_input_streaming: true }`.
+  The last tool gets `cache_control: { type: 'ephemeral' }`, and tool order is deterministic.
+- Refusal fallbacks: for `claude-opus-5-5`, `claude-sonnet-5-5` and `claude-fable-5-2`, add
+  `betas: ['server-side-fallback-2026-07-01']` and `fallbacks: 'default'`.
+  `claude-haiku-5-5` gets neither.
+- Effort: `'low' | 'medium' | 'high' | 'xhigh' | 'max'`, default `'high'`, from settings.
+- Append the full `response.content` to the history as the assistant turn. Thinking blocks,
+  fallback blocks and tool_use blocks are kept unchanged.
+- Check `stop_reason` before running tools:
+  - `refusal`: emit an error carrying `stop_details.category` and `stop_details.explanation` if present.
+  - `max_tokens`: emit an error. Never run tools from a truncated turn.
+  - `tool_use`: run every `tool_use` block, then send **all** `tool_result` blocks in **one** user message.
+  - `pause_turn`: continue the turn.
+  - `end_turn`: done.
+- Tool input comes from eager streaming, so it may be malformed or incomplete. Validate it as
+  an object; anything else becomes a
+  `tool_result` with `is_error: true, content: 'Tool input was not valid JSON; try again.'`.
+- A tool result's text goes in as text content. A screenshot's image goes in as
+  `{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } }` inside the `tool_result` content.
+- Errors: catch the SDK's typed classes, most specific first, and map them to plain messages:
+  - `AuthenticationError`: "The Anthropic API key was rejected."
+  - `PermissionDeniedError`: "This key can't use that model."
+  - `NotFoundError`: "Model not found."
+  - `RateLimitError`: "Rate limited: try again in a moment."
+  - `APIConnectionError`: "Couldn't reach Anthropic."
+  - `APIError`: "Anthropic error <status>."
+  An abort is not an error. The run just ends with `{ type: 'done', stopReason: 'stopped' }`.
+
+### `openai.js`: OpenAI-compatible provider
+
+Plain `fetch` (Node 24, built in), no new dependency.
+
+- `POST {baseUrl}/chat/completions` with
+  `{ model, messages, tools: [{ type: 'function', function: { name, description, parameters } }], stream: true }`.
+  Send `Authorization: Bearer <key>` only when a key is set.
+- Parse server-sent events (lines starting `data:`, ending at `[DONE]`). Assemble
+  `delta.content` and the `delta.tool_calls` chunks by `index` (`id`, `function.name`,
+  `function.arguments` concatenated).
+- History:
+  - the assistant message is `{ role: 'assistant', content, tool_calls }`;
+  - each tool result is `{ role: 'tool', tool_call_id, content: <text> }`;
+  - a screenshot's image is never placed in a tool message. When `vision` is true, a user
+    message `{ role: 'user', content: [{ type: 'text', text: 'Screenshot of tab N:' }, { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,...' } }] }`
+    follows the tool messages. When `vision` is false, the screenshot tool result text says
+    the model can't see images, so it should use snapshot.
+- `finish_reason`: `tool_calls` runs the tools and continues; `stop` means done; `length` is an error.
+- Unparseable `function.arguments` becomes the tool result text
+  `Tool input was not valid JSON; try again.`.
+- HTTP errors:
+  - 401 or 403: "The API key was rejected."
+  - 404: "Model or endpoint not found."
+  - 429: "Rate limited: try again in a moment."
+  - connection refused (local presets): "Couldn't reach <label> at <baseUrl>. Is it running?"
+  - anything else: "<label> error <status>".
+- `listModels({ baseUrl, key })` calls `GET {baseUrl}/models` and returns a sorted `string[]` of `data[].id`.
+
+### `loop.js`: the assistant
+
+```js
+class Assistant {
+  constructor({ tools, providerFactory, systemPrompt, maxSteps = 40 })
+  async send({ text, tabContext, config, key, onEvent })  // one person message; resolves when the run ends
+  stop()                                                   // aborts the current run
+  reset()                                                  // clears history
+  get busy()
+}
+```
+
+- `tools` are the MCP tool definitions from `createTools(bridge, driver)`. The loop calls
+  `tool.handler(args, { signal })` directly. The access checks and never-expose rules in the
+  tools apply unchanged, so the panel can use only handed-over tabs or tabs it opened itself.
+- `tabContext` is `{ tabId, title, url, access }` for the tab the person is looking at. It is
+  added to the person's message as a short preamble, such as
+  `[Current tab 12: "Inbox" https://mail.example.com: handed over]`. It never goes in the system prompt.
+- Events passed to `onEvent`:
+  - `{ type: 'start' }`
+  - `{ type: 'text', delta }`
+  - `{ type: 'tool', name, args }`, with string args cut at 200 chars
+  - `{ type: 'tool_result', name, ok, summary }`, with the summary cut at 300 chars
+  - `{ type: 'done', stopReason }`
+  - `{ type: 'error', message }`
+- There are at most `maxSteps` model turns per person message. When the limit is hit, emit an
+  error saying the step limit was reached.
+- One run at a time. A `send` while busy throws `'The assistant is still working.'`.
+- History is kept per window in memory only and never written to disk.
+
+`SYSTEM_PROMPT` (constant, exported):
+
+> You are the assistant built into Biclutch, a web browser. The person signs in to sites themselves; you work in their signed-in tabs through tools, without ever seeing passwords or cookies. You can use only tabs the person handed to you (the two-rings button) or tabs you open with open_tab. If the tab you need isn't handed over, ask the person to hand it over. Start with snapshot to see the page and its element refs; refs change after navigation. Password and payment fields are for the person. Be brief: say what you did and what you found. Ask before anything that sends, buys, deletes or publishes.
+
+### `keys.js`: API key storage
+
+```js
+class SecretStore {
+  constructor({ file, safeStorage })     // file: <userData>/assistant-keys.json, written with mode 0600
+  available()   // { ok, backend, weak }; weak is true when the backend is 'basic_text' (Linux without a keyring)
+  set(provider, key)                      // encryptString -> base64; refuses when !safeStorage.isEncryptionAvailable()
+  get(provider)                           // decrypted string or ''
+  has(provider)
+  clear(provider)
+}
+```
+
+Keys never leave the main process. IPC returns only `has` and `available()`, never the key itself.
+
+## stdio bridge (`src/main/agent/stdio-bridge.js`)
+
+```js
+async function runStdioBridge({ settingsFile, input, output, fetchImpl, errorLog })  // resolves when input ends
+```
+
+- MCP stdio transport: newline-delimited JSON-RPC on `input`, replies on `output`. Only JSON
+  goes to `output`; diagnostics go to `errorLog`.
+- For each message, re-read `settingsFile`, because the token may have been regenerated. Take
+  `mode`, `agents.port` and `agents.token` from it and POST the message to
+  `http://127.0.0.1:<port>/mcp` with `Authorization: Bearer <token>`,
+  `Content-Type: application/json` and `Accept: application/json, text/event-stream`.
+  Never send an Origin header.
+- Requests (with an `id`) write the server's JSON reply plus `\n`. Notifications (no `id`) write nothing.
+- If `mode !== 'agents'`, the settings file is missing, or the connection is refused, a
+  request gets the JSON-RPC error `{ code: -32000, message: 'Biclutch is not running with "Browse with agents" turned on. Open Biclutch and choose Browse with agents.' }`.
+  A 401 gets `{ code: -32000, message: 'Biclutch rejected the connection token.' }`.
+- Messages are handled in order, one at a time. Invalid JSON lines get the JSON-RPC parse
+  error `-32700` with `id: null`.
+
+## Claude Desktop config (`src/main/agent/desktop-config.js`)
+
+```js
+function claudeDesktopConfigPath({ platform, env, homedir })
+// linux:  $XDG_CONFIG_HOME/Claude/claude_desktop_config.json, or ~/.config/Claude/claude_desktop_config.json
+// darwin: ~/Library/Application Support/Claude/claude_desktop_config.json
+// win32:  %APPDATA%\Claude\claude_desktop_config.json
+function desktopStatus({ configPath })                     // { path, exists, installed, entry }
+function installDesktopEntry({ configPath, command, args }) // sets mcpServers.biclutch = { command, args }
+function removeDesktopEntry({ configPath })
+```
+
+- Keep every other key and server untouched.
+- An invalid JSON file is never overwritten: throw "Claude Desktop's config file isn't valid JSON; fix it first."
+- Write a backup (`.bak`) before changing an existing file, and write atomically (tmp file + rename).
+- Create the folder if it is missing.
+
+Main decides `command` and `args`. In a packaged build that is `process.execPath` and
+`['--mcp-stdio']`. In development it is the Electron binary plus `[appPath, '--mcp-stdio']`.
+
+## IPC and UI (written after the agent-mode review lands)
+
+- Chrome: `panel:toggle` (send). There is a toolbar "Assistant" button, and the panel is a
+  380 px right-hand `WebContentsView` that loads `biclutch://panel`.
+- Panel page: `pages:assistant-state` and `pages:assistant-send` (text), `pages:assistant-stop`
+  and `pages:assistant-reset`. Events are pushed on the `assistant:event` channel.
+- Settings, "Assistant" section:
+  - `pages:assistant-settings` (get) and `pages:assistant-save` with `{ provider, baseUrl, model, effort, fallbacks }`
+  - `pages:assistant-set-key` (provider, key) and `pages:assistant-clear-key` (provider)
+  - `pages:assistant-models` and `pages:assistant-test`
+- Settings, "Agents" section: `pages:agents-desktop-status` and `pages:agents-desktop-install`
+  (confirmed by the person in the UI).

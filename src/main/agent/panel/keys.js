@@ -1,0 +1,177 @@
+'use strict';
+
+// API key storage for the built-in assistant (docs/assistant.md). Keys are
+// encrypted with Electron's safeStorage, which is injected so this file has no
+// Electron import and can be tested, and kept as base64 in a JSON file written
+// atomically with mode 0600. Keys never leave the main process: IPC exposes
+// only has() and available(), never a key.
+
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const PROVIDER_ID = /^[a-z0-9-]{1,40}$/;
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const MAX_KEY = 8192;
+const FILE_MODE = 0o600;
+const DIR_MODE = 0o700;
+
+const UNAVAILABLE = 'Secure storage isn\'t available on this computer, so the key can\'t be saved.';
+const READ_FAILED = 'The key file couldn\'t be read.';
+
+function validProvider(provider) {
+  return typeof provider === 'string' && PROVIDER_ID.test(provider);
+}
+
+function checkProvider(provider) {
+  if (!validProvider(provider)) throw new Error('That isn\'t a known assistant provider.');
+}
+
+function encryptionAvailable(safeStorage) {
+  try {
+    return safeStorage.isEncryptionAvailable() === true;
+  } catch {
+    return false;
+  }
+}
+
+class SecretStore {
+  /**
+   * @param {object} opts
+   * @param {string} opts.file  <userData>/assistant-keys.json
+   * @param {object} opts.safeStorage  Electron's safeStorage, or a fake in tests
+   * @param {string} [opts.platform]  process.platform, injectable for tests
+   */
+  constructor({ file, safeStorage, platform = process.platform } = {}) {
+    if (typeof file !== 'string' || !file) throw new TypeError('SecretStore needs a file path');
+    if (!safeStorage || typeof safeStorage.isEncryptionAvailable !== 'function'
+      || typeof safeStorage.encryptString !== 'function' || typeof safeStorage.decryptString !== 'function') {
+      throw new TypeError('SecretStore needs safeStorage');
+    }
+    this.file = file;
+    this._safeStorage = safeStorage;
+    this._platform = platform;
+  }
+
+  /** `{ ok, backend, weak }`; weak when Linux has no keyring and keys are only obfuscated ('basic_text'). */
+  available() {
+    const backend = this._backend();
+    return { ok: encryptionAvailable(this._safeStorage), backend, weak: backend === 'basic_text' };
+  }
+
+  /** Encrypts and saves the key. An empty key clears it. Throws a plain message when it can't be saved. */
+  set(provider, key) {
+    checkProvider(provider);
+    if (key !== undefined && key !== null && typeof key !== 'string') throw new Error('The key must be text.');
+    const value = (key || '').trim();
+    if (!value) {
+      this.clear(provider);
+      return;
+    }
+    if (value.length > MAX_KEY) throw new Error('That key is too long.');
+    if (CONTROL_CHARS.test(value)) throw new Error('That key has characters a key can\'t contain.');
+    if (!encryptionAvailable(this._safeStorage)) throw new Error(UNAVAILABLE);
+    let blob;
+    try {
+      blob = this._safeStorage.encryptString(value);
+    } catch (err) {
+      throw new Error('The key couldn\'t be encrypted.', { cause: err });
+    }
+    if (!(blob instanceof Uint8Array) || blob.length === 0) throw new Error('The key couldn\'t be encrypted.');
+    const data = this._read({ strict: true });
+    data[provider] = Buffer.from(blob).toString('base64');
+    this._write(data);
+  }
+
+  /** The decrypted key, or '' when there is none or it can't be decrypted. */
+  get(provider) {
+    if (!validProvider(provider)) return '';
+    const stored = this._read()[provider];
+    if (!stored) return '';
+    try {
+      const key = this._safeStorage.decryptString(Buffer.from(stored, 'base64'));
+      return typeof key === 'string' ? key : '';
+    } catch {
+      return '';
+    }
+  }
+
+  /** Whether a key is saved. It does not decrypt, so it never triggers a keychain prompt. */
+  has(provider) {
+    return validProvider(provider) && Boolean(this._read()[provider]);
+  }
+
+  /** Removes the key. Throws a plain message when the file can't be read or saved. */
+  clear(provider) {
+    checkProvider(provider);
+    const data = this._read({ strict: true });
+    if (!Object.prototype.hasOwnProperty.call(data, provider)) return;
+    delete data[provider];
+    this._write(data);
+  }
+
+  _backend() {
+    const fn = this._safeStorage.getSelectedStorageBackend;
+    if (typeof fn === 'function') {
+      try {
+        const backend = fn.call(this._safeStorage);
+        if (typeof backend === 'string' && backend) return backend;
+      } catch { /* fall back to the platform's store */ }
+    }
+    if (this._platform === 'darwin') return 'keychain';
+    if (this._platform === 'win32') return 'dpapi';
+    return 'unknown';
+  }
+
+  /**
+   * The saved entries. A missing file, or one that isn't a JSON object, counts
+   * as empty. Any other read failure (no permission, a folder in its place, an
+   * I/O error) counts as empty only for reads; with `strict`, used before a
+   * write, it throws instead, so a write never replaces keys it couldn't see.
+   */
+  _read({ strict = false } = {}) {
+    const data = Object.create(null);
+    let raw;
+    try {
+      raw = fs.readFileSync(this.file, 'utf8');
+    } catch (err) {
+      if (!strict || (err && err.code === 'ENOENT')) return data;
+      throw new Error(READ_FAILED, { cause: err });
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return data;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return data;
+    for (const [provider, value] of Object.entries(parsed)) {
+      if (validProvider(provider) && typeof value === 'string' && BASE64.test(value)) data[provider] = value;
+    }
+    return data;
+  }
+
+  /** Writes a temporary file with mode 0600, then renames it over the real one. */
+  _write(data) {
+    const dir = path.dirname(this.file);
+    const tmp = path.join(dir, `.${path.basename(this.file)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: DIR_MODE });
+      const fd = fs.openSync(tmp, 'wx', FILE_MODE);
+      try {
+        fs.writeFileSync(fd, JSON.stringify(data, null, 1) + '\n');
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, this.file);
+      if (this._platform !== 'win32') fs.chmodSync(this.file, FILE_MODE);
+    } catch (err) {
+      try { fs.unlinkSync(tmp); } catch { /* not created, or already renamed */ }
+      throw new Error('The key file couldn\'t be saved.', { cause: err });
+    }
+  }
+}
+
+module.exports = { SecretStore };
