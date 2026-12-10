@@ -1,0 +1,140 @@
+# Snap Store packaging for Biclutch.
+#
+# Builds Biclutch from source inside the snapcraft build instance (npm ci,
+# then electron-builder's unpacked `dir` output) and ships it on core24 with
+# the `gnome` extension under strict confinement. Nothing compiled on a
+# developer machine goes in. See docs/packaging.md before changing this.
+#
+# Chromium's sandbox: the SUID chrome-sandbox helper cannot work in a snap
+# (snaps cannot ship setuid files), so the renderer sandbox has to be the
+# user-namespace one, which needs `browser-support` with `allow-sandbox:
+# true` (the `browser-sandbox` plug below), as the Chromium and Firefox snaps
+# have. snapd's base declaration denies that attribute, so the Snap Store
+# holds every upload for MANUAL REVIEW until a snap declaration for
+# `biclutch` is granted on the forum (forum.snapcraft.io, "store-requests").
+# Do not upload before that: a revision waiting in review blocks releasing
+# every later revision.
+name: biclutch
+title: Biclutch
+base: core24
+# The version is package.json's, set in the build step below.
+adopt-info: biclutch
+summary: Browse and sign in yourself, then hand tabs to your AI agents
+description: |
+  Biclutch is a desktop web browser for people who work with AI agents. You
+  browse and sign in to sites yourself. When you want help, hand a tab to
+  your agent with one click: it continues in that signed-in tab without ever
+  seeing your passwords or cookies, and you can take the tab back at any
+  moment.
+
+  - Just browse, or browse with agents: you choose on first launch and can
+    change it any time in Settings.
+  - Hand-off: agents can use only the tabs you hand over or the tabs they
+    open themselves, never private windows, and they never type into
+    password or payment fields.
+  - Local MCP connection: in agents mode, an MCP server listens on
+    127.0.0.1 only, protected by a token, for Claude Code, Claude Desktop
+    and other MCP clients. In "just browse" mode nothing listens at all.
+  - Built-in AI assistant, ad and tracker blocking, secure DNS and reader
+    mode.
+
+  To connect Claude Code (with agents mode on and Biclutch running):
+
+    claude mcp add biclutch -- /snap/bin/biclutch --mcp-stdio
+
+  Downloads are saved to your Downloads folder. To save to or open files
+  from USB drives and other media under /media or /mnt, connect:
+
+    sudo snap connect biclutch:removable-media
+
+grade: stable
+confinement: strict
+license: MIT
+icon: build/icons/512x512.png
+
+platforms:
+  amd64:
+  arm64:
+
+plugs:
+  # Chromium's user-namespace renderer sandbox (see the header comment).
+  # Needs a snap declaration from the store before it auto-connects.
+  browser-sandbox:
+    interface: browser-support
+    allow-sandbox: true
+
+apps:
+  biclutch:
+    command: opt/biclutch/biclutch
+    # GTK, GLib, NSS, Wayland and X11 come from the gnome-46-2404 content
+    # snap and Mesa from mesa-2404 (gpu-2404), with the desktop-launch
+    # wrapper that also points ~/Downloads and the other XDG user dirs at the
+    # real home directory.
+    extensions:
+      - gnome
+    # snap/gui/biclutch.desktop is installed as the launcher entry. It
+    # carries the http/https and HTML MIME types, so Biclutch can be chosen
+    # as the default browser in the desktop's settings.
+    plugs:
+      - browser-sandbox
+      - network
+      # The local MCP server listens on 127.0.0.1 in agents mode; WebRTC
+      # also binds local sockets for ICE candidates.
+      - network-bind
+      # Downloads to ~/Downloads, uploads and "open file" from home.
+      - home
+      # Not auto-connected: USB drives and other media under /media, /mnt.
+      - removable-media
+      - audio-playback
+      # Also added by the gnome extension; listed so the set is explicit.
+      - desktop
+      - desktop-legacy
+      - wayland
+      - x11
+      - opengl
+      - gsettings
+
+parts:
+  biclutch:
+    plugin: nil
+    # A clean clone of the committed HEAD, not the working tree, so no
+    # host-built node_modules/ or dist/ (and no uncommitted change) can leak
+    # into the snap. Build from a checkout of the release tag.
+    source: .
+    source-type: git
+    build-snaps:
+      # The same Node major as CI (.github/workflows/build.yml).
+      - node/24/stable
+    override-build: |
+      craftctl set version="$(node -p "require('./package.json').version")"
+
+      npm ci --no-audit --no-fund
+
+      # Only electron-builder's unpacked `dir` output is needed here (no
+      # .deb/AppImage/tar.gz); it is built for the CPU of the build
+      # machine, so each platform builds natively. Configuration comes from
+      # package.json > build, as for `npm run dist`.
+      ./node_modules/.bin/electron-builder --linux --dir --publish never
+
+      # electron-builder names the unpacked directory after the build
+      # architecture: dist/linux-unpacked on amd64, dist/linux-arm64-unpacked
+      # on arm64. There must be exactly one.
+      unpacked=(dist/linux*-unpacked)
+      if [ "${#unpacked[@]}" -ne 1 ] || [ ! -x "${unpacked[0]}/biclutch" ]; then
+        echo "expected exactly one dist/linux*-unpacked/biclutch, got: ${unpacked[*]}" >&2
+        exit 1
+      fi
+
+      install -d "$CRAFT_PART_INSTALL/opt"
+      cp -a "${unpacked[0]}" "$CRAFT_PART_INSTALL/opt/biclutch"
+      # The SUID sandbox helper cannot work in a snap; the user-namespace
+      # sandbox (browser-sandbox plug) is used instead.
+      rm -f "$CRAFT_PART_INSTALL/opt/biclutch/chrome-sandbox"
+
+lint:
+  ignore:
+    # Electron's own Vulkan loader, which it pairs with its bundled
+    # SwiftShader ICD for the software fallback. Hardware drivers still come
+    # from mesa-2404 through the gpu-2404 interface.
+    - gpu:
+        - opt/biclutch/libvulkan.so.1

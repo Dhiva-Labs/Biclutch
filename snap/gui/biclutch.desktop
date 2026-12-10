@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Biclutch
+GenericName=Web Browser
+Comment=Browse and sign in yourself, then hand tabs to your AI agents
+Exec=biclutch %U
+Icon=${SNAP}/meta/gui/icon.png
+Terminal=false
+StartupNotify=true
+StartupWMClass=biclutch
+Categories=Network;WebBrowser;
+Keywords=browser;web;internet;agent;ai;mcp;
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;

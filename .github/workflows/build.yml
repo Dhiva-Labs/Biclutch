@@ -1,0 +1,253 @@
+name: Build
+
+# Builds the Biclutch installers on a runner of each target architecture,
+# runs the unit tests and (on Linux) the in-app smoke suite, and keeps the
+# installers as workflow artifacts. On a v* tag it then drafts a GitHub
+# release with all of them, for a person to review and publish.
+#
+#   * push of a v* tag: build everything, then create a DRAFT release for the
+#     tag. The tag must match package.json's version (v0.1.0 for 0.1.0).
+#   * manual run (Actions > Build > Run workflow): build everything and keep
+#     the artifacts. Run on a tag, it also drafts that tag's release, which
+#     is how to retry a failed release run.
+#
+# The repository is private, so nothing runs on ordinary pushes or pull
+# requests: Actions minutes are spent only on releases and manual runs.
+# No secrets are needed: the release job uses the run's own GITHUB_TOKEN.
+# See docs/packaging.md.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Check the tag matches package.json
+        if: github.ref_type == 'tag'
+        run: |
+          ver=$(node -p "require('./package.json').version")
+          if [ "$GITHUB_REF_NAME" != "v$ver" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match package.json version $ver (expected v$ver)"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Unit tests
+        env:
+          TMPDIR: ${{ github.workspace }}/.tmp
+        run: |
+          mkdir -p "$TMPDIR"
+          npm test
+
+      # Xvfb for a display, and Electron's runtime libraries in case the
+      # runner image lacks them (GTK pulls in the X11 and accessibility ones).
+      - name: Install Xvfb and Electron's libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth \
+            libgtk-3-0t64 libnss3 libgbm1 libasound2t64
+
+      # The smoke suite runs inside the app (scripts/smoke-run.js) and exits
+      # non-zero if any check fails. Xvfb has no GPU, so render in software.
+      # --no-sandbox because npm's chrome-sandbox is not SUID root and Ubuntu
+      # 24.04 restricts unprivileged user namespaces through AppArmor, so
+      # Chromium's sandbox cannot start. The stdio bridge the smoke suite
+      # starts as a second Electron process gets --no-sandbox too, from the
+      # app's own stdio command (src/main/main.js stdioCommand), and the suite
+      # checks it does. The runner is left as stock Ubuntu 24.04 on purpose.
+      - name: In-app smoke run
+        timeout-minutes: 10
+        env:
+          TMPDIR: ${{ github.workspace }}/.tmp
+          BICLUTCH_SMOKE_OUT: ${{ github.workspace }}/smoke-out
+        run: |
+          mkdir -p "$TMPDIR"
+          xvfb-run -a --server-args='-screen 0 1280x800x24' \
+            npx electron . --no-sandbox --disable-gpu --smoke --profile-dir="$RUNNER_TEMP/profile"
+
+      - name: Upload smoke screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-linux-${{ matrix.arch }}
+          path: smoke-out/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Build packages
+        run: npm run dist
+
+      # Every native binary in every package must be for this runner's CPU,
+      # so an arm64 package can never ship an x64 Electron by mistake.
+      - name: Check the packages are ${{ matrix.arch }}
+        run: |
+          arch=${{ matrix.arch }}
+          case "$arch" in
+            x64)   deb_arch=amd64; appimage_arch=x86_64 ;;
+            arm64) deb_arch=arm64; appimage_arch=arm64 ;;
+          esac
+          ver=$(node -p "require('./package.json').version")
+          deb="dist/biclutch-$ver-$deb_arch.deb"
+          appimage="dist/biclutch-$ver-$appimage_arch.AppImage"
+          tarball="dist/biclutch-$ver-$arch.tar.gz"
+          for f in "$deb" "$appimage" "$tarball"; do
+            test -f "$f" || { echo "::error::missing $f"; ls -l dist; exit 1; }
+          done
+          ls -l "$deb" "$appimage" "$tarball"
+          unpacked=(dist/linux*-unpacked)
+          test "${#unpacked[@]}" -eq 1
+          node scripts/verify-arch.js "$arch" "${unpacked[0]}/biclutch" "${unpacked[0]}"
+          test "$(dpkg-deb -f "$deb" Architecture)" = "$deb_arch"
+          check="$RUNNER_TEMP/check"
+          mkdir -p "$check/deb" "$check/tar"
+          dpkg-deb -x "$deb" "$check/deb"
+          node scripts/verify-arch.js "$arch" "$check/deb"
+          tar -xzf "$tarball" -C "$check/tar"
+          node scripts/verify-arch.js "$arch" "$check/tar"
+          rm -rf "$check"
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: biclutch-linux-${{ matrix.arch }}
+          path: |
+            dist/biclutch-*.deb
+            dist/biclutch-*.AppImage
+            dist/biclutch-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The runner's Git checks files out with CRLF line endings by default
+      # (core.autocrlf=true), and some tests compare text read from the
+      # checkout byte for byte (test/panel-loop.test.js and docs/assistant.md),
+      # so keep the repository's LF endings.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Check the tag matches package.json
+        if: github.ref_type == 'tag'
+        run: |
+          ver=$(node -p "require('./package.json').version")
+          if [ "$GITHUB_REF_NAME" != "v$ver" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match package.json version $ver (expected v$ver)"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Unit tests
+        run: npm test
+
+      # Unsigned: there is no code-signing certificate yet, so Windows
+      # SmartScreen warns on first run.
+      - name: Build installer
+        run: npm run dist
+
+      - name: Check the installer and app are x64
+        run: |
+          ver=$(node -p "require('./package.json').version")
+          installer="dist/biclutch-$ver-x64.exe"
+          test -f "$installer" || { echo "::error::missing $installer"; ls -l dist; exit 1; }
+          ls -l "$installer"
+          # The installer unpacks this directory, so this is what ships.
+          # electron-builder adds the same 32-bit x86 elevation helper on
+          # every architecture; everything else must be x64.
+          exes=(dist/win-unpacked/*.exe)
+          test "${#exes[@]}" -eq 1
+          node scripts/verify-arch.js x64 --allow=resources/elevate.exe "${exes[0]}" dist/win-unpacked
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: biclutch-windows-x64
+          path: dist/biclutch-*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  # The only job that can write to the repository. It creates the release as
+  # a draft: nothing is public until a person reviews it and clicks Publish.
+  release:
+    name: Draft GitHub release
+    needs: [linux, windows]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: biclutch-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd release-assets
+          sha256sum biclutch-* > SHA256SUMS
+          ls -l
+          cat SHA256SUMS
+          if state=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
+            # A rerun: refresh the files of a draft, never touch a published release.
+            if [ "$state" != true ]; then
+              echo "::error::release $TAG is already published; not replacing its files"
+              exit 1
+            fi
+            gh release upload "$TAG" ./* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" ./* --repo "$GITHUB_REPOSITORY" \
+              --draft --verify-tag --generate-notes --title "Biclutch ${TAG#v}"
+          fi
