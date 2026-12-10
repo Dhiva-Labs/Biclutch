@@ -110,6 +110,14 @@ parts:
 
       npm ci --no-audit --no-fund
 
+      # The Obscura engine for background mode, as in CI: the pinned release
+      # build for this machine's CPU, refused unless it matches the SHA-256
+      # pinned in scripts/fetch-obscura.js. It lands in build/obscura/ (not
+      # in the git clone: it is ignored), and electron-builder copies it into
+      # resources/obscura/. NODE_USE_ENV_PROXY makes Node's fetch use the
+      # build proxy where there is one (remote builds), as npm does.
+      NODE_USE_ENV_PROXY=1 node scripts/fetch-obscura.js
+
       # Only electron-builder's unpacked `dir` output is needed here (no
       # .deb/AppImage/tar.gz); it is built for the CPU of the build
       # machine, so each platform builds natively. Configuration comes from
@@ -122,6 +130,16 @@ parts:
       unpacked=(dist/linux*-unpacked)
       if [ "${#unpacked[@]}" -ne 1 ] || [ ! -x "${unpacked[0]}/biclutch" ]; then
         echo "expected exactly one dist/linux*-unpacked/biclutch, got: ${unpacked[*]}" >&2
+        exit 1
+      fi
+      if [ ! -x "${unpacked[0]}/resources/obscura/obscura" ]; then
+        echo "the Obscura engine is missing from ${unpacked[0]}/resources/obscura" >&2
+        exit 1
+      fi
+      # The notices and license texts for what is compiled into the engine
+      # (package.json > build > extraResources).
+      if [ ! -f "${unpacked[0]}/resources/THIRD_PARTY_NOTICES.md" ]; then
+        echo "THIRD_PARTY_NOTICES.md is missing from ${unpacked[0]}/resources" >&2
         exit 1
       fi
 

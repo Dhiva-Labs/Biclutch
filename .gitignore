@@ -4,3 +4,4 @@ dist/
 .tmp/
 smoke-out/
 .tmp/
+build/obscura/

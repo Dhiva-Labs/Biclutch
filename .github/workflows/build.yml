@@ -106,11 +106,24 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      # The Obscura engine for background mode (scripts/fetch-obscura.js): the
+      # pinned release build for this runner's CPU, refused unless it matches
+      # the SHA-256 pinned in the script. electron-builder copies it into the
+      # packages as resources/obscura/. The token only raises the GitHub API
+      # rate limit of the release lookup.
+      - name: Fetch the Obscura engine
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: npm run build:obscura
+
       - name: Build packages
         run: npm run dist
 
-      # Every native binary in every package must be for this runner's CPU,
-      # so an arm64 package can never ship an x64 Electron by mistake.
+      # Every native binary in the unpacked app, the .deb and the .tar.gz must
+      # be for this runner's CPU, so an arm64 package can never ship an x64
+      # Electron by mistake, and each of them must carry an executable Obscura
+      # engine and THIRD_PARTY_NOTICES.md. The AppImage is built from the same
+      # unpacked app and is not opened here.
       - name: Check the packages are ${{ matrix.arch }}
         run: |
           arch=${{ matrix.arch }}
@@ -126,16 +139,28 @@ jobs:
             test -f "$f" || { echo "::error::missing $f"; ls -l dist; exit 1; }
           done
           ls -l "$deb" "$appimage" "$tarball"
+          engine=resources/obscura/obscura
+          notices=resources/THIRD_PARTY_NOTICES.md
+          has_engine() {
+            local hits
+            hits=$(find "$1" -path "*/$engine" -type f -perm -u=x | wc -l)
+            test "$hits" -eq 1 || { echo "::error::$1 does not have exactly one executable $engine"; exit 1; }
+            hits=$(find "$1" -path "*/$notices" -type f | wc -l)
+            test "$hits" -eq 1 || { echo "::error::$1 does not have exactly one $notices"; exit 1; }
+          }
           unpacked=(dist/linux*-unpacked)
           test "${#unpacked[@]}" -eq 1
-          node scripts/verify-arch.js "$arch" "${unpacked[0]}/biclutch" "${unpacked[0]}"
+          node scripts/verify-arch.js "$arch" --require="$engine" "${unpacked[0]}/biclutch" "${unpacked[0]}"
+          has_engine "${unpacked[0]}"
           test "$(dpkg-deb -f "$deb" Architecture)" = "$deb_arch"
           check="$RUNNER_TEMP/check"
           mkdir -p "$check/deb" "$check/tar"
           dpkg-deb -x "$deb" "$check/deb"
-          node scripts/verify-arch.js "$arch" "$check/deb"
+          node scripts/verify-arch.js "$arch" --require="$engine" "$check/deb"
+          has_engine "$check/deb"
           tar -xzf "$tarball" -C "$check/tar"
-          node scripts/verify-arch.js "$arch" "$check/tar"
+          node scripts/verify-arch.js "$arch" --require="$engine" "$check/tar"
+          has_engine "$check/tar"
           rm -rf "$check"
 
       - name: Upload packages
@@ -188,6 +213,13 @@ jobs:
       - name: Unit tests
         run: npm test
 
+      # The pinned Obscura release build for Windows x64, with the Visual C++
+      # runtime DLLs obscura.exe links against (see the Linux job).
+      - name: Fetch the Obscura engine
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: npm run build:obscura
+
       # Unsigned: there is no code-signing certificate yet, so Windows
       # SmartScreen warns on first run.
       - name: Build installer
@@ -201,10 +233,17 @@ jobs:
           ls -l "$installer"
           # The installer unpacks this directory, so this is what ships.
           # electron-builder adds the same 32-bit x86 elevation helper on
-          # every architecture; everything else must be x64.
+          # every architecture; everything else must be x64, and the Obscura
+          # engine, its runtime DLLs and THIRD_PARTY_NOTICES.md must be there.
           exes=(dist/win-unpacked/*.exe)
           test "${#exes[@]}" -eq 1
-          node scripts/verify-arch.js x64 --allow=resources/elevate.exe "${exes[0]}" dist/win-unpacked
+          node scripts/verify-arch.js x64 --allow=resources/elevate.exe \
+            --require=resources/obscura/obscura.exe \
+            --require=resources/obscura/vcruntime140.dll \
+            --require=resources/obscura/vcruntime140_1.dll \
+            "${exes[0]}" dist/win-unpacked
+          test -f dist/win-unpacked/resources/THIRD_PARTY_NOTICES.md \
+            || { echo "::error::dist/win-unpacked lacks resources/THIRD_PARTY_NOTICES.md"; exit 1; }
 
       - name: Upload installer
         uses: actions/upload-artifact@v7

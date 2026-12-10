@@ -13,6 +13,7 @@
     "test": "node --test",
     "build:engine": "node scripts/build-adblock.js",
     "build:icons": "node scripts/gen-icons.js",
+    "build:obscura": "node scripts/fetch-obscura.js",
     "dist": "node scripts/dist.js"
   },
   "build": {
@@ -31,6 +32,23 @@
       "build/adblock-engine.bin",
       "build/icon.png",
       "build/icons/**"
+    ],
+    "extraResources": [
+      {
+        "from": "build/obscura",
+        "to": "obscura",
+        "filter": [
+          "obscura",
+          "obscura.exe",
+          "vcruntime140.dll",
+          "vcruntime140_1.dll",
+          "LICENSE"
+        ]
+      },
+      {
+        "from": "THIRD_PARTY_NOTICES.md",
+        "to": "THIRD_PARTY_NOTICES.md"
+      }
     ],
     "linux": {
       "target": [

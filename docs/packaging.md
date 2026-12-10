@@ -20,8 +20,13 @@ You need Node 24 (the version CI uses) and the dependencies:
 ```bash
 npm ci
 npm test
+npm run build:obscura
 npm run dist
 ```
+
+`npm run build:obscura` puts the Obscura engine for background mode in
+`build/obscura/` (see [Background engine (Obscura)](#background-engine-obscura));
+skip it to build without the engine.
 
 `npm run dist` (`scripts/dist.js`) builds for the machine it runs on, into
 `dist/`: .deb, AppImage and .tar.gz on Linux, the NSIS installer on Windows.
@@ -64,7 +69,10 @@ confinement. The part's source is a git clone of the **committed** HEAD, so
 uncommitted changes and the host's `node_modules/` and `dist/` never get in:
 check out the release tag first. The snap's version is read from
 `package.json`. Each architecture builds on a machine of that architecture
-(or with `snapcraft remote-build`).
+(or with `snapcraft remote-build`). The build step also runs
+`scripts/fetch-obscura.js`, so the snap carries the same pinned Obscura engine
+as the other packages; the build instance needs network access to GitHub for
+it, as it does for `npm ci`.
 
 To try a local build:
 
@@ -83,6 +91,191 @@ declaration exists, see below), test with `--devmode` instead of
 
 `snapcraft clean` resets a build after editing parts.
 
+## Background engine (Obscura)
+
+Background mode (`src/main/agent/background/`) runs pages in
+[Obscura](https://github.com/h4ckf0r0day/obscura), a headless browser engine
+(Apache-2.0), started as `obscura serve` on 127.0.0.1. The app looks for it at
+`<resources>/obscura/obscura` (`obscura.exe` on Windows), or wherever
+`BICLUTCH_OBSCURA_BIN` points.
+
+### What is bundled
+
+`scripts/fetch-obscura.js` (`npm run build:obscura`) puts the engine in
+`build/obscura/` (ignored by git), and `package.json` > `build` >
+`extraResources` copies it into every package as `resources/obscura/`. It
+takes Obscura's pinned release, currently **v0.2.9**, render-enabled build
+(the archive without a suffix: not `-stealth`, `-no-render` or
+`-webgl-preview`):
+
+| Target | Release archive | Files shipped in `resources/obscura/` |
+|---|---|---|
+| Linux x64 (.deb, AppImage, .tar.gz, snap) | `obscura-x86_64-linux.tar.gz` | `obscura`, `LICENSE` |
+| Linux arm64 (.deb, AppImage, .tar.gz, snap) | `obscura-aarch64-linux.tar.gz` | `obscura`, `LICENSE` |
+| Windows x64 (NSIS) | `obscura-x86_64-windows.zip` | `obscura.exe`, `vcruntime140.dll`, `vcruntime140_1.dll`, `LICENSE` |
+
+- Only the `obscura` executable is taken. The archive's `obscura-worker` is
+  the helper for `obscura scrape`, which background mode does not use.
+- On Windows, `obscura.exe` links against the Visual C++ runtime
+  (`VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`), so the two DLLs from the same
+  archive ship next to it; machines without the Visual C++ Redistributable
+  could not start it otherwise. The Universal CRT it also uses is part of
+  Windows 10 and later.
+- `LICENSE` is Obscura's Apache License 2.0 text from the same tag (Obscura
+  has no NOTICE file). The components compiled into the engine (V8 with ICU,
+  the Liberation, DejaVu and Noto Color Emoji fonts, MPL-2.0 and IJG-licensed
+  Rust crates, and others) carry their own licenses, several of which require
+  their notices or license text to go along with the executable.
+  `THIRD_PARTY_NOTICES.md` lists them and holds those notices and texts, and
+  `package.json` > `build` > `extraResources` copies it into every package as
+  `resources/THIRD_PARTY_NOTICES.md`.
+- electron-builder keeps the executable bit when it copies the file (it
+  copies the source's mode), so `obscura` is mode 0755 in the unpacked app,
+  and therefore in the .deb, AppImage, .tar.gz and snap built from it. NSIS
+  has no such bit. CI checks that the unpacked Linux app, the .deb and the
+  .tar.gz each have an executable `resources/obscura/obscura` for the right
+  CPU and `resources/THIRD_PARTY_NOTICES.md` (the AppImage is built from the
+  same unpacked app and is not opened), and that the Windows app has
+  `obscura.exe`, both DLLs and the notices file.
+
+The script refuses the download unless all of these agree with the SHA-256
+values pinned in it: the archive itself, the release's `SHA256SUMS` file,
+the asset digest the GitHub API reports (when the API answers; it is only a
+cross-check), and every file taken out of the archive. Nothing downloaded is
+ever run. `GITHUB_TOKEN`, when set, is sent to `api.github.com` only, to raise
+the API rate limit; CI sets it to the run's own token.
+
+```bash
+npm run build:obscura                         # this machine's platform and CPU
+node scripts/fetch-obscura.js --check         # verify build/obscura against the pins
+node scripts/fetch-obscura.js --force         # download again even if it matches
+node scripts/fetch-obscura.js --platform win32 --arch x64   # another target
+```
+
+A run that finds `build/obscura/` already matching the pins does nothing.
+
+### Size
+
+Measured for v0.2.9 (the engine is a single executable; on Linux it needs
+only glibc 2.35 or later, libm and libgcc_s):
+
+| Target | On disk | gzip -6 | xz -6 |
+|---|---|---|---|
+| Linux x64 `obscura` | 81.5 MB | 37.3 MB | 28.9 MB |
+| Linux arm64 `obscura` | 78.8 MB | 36.1 MB | 27.1 MB |
+| Windows x64 `obscura.exe` (+ 0.2 MB of DLLs) | 80.2 MB | 36.7 MB | 28.7 MB |
+
+So each installer grows by roughly 30 to 37 MB, depending on its compression,
+and the installed app by about 80 MB. A local `cargo build --release` is not
+stripped and is larger (124.6 MB measured for an x86-64 build), so prefer the
+pinned release for packages.
+
+### Platforms without a prebuilt, and local builds
+
+Obscura publishes no Windows arm64 build, and the macOS builds are not pinned
+here (Biclutch ships no macOS packages). For those, or to package an engine
+built from source, build Obscura with rendering on a machine of the target
+platform and CPU (see `docs/Build-from-source.md` in Obscura's repository) and
+copy it in:
+
+```bash
+cargo build --release -p obscura-cli --bins --features render   # in the Obscura checkout
+node scripts/fetch-obscura.js --from ../obscura/target/release/obscura
+```
+
+`--from` (a file, or a folder holding `obscura`/`obscura.exe`) needs no pinned
+hash: it checks the executable is for the target platform and CPU, copies it
+with mode 0755, prints its SHA-256 and whether it is the pinned release
+binary, and copies Obscura's `LICENSE` from the checkout (and, on Windows,
+`vcruntime140*.dll` from next to the executable, when they are there).
+`--check` reports a local build as not matching the pins.
+
+### Updating the pinned version
+
+1. Find the new release and its assets:
+
+   ```bash
+   gh api repos/h4ckf0r0day/obscura/releases --jq '.[0:5][] | [.tag_name, .published_at, ([.assets[].name] | join(" "))] | @tsv'
+   ```
+
+   It must have the render-enabled archives for all three targets, named as
+   in the table above. Read its release notes for changes to `obscura serve`,
+   `OBSCURA_CDP_TOKEN` or `OBSCURA_TIMEZONE`, which background mode relies on.
+
+2. Print the new pins:
+
+   ```bash
+   node scripts/fetch-obscura.js --pin v0.3.0
+   ```
+
+   This downloads the three archives into `.tmp/obscura-pin-v0.3.0/` (about
+   215 MB), checks each against the release's `SHA256SUMS` and the API's
+   digest, hashes the files taken out of them and Obscura's `LICENSE` at that
+   tag, and prints `VERSION`, `TARGETS` and `LICENSE` blocks. It runs nothing
+   and changes no file.
+
+3. Paste them over the constants at the top of `scripts/fetch-obscura.js`
+   (keep the archive names in `TARGETS` the ones from the table), delete
+   `.tmp/obscura-pin-*`, then:
+
+   ```bash
+   npm run build:obscura -- --force
+   node scripts/fetch-obscura.js --check
+   node --test test/fetch-obscura.test.js
+   ```
+
+4. Try background mode with the new engine, update the version, sizes and
+   components here and in `THIRD_PARTY_NOTICES.md` (its component table and
+   its notices and license texts, checked against the new tag's `Cargo.lock`
+   and the fonts it embeds), and commit.
+
+### Building without it
+
+Skip `npm run build:obscura` (or delete `build/obscura/`). electron-builder
+then prints a "file source doesn't exist" warning for `build/obscura` and
+builds the packages without the engine, and background mode reports
+"Background mode needs the Obscura engine, which is not installed." until
+`BICLUTCH_OBSCURA_BIN` points at one. Everything else works as before. CI
+always bundles it, and fails if the unpacked app, .deb, .tar.gz or Windows
+app lacks it.
+
+### Licensing to review before a public release
+
+- Obscura compiles Peter Lowe's ad and tracking server list (pgl.yoyo.org)
+  into every build, for the tracker blocklist it applies with `--stealth`
+  (background mode does not pass it); no build option leaves the list out.
+  `scripts/build-adblock.js` leaves the same list out of Biclutch's own ad
+  blocker because its redistribution terms are unclear, so check those terms
+  (or ask Obscura upstream) before publishing installers that include the
+  engine.
+- The Visual C++ runtime DLLs are Microsoft's, redistributable with an
+  application under the Visual Studio license terms; they come unchanged from
+  Obscura's Windows release.
+- The engine contains three MPL-2.0 Rust crates (`selectors`, `cssparser`,
+  `dtoa-short`). MPL-2.0 lets the executable ship under other terms, but
+  recipients must be told where to get the source of those files.
+  `THIRD_PARTY_NOTICES.md` points at the exact crates.io versions; keep that
+  pointer right when the pin changes.
+- The engine contains `jpeg-encoder`, whose IJG-derived code requires the
+  documentation of an executable-only distribution to state that "this
+  software is based in part on the work of the Independent JPEG Group".
+  `THIRD_PARTY_NOTICES.md`, shipped as `resources/THIRD_PARTY_NOTICES.md`,
+  carries that sentence; check it is still there before each release.
+- The Liberation Fonts 1.07 compiled into the engine are GPL-2.0 (with the
+  font exception). The packages carry the GPL text and point at the fonts'
+  upstream source, but GPL-2.0 section 3 asks a distributor of object code
+  to ship the source with it or give a written offer. Decide whether to
+  attach the Liberation 1.07 sources to each release, or ask Obscura upstream
+  to switch to the OFL-licensed Liberation 2.x.
+- Not reproduced yet: the notices of the several hundred permissive Rust
+  crates compiled into the engine (MIT, BSD and similar licenses ask for
+  their copyright and license text to accompany binaries), and of the
+  libraries V8 links in besides ICU (see `third_party/` in the `v8` crate:
+  abseil-cpp, libc++ and others). Generate a complete list from Obscura's
+  `Cargo.lock` at the pinned tag (for example with `cargo about`) and from
+  the `v8` crate's `third_party/` licenses, and add it to
+  `THIRD_PARTY_NOTICES.md` before a public release.
+
 ## CI
 
 `.github/workflows/build.yml` ("Build") runs only when:
@@ -98,9 +291,9 @@ Jobs:
 
 | Job | Runner | Steps |
 |---|---|---|
-| Linux x64 | `ubuntu-24.04` | `npm ci`, `npm test`, the in-app smoke run under Xvfb, `npm run dist`, check every native binary is x64, upload the packages |
+| Linux x64 | `ubuntu-24.04` | `npm ci`, `npm test`, the in-app smoke run under Xvfb, `npm run build:obscura`, `npm run dist`, check every native binary is x64 and the unpacked app, .deb and .tar.gz each have an executable Obscura and `THIRD_PARTY_NOTICES.md`, upload the packages |
 | Linux arm64 | `ubuntu-24.04-arm` | the same, for arm64 |
-| Windows x64 | `windows-latest` | `core.autocrlf false` (LF checkout), `npm ci`, `npm test`, `npm run dist`, check the app is x64, upload the installer |
+| Windows x64 | `windows-latest` | `core.autocrlf false` (LF checkout), `npm ci`, `npm test`, `npm run build:obscura`, `npm run dist`, check the app is x64 and has Obscura and `THIRD_PARTY_NOTICES.md`, upload the installer |
 | Draft GitHub release | `ubuntu-24.04` | tags only: collects all packages, adds `SHA256SUMS` and creates a **draft** release |
 
 Details:
