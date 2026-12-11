@@ -39,6 +39,12 @@ function commentsMessage(label) {
   return `${label}'s config file couldn't be changed without losing its comments; add Biclutch to it by hand.`;
 }
 
+function brokenLinkMessage(label, folder) {
+  return folder
+    ? `${label}'s config folder is a link to a folder that doesn't exist; fix or remove the link first.`
+    : `${label}'s config file is a link to a file that doesn't exist; fix or remove the link first.`;
+}
+
 const INVALID_JSON = invalidJsonMessage(DESKTOP_LABEL);
 const SERVERS_NOT_OBJECT = notObjectMessage(DESKTOP_LABEL, CONTAINER);
 
@@ -57,18 +63,85 @@ function envValue(env, name) {
   return key !== undefined && typeof env[key] === 'string' ? env[key] : '';
 }
 
-function claudeDesktopConfigPath({ platform = process.platform, env = process.env, homedir } = {}) {
+// The Microsoft Store (MSIX) build of Claude Desktop runs as the package
+// Claude_<publisher id>. Files it creates under %APPDATA% are kept in the
+// package's own folder instead, and it reads that copy first.
+const MSIX_PACKAGE = /^Claude_[A-Za-z0-9]+$/;
+
+function isFileAt(fsApi, file) {
+  try {
+    return fsApi.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isDirAt(fsApi, dir) {
+  try {
+    return fsApi.statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** %LOCALAPPDATA%\Packages\Claude_* folders, sorted; [] when there are none. */
+function claudePackageDirs(localAppData, fsApi = fs) {
+  if (!localAppData) return [];
+  const packages = path.win32.join(localAppData, 'Packages');
+  let names;
+  try {
+    names = fsApi.readdirSync(packages);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((n) => typeof n === 'string' && MSIX_PACKAGE.test(n))
+    .sort()
+    .map((n) => path.win32.join(packages, n))
+    .filter((dir) => isDirAt(fsApi, dir));
+}
+
+/** Windows' local application data folder, or '' when it can't be told. */
+function localAppDataOf(vars, home) {
+  const local = envValue(vars, 'LOCALAPPDATA');
+  if (local && path.win32.isAbsolute(local)) return local;
+  try {
+    return path.win32.join(home(), 'AppData', 'Local');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * On Windows, the file Claude Desktop reads: the Store build's own copy when
+ * it has one, else the usual %APPDATA% file when that exists, else a new file
+ * in the Store build's folder when that build has run, else the usual file.
+ */
+function windowsConfigPath(vars, home, fsApi) {
+  const appData = envValue(vars, 'APPDATA');
+  const base = appData && path.win32.isAbsolute(appData) ? appData : path.win32.join(home(), 'AppData', 'Roaming');
+  const roaming = path.win32.join(base, 'Claude', FILE_NAME);
+  const inPackages = claudePackageDirs(localAppDataOf(vars, home), fsApi)
+    .map((dir) => path.win32.join(dir, 'LocalCache', 'Roaming', 'Claude'));
+  const packaged = inPackages.map((dir) => path.win32.join(dir, FILE_NAME)).find((file) => isFileAt(fsApi, file));
+  if (packaged) return packaged;
+  if (isFileAt(fsApi, roaming)) return roaming;
+  const folder = inPackages.find((dir) => isDirAt(fsApi, dir));
+  return folder ? path.win32.join(folder, FILE_NAME) : roaming;
+}
+
+/**
+ * Claude Desktop's config file. `fs` (statSync, readdirSync) is only used on
+ * Windows, to find the Microsoft Store build's folder; tests pass a fake.
+ */
+function claudeDesktopConfigPath({ platform = process.platform, env = process.env, homedir, fs: fsApi = fs } = {}) {
   const vars = env || {};
   const home = () => {
     const dir = typeof homedir === 'function' ? homedir() : (homedir === undefined ? os.homedir() : homedir);
     if (typeof dir !== 'string' || !dir) throw new Error('Could not find the home folder.');
     return dir;
   };
-  if (platform === 'win32') {
-    const appData = envValue(vars, 'APPDATA');
-    const base = appData && path.win32.isAbsolute(appData) ? appData : path.win32.join(home(), 'AppData', 'Roaming');
-    return path.win32.join(base, 'Claude', FILE_NAME);
-  }
+  if (platform === 'win32') return windowsConfigPath(vars, home, fsApi || fs);
   if (platform === 'darwin') {
     return path.posix.join(home(), 'Library', 'Application Support', 'Claude', FILE_NAME);
   }
@@ -154,13 +227,42 @@ function parseConfig(text, opts) {
   return data;
 }
 
+/** True when `p` is a symbolic link that leads nowhere (its target is missing, or it loops). */
+function isBrokenLink(p) {
+  try {
+    if (!fs.lstatSync(p).isSymbolicLink()) return false;
+  } catch {
+    return false;
+  }
+  try {
+    fs.statSync(p);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * For a config file that can't be found: throws a plain message when the
+ * file or its folder is a link that leads nowhere. Writing a new file there
+ * would replace the person's link (to a dotfiles folder, say) with a plain
+ * file, or fail with a raw error.
+ */
+function refuseBrokenLink(file, label) {
+  if (isBrokenLink(file)) throw new Error(brokenLinkMessage(label, false));
+  if (isBrokenLink(path.dirname(file))) throw new Error(brokenLinkMessage(label, true));
+}
+
 /** -> { exists, raw (Buffer), text, data }. Read errors other than ENOENT throw. */
 function readConfig(configPath, opts) {
   let raw;
   try {
     raw = fs.readFileSync(configPath);
   } catch (err) {
-    if (err.code === 'ENOENT') return { exists: false, raw: null, text: '', data: {} };
+    if (err.code === 'ENOENT') {
+      refuseBrokenLink(configPath, optionsOf(opts).label);
+      return { exists: false, raw: null, text: '', data: {} };
+    }
     throw err;
   }
   const text = raw.toString('utf8');
@@ -203,8 +305,25 @@ function jsonEntryStatus({ configPath, ...rest } = {}) {
   return status;
 }
 
-function desktopStatus({ configPath } = {}) {
-  return jsonEntryStatus({ configPath });
+/** Whether a config entry runs exactly `command` with `args`. */
+function entryRuns(entry, command, args) {
+  if (!isPlainObject(entry) || entry.command !== command) return false;
+  const have = Array.isArray(entry.args) ? entry.args : [];
+  return util.isDeepStrictEqual(have, Array.isArray(args) ? args : []);
+}
+
+/**
+ * jsonEntryStatus() for Claude Desktop. Given this install's `command` (and
+ * `args`), it also says whether an existing entry runs something else
+ * (another copy of Biclutch, or a path left from an old install): `stale`
+ * is true then, and installing again updates the entry.
+ */
+function desktopStatus({ configPath, command, args } = {}) {
+  const status = jsonEntryStatus({ configPath });
+  if (typeof command === 'string' && command) {
+    status.stale = status.installed && !entryRuns(status.entry, command, args);
+  }
+  return status;
 }
 
 /** Writes through a tmp file in the same folder and renames it into place. */
@@ -712,6 +831,8 @@ module.exports = {
   INVALID_JSON,
   SERVERS_NOT_OBJECT,
   // Shared with clients.js.
+  claudePackageDirs,
+  refuseBrokenLink,
   jsonEntryStatus,
   setJsonEntry,
   removeJsonEntry,

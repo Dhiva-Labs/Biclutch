@@ -4,7 +4,7 @@
   "display_name": "Biclutch",
   "version": "0.1.0",
   "description": "Let Claude work in the Biclutch browser tabs you hand over, signed in as you, without your passwords.",
-  "long_description": "Biclutch is a desktop browser where you browse and sign in yourself, then hand tabs to AI agents. This extension connects Claude Desktop to the Biclutch running on your computer.\n\n**Requirements:** Biclutch installed and running in **Browse with agents** mode (the Browse | Agents switch in the toolbar, or Ctrl+Shift+M, Cmd+Shift+M on macOS).\n\n- Claude sees only the tabs you hand over (the two-rings button in the toolbar, \"Hand this tab to your agent\") and the tabs it opens itself.\n- A click or key press that would buy, pay, send, post, delete or agree to something asks you in Biclutch first, unless you turned off **Ask before risky actions** in Biclutch's Settings > Agents.\n- Claude never types into password, one-time-code or payment card fields, and their values are hidden from it.\n- The extension talks only to Biclutch on 127.0.0.1. It reads Biclutch's connection details from Biclutch's own settings each time, so no token is stored in Claude Desktop.",
+  "long_description": "Biclutch is a desktop browser where you browse and sign in yourself, then hand tabs to AI agents. This extension connects Claude Desktop to the Biclutch running on your computer.\n\n**Requirements:** Biclutch installed and running in **Browse with agents** mode (the Browse | Agents switch in the toolbar, or Ctrl+Shift+M, Cmd+Shift+M on macOS).\n\n- Claude sees only the tabs you hand over (the two-rings button in the toolbar, \"Hand this tab to your agent\") and the tabs it opens itself.\n- A click or key press that would buy, pay, send, post, delete or agree to something asks you in Biclutch first, unless you turned off **Ask before risky actions** in Biclutch's Settings > Agents. Uploading a file always asks you.\n- Claude never types into password, one-time-code or payment card fields, and their values are hidden from it.\n- The extension talks only to Biclutch on 127.0.0.1. It reads Biclutch's connection details from Biclutch's own settings each time, so no token is stored in Claude Desktop.",
   "author": {
     "name": "Dhiva Labs"
   },
@@ -77,6 +77,42 @@
     {
       "name": "release_tab",
       "description": "Give a tab back to you when Claude is done with it."
+    },
+    {
+      "name": "fill_form",
+      "description": "Fill several form fields at once; it never submits, and password and payment fields are refused."
+    },
+    {
+      "name": "upload_file",
+      "description": "Give files from your computer to a file input on the page; always asks you first."
+    },
+    {
+      "name": "click_at",
+      "description": "Click a point in a screenshot; clicks that buy, pay, send, post, delete or agree ask you first."
+    },
+    {
+      "name": "hover",
+      "description": "Move the mouse over an element or a point, to open menus and tooltips."
+    },
+    {
+      "name": "drag",
+      "description": "Drag from one place to another; drops that delete, send or buy ask you first."
+    },
+    {
+      "name": "find",
+      "description": "Find visible elements that contain some text, and get their refs."
+    },
+    {
+      "name": "handle_dialog",
+      "description": "Answer the page's alert, confirm or prompt; confirms that delete, send, buy or agree ask you first."
+    },
+    {
+      "name": "list_downloads",
+      "description": "List the files downloaded from tabs Claude may use; each download asked you first."
+    },
+    {
+      "name": "bring_to_front",
+      "description": "Show a tab to you, or move a background tab into a visible tab."
     }
   ],
   "keywords": [

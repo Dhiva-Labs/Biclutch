@@ -42,6 +42,15 @@ const SHOP_PAGE = `<!doctype html><meta charset="utf-8"><title>Shop</title>
 <button id="search" onclick="document.getElementById('out').textContent = 'Searched'">Search</button>
 <div id="out"></div>`;
 
+// Every agent tool, in the order createTools (src/main/agent/tools.js) defines
+// them and tools/list returns them. smoke-assistant.js checks the stdio
+// bridge against the same list.
+const TOOL_NAMES = [
+  'list_tabs', 'open_tab', 'navigate', 'snapshot', 'click', 'type', 'press_key', 'select_option',
+  'scroll', 'read_page', 'wait_for', 'screenshot', 'release_tab', 'fill_form', 'upload_file',
+  'click_at', 'hover', 'drag', 'find', 'handle_dialog', 'list_downloads', 'bring_to_front',
+];
+
 function freePort() {
   return new Promise((resolve, reject) => {
     const s = net.createServer();
@@ -134,9 +143,8 @@ module.exports = async function agentSmoke(ctx, { t, w, settle, waitLoad, shot }
     if (init.serverInfo.name !== 'biclutch') throw new Error('serverInfo: ' + JSON.stringify(init.serverInfo));
     if (init.protocolVersion !== '2025-06-18') throw new Error('version: ' + init.protocolVersion);
     const { tools } = await rpc('tools/list', {});
-    const names = tools.map((x) => x.name).sort().join(',');
-    const want = 'click,list_tabs,navigate,open_tab,press_key,read_page,release_tab,screenshot,scroll,select_option,snapshot,type,wait_for';
-    if (names !== want) throw new Error('tools: ' + names);
+    const names = tools.map((x) => x.name).join(',');
+    if (names !== TOOL_NAMES.join(',')) throw new Error('tools: ' + names);
   });
 
   await t('agents: nothing is shared until the person hands a tab over', async () => {
@@ -555,3 +563,5 @@ module.exports = async function agentSmoke(ctx, { t, w, settle, waitLoad, shot }
 
   site.close();
 };
+
+module.exports.TOOL_NAMES = TOOL_NAMES;

@@ -141,7 +141,14 @@ class AssistantHost {
   save(patch) {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('Nothing to save.');
     const next = this.saved();
-    if (hasOwn(patch, 'provider')) next.provider = checkProvider(patch.provider);
+    if (hasOwn(patch, 'provider')) {
+      const provider = checkProvider(patch.provider);
+      // An address typed for one provider is not one the person chose for
+      // another (the Settings page clears it too): the conversation, page
+      // text included, must not go to it under the new provider's name.
+      if (provider !== next.provider && !hasOwn(patch, 'baseUrl')) next.baseUrl = '';
+      next.provider = provider;
+    }
     if (hasOwn(patch, 'baseUrl')) next.baseUrl = providers.normalizeBaseUrl(patch.baseUrl);
     if (hasOwn(patch, 'model')) next.model = checkModel(patch.model);
     if (hasOwn(patch, 'effort')) {

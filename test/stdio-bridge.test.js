@@ -7,7 +7,10 @@ const http = require('node:http');
 const path = require('node:path');
 const { EventEmitter, once } = require('node:events');
 const { PassThrough } = require('node:stream');
-const { runStdioBridge, NOT_RUNNING, TOKEN_REJECTED, NO_REPLY } = require('../src/main/agent/stdio-bridge');
+const { spawnSync } = require('node:child_process');
+const {
+  runStdioBridge, NOT_RUNNING, TOKEN_REJECTED, NO_REPLY, SERVER_FILE,
+} = require('../src/main/agent/stdio-bridge');
 const { McpServer } = require('../src/main/agent/mcp-server');
 
 const TMP_ROOT = path.join(__dirname, '..', '.tmp');
@@ -19,11 +22,34 @@ const TOKEN_A = 'a'.repeat(64);
 const TOKEN_B = 'b'.repeat(64);
 const ACCEPT = 'application/json, text/event-stream';
 
+const serverFile = path.join(dir, 'agent-server.json');
+
+/** Writes agent-server.json as Biclutch does (tmp file + rename); a string goes as it is. */
+function writeServerFile(info) {
+  const tmp = `${serverFile}.tmp`;
+  fs.writeFileSync(tmp, typeof info === 'string' ? info : JSON.stringify(info), { mode: 0o600 });
+  fs.renameSync(tmp, serverFile);
+}
+
+/**
+ * Writes settings.json and, like a Biclutch whose MCP server is listening,
+ * agent-server.json naming this (live) process and the settings' port.
+ */
 function writeSettings(settings) {
   // Like JsonStore: tmp file + rename, so a reader never sees half a file.
   const tmp = `${settingsFile}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(settings, null, 1));
   fs.renameSync(tmp, settingsFile);
+  const port = settings && settings.agents ? settings.agents.port : undefined;
+  writeServerFile({ pid: process.pid, port, startedAt: Date.now() });
+}
+
+/** The pid of a process that has exited. */
+function deadPid() {
+  const res = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' });
+  const pid = Number(res.stdout);
+  assert.ok(Number.isInteger(pid) && pid > 0, `no pid from the child: ${JSON.stringify(res.stdout)}`);
+  return pid;
 }
 
 function agentsSettings(port, token = TOKEN_A, mode = 'agents') {
@@ -538,6 +564,70 @@ test('a port that is missing, zero or invalid in the settings means not running,
   await b.done;
   assert.deepStrictEqual(urls, ['http://127.0.0.1:31234/mcp']);
   assert.strictEqual(b.out.lines.length, id);
+});
+
+test('the token goes only to a port that agent-server.json shows a live Biclutch listening on', { timeout: 10000 }, async () => {
+  assert.strictEqual(SERVER_FILE, 'agent-server.json');
+  const notRunning = (id) => ({ jsonrpc: '2.0', id, error: { code: -32000, message: NOT_RUNNING } });
+  const b = startBridge();
+  let id = 0;
+  const refused = async (setup, why) => {
+    setup();
+    send(b.input, req(++id, 'initialize'));
+    assert.deepStrictEqual(await b.out.next(id), notRunning(id), why);
+  };
+  // Biclutch quit (or never listened): the settings keep the port, the file is gone.
+  await refused(() => fs.rmSync(serverFile), 'no agent-server.json');
+  // Biclutch crashed: the file names a process that has exited.
+  await refused(() => writeServerFile({ pid: deadPid(), port: mimic.port, startedAt: Date.now() }), 'dead pid');
+  // The file is for another port than the settings name.
+  await refused(() => writeServerFile({ pid: process.pid, port: mimic.port + 1, startedAt: Date.now() }), 'other port');
+  await refused(() => writeServerFile({ pid: process.pid, port: String(mimic.port) + '0' }), 'port as text');
+  // Not JSON, or no usable pid.
+  await refused(() => writeServerFile('{ nope'), 'not JSON');
+  await refused(() => writeServerFile({ port: mimic.port }), 'no pid');
+  await refused(() => writeServerFile({ pid: 0, port: mimic.port }), 'pid 0');
+  await refused(() => writeServerFile({ pid: -1, port: mimic.port }), 'negative pid');
+  await refused(() => writeServerFile({ pid: 'self', port: mimic.port }), 'pid as a word');
+  await refused(() => writeServerFile([process.pid, mimic.port]), 'an array');
+  // Nothing was ever sent to the port, so a program squatting on it learned nothing.
+  assert.strictEqual(mimic.requests.length, 0, 'no request reached the port');
+
+  // Biclutch starts listening again: the same bridge connects.
+  writeServerFile({ pid: process.pid, port: mimic.port, startedAt: Date.now() });
+  send(b.input, req(++id, 'ping'));
+  assert.strictEqual((await b.out.next(id)).result.method, 'ping');
+  b.input.end();
+  await b.done;
+  assert.strictEqual(mimic.requests.length, 1);
+  const log = b.logs.join('\n');
+  assert.match(log, /No agent-server\.json next to the settings file/);
+  assert.match(log, /\(pid \d+\) is not running/);
+  assert.match(log, /names port \d+, but the settings file says \d+/);
+  assert.match(log, /agent-server\.json is not valid JSON/);
+  assert.match(log, /agent-server\.json has no valid pid/);
+  assert.ok(!log.includes(TOKEN_A), 'the token is never logged');
+  assertOnlyJsonLines(b.out);
+});
+
+test('agent-server.json is looked for next to the settings file, wherever that is', { timeout: 10000 }, async () => {
+  const other = fs.mkdtempSync(path.join(TMP_ROOT, 'biclutch-stdio-profile-'));
+  try {
+    const file = path.join(other, 'settings.json');
+    fs.writeFileSync(file, JSON.stringify(agentsSettings(mimic.port)));
+    // The test folder's own agent-server.json does not count for another profile.
+    const b = startBridge({ settingsFile: file });
+    send(b.input, req(1, 'ping'));
+    assert.deepStrictEqual(await b.out.next(1), { jsonrpc: '2.0', id: 1, error: { code: -32000, message: NOT_RUNNING } });
+    fs.writeFileSync(path.join(other, SERVER_FILE), JSON.stringify({ pid: process.pid, port: mimic.port, startedAt: Date.now() }));
+    send(b.input, req(2, 'ping'));
+    assert.strictEqual((await b.out.next(2)).result.method, 'ping');
+    b.input.end();
+    await b.done;
+    assert.strictEqual(mimic.requests.length, 1);
+  } finally {
+    fs.rmSync(other, { recursive: true, force: true });
+  }
 });
 
 test('a request that gets no answer times out with an error reply', { timeout: 10000 }, async () => {

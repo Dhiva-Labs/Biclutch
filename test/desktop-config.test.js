@@ -109,6 +109,82 @@ test('config path on Windows is under %APPDATA%', () => {
   );
 });
 
+/**
+ * A fake of the fs calls the Windows lookup makes (statSync, readdirSync),
+ * over a list of Windows paths: names ending in "\" are folders.
+ */
+function fakeWinFs(paths) {
+  const norm = (p) => p.replace(/\\+$/, '');
+  const entries = new Map(paths.map((p) => [norm(p), p.endsWith('\\') ? 'dir' : 'file']));
+  // Every parent of a listed path is a folder too.
+  for (const p of paths) {
+    const parts = norm(p).split('\\');
+    for (let i = 1; i < parts.length; i++) entries.set(parts.slice(0, i).join('\\'), 'dir');
+  }
+  const missing = (p) => Object.assign(new Error(`ENOENT: ${p}`), { code: 'ENOENT' });
+  return {
+    statSync(p) {
+      const kind = entries.get(norm(p));
+      if (!kind) throw missing(p);
+      return { isFile: () => kind === 'file', isDirectory: () => kind === 'dir' };
+    },
+    readdirSync(p) {
+      if (entries.get(norm(p)) !== 'dir') throw missing(p);
+      const prefix = `${norm(p)}\\`;
+      const names = new Set();
+      for (const key of entries.keys()) {
+        if (key.startsWith(prefix)) names.add(key.slice(prefix.length).split('\\')[0]);
+      }
+      return [...names];
+    },
+  };
+}
+
+test('config path on Windows finds the Microsoft Store build\'s own copy', () => {
+  const env = { APPDATA: 'C:\\Users\\me\\AppData\\Roaming', LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local' };
+  const pkg = 'C:\\Users\\me\\AppData\\Local\\Packages\\Claude_pzs8sxrjxfjjc';
+  const packaged = `${pkg}\\LocalCache\\Roaming\\Claude\\claude_desktop_config.json`;
+  const roaming = 'C:\\Users\\me\\AppData\\Roaming\\Claude\\claude_desktop_config.json';
+  const at = (paths, extra = {}) => claudeDesktopConfigPath({ platform: 'win32', env: { ...env, ...extra }, homedir: 'C:\\Users\\me', fs: fakeWinFs(paths) });
+
+  // No Store build: the usual file, existing or not.
+  assert.strictEqual(at([]), roaming);
+  assert.strictEqual(at([roaming]), roaming);
+  // The Store build's copy is the one it reads, even when the usual file exists.
+  assert.strictEqual(at([packaged]), packaged);
+  assert.strictEqual(at([packaged, roaming]), packaged);
+  // Its folder without a config file: the usual file when that exists (the
+  // app sees it and changes it in place), else a new file in its folder.
+  assert.strictEqual(at([`${pkg}\\LocalCache\\Roaming\\Claude\\`, roaming]), roaming);
+  assert.strictEqual(at([`${pkg}\\LocalCache\\Roaming\\Claude\\`]), packaged);
+  // Installed but never started: nothing of its own yet, so the usual file.
+  assert.strictEqual(at([`${pkg}\\`]), roaming);
+  // Other packages and look-alike names are not Claude Desktop.
+  assert.strictEqual(at([
+    'C:\\Users\\me\\AppData\\Local\\Packages\\ClaudeHelper_abc\\LocalCache\\Roaming\\Claude\\claude_desktop_config.json',
+    'C:\\Users\\me\\AppData\\Local\\Packages\\Claude_x.y\\LocalCache\\Roaming\\Claude\\claude_desktop_config.json',
+    'C:\\Users\\me\\AppData\\Local\\Packages\\Microsoft.Claude_1\\LocalCache\\Roaming\\Claude\\claude_desktop_config.json',
+  ]), roaming);
+  // Two Claude_* packages: the one with a config file, else the first by name.
+  const other = 'C:\\Users\\me\\AppData\\Local\\Packages\\Claude_aaaaaaaaaaaaa';
+  assert.strictEqual(at([`${other}\\LocalCache\\Roaming\\Claude\\`, packaged]), packaged);
+  assert.strictEqual(
+    at([`${other}\\LocalCache\\Roaming\\Claude\\`, `${pkg}\\LocalCache\\Roaming\\Claude\\`]),
+    `${other}\\LocalCache\\Roaming\\Claude\\claude_desktop_config.json`,
+  );
+  // No LOCALAPPDATA: the standard place under the profile; a relative one is ignored.
+  assert.strictEqual(at([packaged], { LOCALAPPDATA: '' }), packaged);
+  assert.strictEqual(at([packaged], { LOCALAPPDATA: 'relative\\Local' }), packaged);
+  // Environment names are not case sensitive.
+  assert.strictEqual(
+    claudeDesktopConfigPath({ platform: 'win32', env: { appdata: env.APPDATA, LocalAppData: env.LOCALAPPDATA }, homedir: 'C:\\Users\\me', fs: fakeWinFs([packaged]) }),
+    packaged,
+  );
+  // A folder that can't be listed is treated as missing.
+  const unreadable = { statSync: () => { throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); }, readdirSync: () => { throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); } };
+  assert.strictEqual(claudeDesktopConfigPath({ platform: 'win32', env, homedir: 'C:\\Users\\me', fs: unreadable }), roaming);
+});
+
 test('config path without a home folder throws instead of going relative', () => {
   assert.throws(() => claudeDesktopConfigPath({ platform: 'linux', env: {}, homedir: '' }), /home folder/);
 });
@@ -327,6 +403,66 @@ test('install writes through a symlinked config and keeps the link', { skip: !PO
   assert.ok(JSON.parse(fs.readFileSync(real, 'utf8')).mcpServers.biclutch);
   assert.deepStrictEqual(JSON.parse(fs.readFileSync(`${configPath}.bak`, 'utf8')), OTHER);
   assert.strictEqual(modeOf(real), 0o600);
+});
+
+test('a config file that is a link to a missing file is never replaced', { skip: !POSIX }, () => {
+  const { dir, configPath } = fresh();
+  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+  const target = path.join(dir, 'dotfiles', 'claude.json');
+  fs.symlinkSync(target, configPath);
+  const message = "Claude Desktop's config file is a link to a file that doesn't exist; fix or remove the link first.";
+  const st = desktopStatus({ configPath });
+  assert.strictEqual(st.error, message);
+  assert.strictEqual(st.installed, false);
+  assert.throws(() => installDesktopEntry({ configPath, command: COMMAND, args: ARGS }), { message });
+  assert.throws(() => removeDesktopEntry({ configPath }), { message });
+  // The link is still a link, and nothing was created anywhere.
+  assert.ok(fs.lstatSync(configPath).isSymbolicLink());
+  assert.strictEqual(fs.readlinkSync(configPath), target);
+  assert.ok(!fs.existsSync(target));
+  assert.ok(!fs.existsSync(`${configPath}.bak`));
+  assert.deepStrictEqual(leftovers(configPath), []);
+  // Other apps' files get the same answer, under their own name.
+  assert.throws(() => setJsonEntry({ configPath, entry: { command: COMMAND }, label: 'Cursor', jsonc: true }), /^Error: Cursor's config file is a link/);
+  // A link that loops can't be read, so it is not written either.
+  fs.unlinkSync(configPath);
+  fs.symlinkSync(configPath, configPath);
+  assert.throws(() => installDesktopEntry({ configPath, command: COMMAND, args: ARGS }), { code: 'ELOOP' });
+  assert.match(desktopStatus({ configPath }).error, /^Couldn't read Claude Desktop's config file/);
+  assert.ok(fs.lstatSync(configPath).isSymbolicLink());
+});
+
+test('a config folder that is a link to a missing folder gets a plain message', { skip: !POSIX }, () => {
+  const { dir, configPath } = fresh();
+  fs.symlinkSync(path.join(dir, 'gone'), path.dirname(configPath));
+  const message = "Claude Desktop's config folder is a link to a folder that doesn't exist; fix or remove the link first.";
+  assert.strictEqual(desktopStatus({ configPath }).error, message);
+  assert.throws(() => installDesktopEntry({ configPath, command: COMMAND, args: ARGS }), { message });
+  assert.ok(fs.lstatSync(path.dirname(configPath)).isSymbolicLink());
+  assert.ok(!fs.existsSync(path.join(dir, 'gone')));
+});
+
+test('status says when the entry runs another command, and install updates it', () => {
+  const { configPath } = fresh();
+  // Without a command the result is as before: no stale field.
+  assert.ok(!('stale' in desktopStatus({ configPath })));
+  assert.strictEqual(desktopStatus({ configPath, command: COMMAND, args: ARGS }).stale, false);
+  const old = { command: '/tmp/.mount_BiclutXYZ/biclutch', args: ['--mcp-stdio'] };
+  writeConfig(configPath, JSON.stringify({ mcpServers: { ...OTHER.mcpServers, biclutch: old } }));
+  const st = desktopStatus({ configPath, command: COMMAND, args: ARGS });
+  assert.strictEqual(st.installed, true);
+  assert.strictEqual(st.stale, true);
+  assert.deepStrictEqual(st.entry, old);
+  assert.ok(!('stale' in desktopStatus({ configPath })));
+  // Same command, other arguments: stale too.
+  assert.strictEqual(desktopStatus({ configPath, command: old.command, args: [] }).stale, true);
+  assert.strictEqual(desktopStatus({ configPath, command: old.command, args: ['--mcp-stdio'] }).stale, false);
+  installDesktopEntry({ configPath, command: COMMAND, args: ARGS });
+  const now = desktopStatus({ configPath, command: COMMAND, args: ARGS });
+  assert.strictEqual(now.stale, false);
+  assert.deepStrictEqual(now.entry, { command: COMMAND, args: ARGS });
+  // The other servers were kept.
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')).mcpServers.github, OTHER.mcpServers.github);
 });
 
 test('install checks its arguments', () => {

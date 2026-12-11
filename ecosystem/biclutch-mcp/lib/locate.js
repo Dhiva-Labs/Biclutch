@@ -11,7 +11,13 @@
 // BICLUTCH_SETTINGS (a path to settings.json) overrides all of this, for a
 // profile started with --profile-dir. On Linux, a Snap install keeps its
 // profile in its own home (~/snap/biclutch/current/.config/Biclutch); that one
-// is used when the usual file does not exist and the snap's does.
+// is used when the snap's Biclutch is the one listening and the usual one is
+// not, or when the usual file does not exist and the snap's does.
+//
+// While its MCP server listens, Biclutch writes agent-server.json
+// ({ pid, port, startedAt }) next to settings.json and removes it when the
+// server stops. The stdio bridge sends the token only when that file names a
+// live process and the settings' port; `serverFile` says where it is.
 //
 // Plain functions with injectable platform, env and homedir, like
 // claudeDesktopConfigPath in Biclutch's src/main/agent/desktop-config.js.
@@ -22,6 +28,7 @@ const path = require('path');
 
 const APP_DIR = 'Biclutch';
 const FILE_NAME = 'settings.json';
+const SERVER_FILE_NAME = 'agent-server.json';
 const SNAP_NAME = 'biclutch';
 const ENV_OVERRIDE = 'BICLUTCH_SETTINGS';
 
@@ -62,26 +69,41 @@ function snapSettingsPath({ platform = process.platform, homedir } = {}) {
   return path.posix.join(homeFolder(homedir), 'snap', SNAP_NAME, 'current', '.config', APP_DIR, FILE_NAME);
 }
 
+/** agent-server.json in the same folder as `settingsPath`. */
+function serverFilePath(settingsPath, { platform = process.platform } = {}) {
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  return p.join(p.dirname(settingsPath), SERVER_FILE_NAME);
+}
+
 /**
  * The settings file the bridge should read, and why:
- * { path, from: 'env' | 'default' | 'snap' }.
+ * { path, serverFile, from: 'env' | 'default' | 'snap' }. `serverFile` is the
+ * agent-server.json next to it.
  */
 function locateSettings({ platform = process.platform, env = process.env, homedir, exists = fs.existsSync } = {}) {
   const vars = env || {};
+  const found = (file, from) => ({ path: file, serverFile: serverFilePath(file, { platform }), from });
   const given = envValue(vars, ENV_OVERRIDE, platform === 'win32');
   if (given) {
     const p = platform === 'win32' ? path.win32 : path.posix;
-    return { path: p.isAbsolute(given) ? given : path.resolve(given), from: 'env' };
+    return found(p.isAbsolute(given) ? given : path.resolve(given), 'env');
   }
   const primary = defaultSettingsPath({ platform, env: vars, homedir });
   const snap = snapSettingsPath({ platform, homedir });
-  if (snap && !exists(primary) && exists(snap)) return { path: snap, from: 'snap' };
-  return { path: primary, from: 'default' };
+  if (snap) {
+    // With both installed, the one whose server is listening is the one to reach.
+    const listening = (file) => exists(serverFilePath(file, { platform }));
+    if (listening(snap) && !listening(primary)) return found(snap, 'snap');
+    if (!exists(primary) && exists(snap)) return found(snap, 'snap');
+  }
+  return found(primary, 'default');
 }
 
 module.exports = {
   defaultSettingsPath,
   snapSettingsPath,
+  serverFilePath,
   locateSettings,
   ENV_OVERRIDE,
+  SERVER_FILE_NAME,
 };

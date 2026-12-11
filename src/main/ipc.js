@@ -9,12 +9,18 @@ const { resolveOmniInput, SEARCH_ENGINES } = require('./omni');
 const { PROVIDERS } = require('./doh');
 const { clearSiteData } = require('./sitedata');
 const { createClients } = require('./agent/clients');
+const { cleanPrivacyPatch } = require('./hardening');
 
 const MODES = new Set(['browse', 'agents']);
 const MODE_TOASTS = {
   browse: 'Agents are off. Biclutch is in Just browse mode.',
   agents: 'Agents are on.',
 };
+
+/** Settings for an internal page: the agent token only ever goes through pages:agents-info. */
+function withoutToken(s) {
+  return { ...s, agents: { ...(s && s.agents), token: undefined } };
+}
 
 function registerIpc(ctx) {
   const { wm, stores, blocker, dl, menus, reader, doh, agents, assistant } = ctx;
@@ -269,6 +275,19 @@ function registerIpc(ctx) {
     requireChrome(event);
     agents.stopBackground(Number(tabId));
   });
+  // Take over (agent bar, background chip menu): the tab becomes the
+  // person's own, in the window whose chrome asked.
+  ipcMain.on('agent:take-over', (event, tabId) => {
+    const w = requireChrome(event);
+    const id = Number(tabId);
+    if (!Number.isInteger(id) || typeof agents.takeOver !== 'function') return;
+    // A background tab taken over from a private window's chip opens in a
+    // normal window: it carries the site's sign-in.
+    const target = w.incognito ? (wm.windows.find((x) => !x.incognito) || w) : w;
+    Promise.resolve()
+      .then(() => agents.takeOver(target, id))
+      .catch((err) => console.error('[agents] take over failed:', err && err.message));
+  });
 
   ipcMain.on('win:ctl', (event, op) => {
     const w = requireChrome(event);
@@ -316,7 +335,14 @@ function registerIpc(ctx) {
     const s = stores.settings.get();
     return {
       // The agent token is fetched only through pages:agents-info.
-      settings: { ...s, agents: { ...s.agents, token: undefined } },
+      settings: withoutToken(s),
+      // Settings > Privacy: the third-party cookie mode Chromium started
+      // with (its launch switch needs a restart to change), and the opt-in
+      // update check's last answer ({ enabled: false } while it is off).
+      privacyRuntime: {
+        thirdPartyCookiesAtLaunch: ctx.thirdPartyCookiesAtLaunch || 'allow',
+        update: ctx.updates ? ctx.updates.status() : { enabled: false },
+      },
       searchEngines: Object.entries(SEARCH_ENGINES).map(([id, e]) => ({ id, name: e.name })),
       dohProviders: Object.entries(PROVIDERS).map(([id, p]) => ({ id, name: p.name })),
       versions: {
@@ -331,18 +357,40 @@ function registerIpc(ctx) {
     };
   });
 
-  ipcMain.handle('pages:set-settings', (event, patch) => {
+  ipcMain.handle('pages:set-settings', async (event, patch) => {
     requirePages(event);
-    if (!patch || typeof patch !== 'object') return stores.settings.get();
-    const allowed = ['searchEngine', 'theme', 'adblockEnabled', 'adblockAllowlist', 'doh', 'httpsOnly', 'turboSegments', 'restoreSession', 'tabWheel'];
+    if (!patch || typeof patch !== 'object') return withoutToken(stores.settings.get());
+    const allowed = ['searchEngine', 'theme', 'adblockEnabled', 'adblockAllowlist', 'doh', 'httpsOnly', 'turboSegments', 'restoreSession', 'tabWheel', 'privacy'];
     const clean = {};
     for (const k of allowed) if (k in patch) clean[k] = patch[k];
     if ('tabWheel' in clean && !['auto', 'scroll', 'switch'].includes(clean.tabWheel)) delete clean.tabWheel;
+    // Only known privacy keys with allowed values (src/main/hardening.js).
+    if ('privacy' in clean) {
+      const p = cleanPrivacyPatch(clean.privacy);
+      if (p) clean.privacy = p;
+      else delete clean.privacy;
+    }
+    const before = stores.settings.get().privacy || {};
+    const wasChecking = before.updateCheck === true;
     const s = stores.settings.set(clean);
     if ('tabWheel' in clean) wm.broadcast('chrome:settings', { tabWheel: s.tabWheel });
     if ('doh' in clean) doh.apply(app, s.doh);
     if ('theme' in clean) nativeTheme.themeSource = s.theme === 'system' ? 'system' : s.theme;
-    return s;
+    if (!('privacy' in clean)) return withoutToken(s);
+    stores.settings.flush();
+    // Third-party cookies and WebRTC take effect for the next request and
+    // the next RTCPeerConnection, in every tab and private window.
+    if (typeof ctx.applyPrivacy === 'function') ctx.applyPrivacy();
+    let update = ctx.updates ? ctx.updates.status() : { enabled: false };
+    // Just turned on: check now if a day has passed since the last check.
+    if (ctx.updates && clean.privacy.updateCheck === true && !wasChecking) {
+      const res = await Promise.race([
+        ctx.updates.checkIfDue(),
+        new Promise((r) => { const timer = setTimeout(() => r(null), 20000); if (timer.unref) timer.unref(); }),
+      ]);
+      update = (res && res.status) || ctx.updates.status();
+    }
+    return { ...withoutToken(s), privacyRuntime: { thirdPartyCookiesAtLaunch: ctx.thirdPartyCookiesAtLaunch || 'allow', update } };
   });
 
   ipcMain.handle('pages:agents-info', (event) => { requirePages(event); return agents.connectionInfo(); });
@@ -364,6 +412,21 @@ function registerIpc(ctx) {
   });
   // biclutch://activity: newest first, from memory only.
   ipcMain.handle('pages:agent-activity', (event) => { requirePages(event); return agents.activityLog(); });
+  // Take over from biclutch://activity: a visible tab opens in the window
+  // that shows the activity page (the focused normal window otherwise).
+  ipcMain.handle('pages:agent-take-over', async (event, tabId) => {
+    requirePages(event);
+    const id = Number(tabId);
+    if (!Number.isInteger(id)) throw new Error('tabId must be a number.');
+    if (typeof agents.takeOver !== 'function') throw new Error('Take over is not available.');
+    // Never a private window: the tab carries the site's sign-in.
+    const found = wm.byTabWebContents(event.sender);
+    const focused = wm.focused();
+    const win = (found && !found.win.incognito && found.win)
+      || (focused && !focused.incognito ? focused : wm.windows.find((x) => !x.incognito));
+    if (!win) throw new Error('No window to open the tab in.');
+    return agents.takeOver(win, id);
+  });
   // Background tabs, as in agent:state.background; Stop closes one and returns the list.
   ipcMain.handle('pages:agent-background', (event) => { requirePages(event); return agents.backgroundList(); });
   ipcMain.handle('pages:agent-background-stop', (event, tabId) => {

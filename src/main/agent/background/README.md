@@ -6,9 +6,11 @@ repository), a lightweight headless browser engine written in Rust that
 speaks the Chrome DevTools Protocol (CDP). The
 person's signed-in session for that one site is copied into it, locally.
 
-Status: the engine side is done and tested (`test/background-session.test.js`,
-`test/background-obscura.test.js`). The tools.js, bridge.js and UI wiring is
-not done yet; the plan is at the end of this file.
+Status: done and wired in (`bridge.js`, `tools.js`, the chrome and
+`biclutch://activity`), tested by `test/background-session.test.js`,
+`test/background-obscura.test.js` (the real engine), `test/background-routing.test.js`,
+`test/bridge-v2.test.js` and the smoke runs. The integration plan at the end
+of this file is kept as the design record.
 
 ## Files
 
@@ -16,7 +18,7 @@ not done yet; the plan is at the end of this file.
 |---|---|
 | `obscura-process.js` | Starts and stops `obscura serve` as a child process (`ObscuraProcess`). |
 | `cdp.js` | A small CDP client over Node's built-in `WebSocket` (`CdpConnection`). |
-| `session-transfer.js` | Reads the person's session for one site from Electron and puts it into an engine tab (`collectSession`, `applySession`). |
+| `session-transfer.js` | Reads the person's session for one site from Electron and puts it into an engine tab (`collectSession`, `applySession`); for Take over, copies that site's cookies back (`electronCookiesFor`, `copyCookiesBack`). |
 | `background-driver.js` | `createBackgroundDriver()`: the same functions as `page-driver.js`, for background tabs. |
 
 None of them import Electron at the top level. Electron objects (the session
@@ -184,11 +186,99 @@ from the redaction only exposes a value it already had.
 - Nothing logs cookie values or page output. The engine's stderr is kept
   (last 8 KB, in memory) only to explain a failed start.
 
+## Take over and bring to front
+
+`bridge.takeOver(win, tabId)` (the agent bar, the "N in background" menu,
+`biclutch://activity`) and `bridge.promote(tabId)` (the `bring_to_front`
+tool) turn a background tab into a visible tab:
+
+1. Take over stops the agent's calls on the background tab first (they fail
+   with "The person took over this background tab"); promote stops them at
+   the end, with an error naming the new tabId.
+2. `driver.getCookies(tab)` reads the tab's jar with `Network.getCookies` on
+   its own session. Obscura returns its whole browser-context jar and ignores
+   the `urls` filter, so the jar also holds cookies other sites set while the
+   page was open (checked on the real engine). `copyCookiesBack` keeps only
+   cookies of the tab's registrable domain (`siteScope`, the same rule as the
+   copy in; a host without one, such as an IP or `github.io`, gets exactly its
+   own host's), drops expired ones, and sets them in Biclutch's default
+   session, never a private window's. Cookies are added or updated, never
+   removed: a sign-out in the engine does not sign the person out.
+3. Obscura's `Network.getCookies` does not say whether a cookie is host-only
+   (its jar stores domains without the leading dot and the CDP reply has no
+   `hostOnly`). Guessing wide would put cookies in the person's real profile
+   that every subdomain of the site then gets (a host-only session cookie
+   the apex set during a redirect would reach user-content subdomains), so a
+   cookie becomes a domain cookie only on evidence: the engine says so
+   (`hostOnly: false`, or a leading dot, for an engine that reports scope);
+   the person already has that cookie (same name, domain and path), which
+   keeps its scope; or the person has a domain cookie of that name on that
+   domain with another path. Every other cookie comes back host-only on its
+   own domain. The cost: a domain cookie with a new name set only in the
+   background (a sign-in on `accounts.example.com` for `example.com`) reaches
+   `example.com` itself after take-over but not `www.example.com`, so the
+   person may have to sign in again there. Obscura reporting `hostOnly` in
+   `Network.getCookies` would remove the guess (`electronCookiesFor` already
+   uses it). An engine `sameSite` of `Lax` on a cookie the person has as
+   `unspecified` stays `unspecified`.
+4. A visible tab opens at the background tab's address in `win` (a normal
+   window; from a private window, the focused normal one) and is shown; take
+   over leaves it the person's, promote grants it access `agent`. The
+   background page closes. If the cookies cannot be read, the tab still
+   opens and a toast says the sign-in could not be brought over.
+
+`takeOver` never rejects: it resolves `{ ok: true, tabId }` or
+`{ ok: false, error }` after a toast. On a visible tab it ends the agent's
+access, shows the tab, and toasts "This tab is yours now".
+
+`bring_to_front` on a visible tab goes through `bridge.bringToFront(tabId)`:
+the tab becomes its window's active tab and a toast says the agent brought
+it there. The window itself is neither raised nor focused, so the person's
+typing never lands in a page the agent reads because the agent asked. Given
+a background id, `bringToFront` calls `promote`.
+
+## Sites that block automated browsers
+
+After `openTab` and every `navigate`, `checkBotBlock` looks at the page:
+
+- the main document's HTTP status from `Network.responseReceived` (type
+  `Document`, matched by the main frame id; Obscura sends it without
+  `Network.enable`, and `Page.navigate` returns no error for a 4xx, it loads
+  the body). Any status >= 400 counts;
+- challenge and CAPTCHA markers: Cloudflare's challenge elements and
+  `/cdn-cgi/challenge-platform/` script, DataDome, HUMAN (`#px-captcha`),
+  Akamai and Imperva elements, and titles such as "Just a moment...". On a
+  short page only (under 3,000 characters of text), phrases such as "verify
+  you are human" and visible reCAPTCHA, hCaptcha, Turnstile or Arkose widgets
+  (invisible reCAPTCHA badges never count);
+- a (near-)empty page: under 30 characters of text (`innerText`, so script,
+  style, noscript and hidden text do not count) and nothing to use (no
+  links, buttons, fields, frames, videos or canvases; images and SVGs, which
+  may be spinners or logos, do not count), such as a lone "Please wait…" or
+  a noscript stub; looked at again after 1.2 s.
+
+It sets `tab.botBlock` (`{ reason: 'status' | 'challenge' | 'empty', status,
+markers }` or null), emits `bot-block`, and `navigate` resolves with `note`:
+"This site seems to block automated browsers in background mode. Open it in
+a normal tab (open_tab without background) or ask the person."
+(`BOT_BLOCK_NOTE`). `bridge.openBackgroundTab` returns `{ botBlock, note }`
+too, and the bridge's MCP tools add the note to `open_tab` and `navigate`
+results. The fallback is always a normal tab or the person: no `--stealth`,
+no fingerprint changes, no CAPTCHA solving.
+
+## Uploads
+
+Obscura refuses `DOM.setFileInputFiles` unless it was started with
+`--allow-file-access`, which `ObscuraProcess` does not pass, and the driver
+offers no file-input call. An upload tool has to refuse background tabs
+with a reason (open the page in a normal tab) until both change.
+
 ## What is not copied
 
 - IndexedDB, Cache Storage, service workers and their registrations,
   `sessionStorage`, WebSQL.
-- Any other origin's `localStorage`, and cookies of other sites.
+- Any other origin's `localStorage`, and cookies of other sites (in either
+  direction: Take over copies back the site's own cookies only).
 - HTTP authentication, client certificates, saved passwords, autofill,
   extensions, permissions.
 

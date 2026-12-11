@@ -464,7 +464,8 @@ describe('state and send', () => {
     // The config, key and tab preamble reached the provider.
     assert.strictEqual(script.log.created[0].config.model, 'fake-model');
     assert.strictEqual(script.log.created[0].preset.label, 'Other OpenAI-compatible');
-    assert.match(script.log.userTexts[0], /^\[Current tab 12: "Inbox" https:\/\/mail\.example\.com\/: handed over\]\n\nlook at this page$/);
+    // Only the tab id and access: the page sets its title and address.
+    assert.strictEqual(script.log.userTexts[0], '[Current tab 12: handed over]\n\nlook at this page');
 
     const st = host.state(win);
     assert.strictEqual(st.busy, false);
@@ -807,6 +808,266 @@ describe('bridge: stdio connection details and Claude Desktop config', () => {
     } finally {
       if (previous === undefined) delete process.env.BICLUTCH_CLAUDE_DESKTOP_CONFIG;
       else process.env.BICLUTCH_CLAUDE_DESKTOP_CONFIG = previous;
+    }
+  });
+
+  // Settings needs `stale` to offer adding Biclutch again.
+  test('desktop status says when the entry starts another copy of Biclutch', () => {
+    const configPath = path.join(tmp, 'claude-desktop-stale', 'claude_desktop_config.json');
+    const previous = process.env.BICLUTCH_CLAUDE_DESKTOP_CONFIG;
+    process.env.BICLUTCH_CLAUDE_DESKTOP_CONFIG = configPath;
+    try {
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(configPath, JSON.stringify({
+        mcpServers: { biclutch: { command: '/tmp/.mount_BiclutXYZ/biclutch', args: ['--mcp-stdio'] } },
+      }));
+      const bridge = makeBridge();
+      let st = bridge.desktopStatus();
+      assert.strictEqual(st.installed, true);
+      assert.strictEqual(st.stale, true);
+      st = bridge.installDesktop();
+      assert.strictEqual(st.installed, true);
+      assert.strictEqual(st.stale, false);
+    } finally {
+      if (previous === undefined) delete process.env.BICLUTCH_CLAUDE_DESKTOP_CONFIG;
+      else process.env.BICLUTCH_CLAUDE_DESKTOP_CONFIG = previous;
+    }
+  });
+});
+
+// ---- local presets and keys (security review: local providers) ----
+
+describe('local presets', () => {
+  test('changing the provider without an address clears the old one; an address typed for it is kept', () => {
+    const { host, stores } = makeHost();
+    host.save({ provider: 'custom', baseUrl: 'https://gateway.example.com/v1', model: 'm' });
+    // Only the provider changes (not how the Settings page saves, which clears it too).
+    host.save({ provider: 'ollama' });
+    assert.strictEqual(stores.settings.data.assistant.baseUrl, '');
+    assert.strictEqual(host.setup().config.baseUrl, 'http://127.0.0.1:11434/v1', 'Ollama, not the gateway left from before');
+    // An address the person gives with the provider, or later, is theirs.
+    host.save({ provider: 'custom', baseUrl: 'https://gateway.example.com/v1' });
+    assert.strictEqual(host.setup().config.baseUrl, 'https://gateway.example.com/v1');
+    host.save({ provider: 'ollama', baseUrl: 'http://192.168.1.5:11434/v1' });
+    assert.strictEqual(host.setup().config.baseUrl, 'http://192.168.1.5:11434/v1');
+    // The same provider again keeps its address.
+    host.save({ provider: 'ollama', model: 'llama3' });
+    assert.strictEqual(stores.settings.data.assistant.baseUrl, 'http://192.168.1.5:11434/v1');
+  });
+
+  test('a cloud provider\'s key never goes to a local or custom endpoint', async () => {
+    const requests = [];
+    const reply = 'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
+    const fetchImpl = async (url, init = {}) => {
+      requests.push({ url: String(url), headers: { ...(init.headers || {}) }, body: init.body ? String(init.body) : '' });
+      if (String(url).endsWith('/models')) {
+        return new Response(JSON.stringify({ data: [{ id: 'llama3' }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(reply, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+    // The real OpenAI-compatible provider and model list, not the scripted fakes.
+    const { host } = makeHost({ deps: { fetchImpl, createOpenAI: undefined, listModels: undefined } });
+    for (const id of ['openai', 'gemini', 'openrouter', 'anthropic']) host.setKey(id, `${KEY}-${id}`);
+    const win = fakeWindow();
+    for (const settings of [
+      { provider: 'ollama', baseUrl: '', model: 'llama3' },
+      { provider: 'lmstudio', baseUrl: '', model: 'llama3' },
+      { provider: 'custom', baseUrl: 'https://gateway.example.com/v1', model: 'llama3' },
+    ]) {
+      host.save(settings);
+      await host.send(win, 'hello');
+      await host.idle(win);
+      await host.models({ provider: settings.provider, baseUrl: settings.baseUrl });
+      assert.strictEqual((await host.test()).ok, true);
+    }
+    assert.deepStrictEqual([...new Set(requests.map((r) => new URL(r.url).origin))],
+      ['http://127.0.0.1:11434', 'http://127.0.0.1:1234', 'https://gateway.example.com']);
+    assert.ok(requests.some((r) => r.url.endsWith('/chat/completions')));
+    for (const r of requests) {
+      assert.ok(!Object.keys(r.headers).some((h) => h.toLowerCase() === 'authorization'), `${r.url} got an Authorization header`);
+      assert.ok(!JSON.stringify(r).includes(KEY), `${r.url} got a key`);
+    }
+  });
+});
+
+// ---- the built-in assistant goes through the same approvals as MCP clients ----
+
+describe('approvals with the real tools', () => {
+  const { EventEmitter } = require('node:events');
+  const { createTools } = require('../src/main/agent/tools');
+
+  /** A webContents with a debugger that attaches and answers every command with {}. */
+  function cdpWc() {
+    const wc = new EventEmitter();
+    wc.id = 7;
+    wc.getURL = () => 'https://shop.example/page';
+    wc.getTitle = () => 'Shop';
+    wc.isDestroyed = () => false;
+    const dbg = new EventEmitter();
+    let on = false;
+    Object.assign(dbg, {
+      attach() { on = true; },
+      detach() { on = false; },
+      isAttached: () => on,
+      sendCommand: async () => ({}),
+    });
+    wc.debugger = dbg;
+    return wc;
+  }
+
+  function realTools(answer) {
+    const wc = cdpWc();
+    const ac = new AbortController();
+    const asked = [];
+    const done = [];
+    const bridge = {
+      requireTab(tabId) {
+        if (tabId !== 7) throw new Error('The person took back this tab.');
+        return { kind: 'tab', tab: { id: 7, wc }, win: { id: 1 }, wc, signal: ac.signal };
+      },
+      activity() { },
+      // `answer` is the outcome, or a function giving it (a real bridge's approval).
+      async approval(tabId, text, opts) {
+        asked.push({ tabId, text, always: opts.always, kind: opts.kind });
+        return typeof answer === 'function' ? answer(tabId, text, opts) : answer;
+      },
+      blockedHosts: () => [],
+      openedFrom: () => [],
+    };
+    const rec = (name, value) => async (...args) => { done.push(name); return typeof value === 'function' ? value(...args) : value; };
+    const driver = {
+      elementCenter: rec('elementCenter', (w, ref) => (ref === 'e3'
+        ? { role: 'button', name: 'Delete account', tag: 'button', type: 'submit' }
+        : { role: 'button', name: 'Attach', tag: 'input', type: 'file' })),
+      click: rec('click', { role: 'button', name: 'Delete account' }),
+      fileInput: rec('fileInput', { multiple: false, role: 'file', name: 'Attach', origin: 'https://shop.example' }),
+      setFiles: rec('setFiles', (w, ref, files) => ({ count: files.length })),
+      settle: rec('settle', undefined),
+    };
+    const profileDir = path.join(tmp, 'approvals-profile');
+    const home = path.join(tmp, 'approvals-home');
+    fs.mkdirSync(profileDir, { recursive: true });
+    fs.mkdirSync(home, { recursive: true });
+    const tools = createTools(bridge, driver, { profileDir, home });
+    return { tools, asked, done, ac };
+  }
+
+  async function run(answer) {
+    const file = path.join(tmp, 'approvals-files', 'cv.txt');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'hello');
+    const real = realTools(answer);
+    let toolsSeen = null;
+    const { host } = makeHost({
+      settings: CUSTOM,
+      deps: { tools: real.tools },
+      steps: [
+        (args) => { toolsSeen = args.tools; return callTool('upload_file', { tabId: 7, ref: 'e9', paths: [file] })(); },
+        callTool('click', { tabId: 7, ref: 'e3' }),
+        say('ok'),
+      ],
+    });
+    const win = fakeWindow();
+    await host.send(win, 'attach my CV, then delete my account');
+    const events = await runToEnd(host, win);
+    real.ac.abort();
+    return { ...real, events, toolsSeen, file };
+  }
+
+  test('upload_file and a risky click ask the person, and a No stops both', async () => {
+    const { asked, done, events, toolsSeen, file } = await run({ allow: false, reason: 'denied' });
+    // The model is offered every agent tool, the same list MCP clients get.
+    assert.strictEqual(toolsSeen.length, 22);
+    assert.ok(toolsSeen.some((t) => t.name === 'upload_file'));
+    // Both asked, the upload whatever the "ask before risky actions" setting says.
+    assert.deepStrictEqual(asked.map((a) => [a.tabId, a.kind, a.always]), [[7, 'upload', true], [7, 'risky', false]]);
+    assert.ok(asked[0].text.includes(fs.realpathSync(file)) && asked[0].text.includes('https://shop.example'));
+    assert.match(asked[1].text, /Delete account/);
+    // Neither action was taken, and the model was told no.
+    assert.ok(!done.includes('setFiles'), 'the file was given to the page');
+    assert.ok(!done.includes('click'), 'the button was clicked');
+    const results = events.filter((e) => e.type === 'tool_result');
+    assert.deepStrictEqual(results.map((e) => [e.name, e.ok]), [['upload_file', false], ['click', false]]);
+    assert.ok(results.every((e) => /said no/.test(e.summary)), JSON.stringify(results));
+  });
+
+  test('a Yes lets them through; a bridge that could not ask about an upload refuses it', async () => {
+    const yes = await run({ allow: true, reason: 'allowed' });
+    assert.ok(yes.done.includes('setFiles') && yes.done.includes('click'));
+    assert.deepStrictEqual(yes.events.filter((e) => e.type === 'tool_result').map((e) => e.ok), [true, true]);
+    // The real bridge never answers 'off' to an upload question (it is asked
+    // with always: true; see the next test). Should one ever do so, the
+    // upload is refused rather than done without the person's yes.
+    const off = await run({ allow: true, reason: 'off' });
+    assert.ok(!off.done.includes('setFiles'), 'an upload went ahead without asking');
+    assert.ok(off.done.includes('click'));
+    const [upload] = off.events.filter((e) => e.type === 'tool_result');
+    assert.strictEqual(upload.ok, false);
+    assert.match(upload.summary, /could not ask the person/);
+  });
+
+  /** A real AgentBridge with one handed-over tab, its settings saved with `agents`. */
+  function realBridge(agents) {
+    const { AgentBridge } = require('../src/main/agent/bridge');
+    const { JsonStore, SETTINGS_DEFAULTS } = require('../src/main/state');
+    const dir = fs.mkdtempSync(path.join(tmp, 'real-bridge-'));
+    const file = path.join(dir, 'settings.json');
+    fs.writeFileSync(file, JSON.stringify({ mode: 'agents', agents }));
+    const settings = new JsonStore(file, SETTINGS_DEFAULTS, { fileMode: 0o600 });
+    const url = 'https://shop.example/cart';
+    const wc = new EventEmitter();
+    Object.assign(wc, { id: 0, getTitle: () => 'Shop', getURL: () => url });
+    const tab = { id: 501, url, pendingUrl: null, currentUrl: () => url, wake() { }, wc };
+    const win = {
+      incognito: false,
+      list: [tab],
+      sendChrome() { },
+      layout() { },
+      tabs: { get active() { return tab; }, byWebContentsId: (id) => (id === wc.id ? tab : null) },
+    };
+    const wm = { windows: [win], focused: () => win, create() { throw new Error('no new windows in tests'); } };
+    const bridge = new AgentBridge({ wm, stores: { settings }, product: { name: 'Biclutch', version: '0.0.0' } });
+    // No real server: share() only needs to see one.
+    bridge.server = { port: 0, stop: async () => { } };
+    assert.strictEqual(bridge.share(tab, win), true);
+    const cleanup = () => {
+      for (const id of [...bridge.access.keys()]) bridge._end(id, 'mode');
+      clearTimeout(bridge._busyTimer);
+    };
+    return { bridge, tab, cleanup };
+  }
+
+  test('with "ask before risky actions" off, the real bridge still asks the person about an upload', async () => {
+    const { bridge, tab, cleanup } = realBridge({ confirmRisky: false });
+    try {
+      assert.strictEqual(bridge.confirmRisky, false);
+      // Each question the built-in assistant's tools put to the real bridge,
+      // and whether it showed in the agent bar; the person answers `allow`.
+      const answerAs = (allow, shown) => (tabId, text, opts) => {
+        const outcome = bridge.approval(tab.id, text, opts);
+        const pending = bridge.pendingApproval(tab.id);
+        shown.push(pending && { kind: pending.kind, text: pending.text });
+        if (pending) assert.strictEqual(bridge.approve(pending.id, allow), true);
+        return outcome;
+      };
+      const shownNo = [];
+      const no = await run(answerAs(false, shownNo));
+      // Only the upload was put to the person; the risky click went ahead unasked.
+      assert.deepStrictEqual(shownNo.map((s) => s && s.kind), ['upload', null]);
+      assert.ok(shownNo[0].text.includes(fs.realpathSync(no.file)));
+      assert.ok(!no.done.includes('setFiles'), 'the file was given to the page after a No');
+      assert.ok(no.done.includes('click'));
+      const noResults = no.events.filter((e) => e.type === 'tool_result');
+      assert.deepStrictEqual(noResults.map((e) => [e.name, e.ok]), [['upload_file', false], ['click', true]]);
+      assert.match(noResults[0].summary, /said no/);
+
+      const shownYes = [];
+      const yes = await run(answerAs(true, shownYes));
+      assert.deepStrictEqual(shownYes.map((s) => s && s.kind), ['upload', null]);
+      assert.ok(yes.done.includes('setFiles') && yes.done.includes('click'));
+      assert.strictEqual(bridge.pendingApproval(tab.id), null);
+    } finally {
+      cleanup();
     }
   });
 });

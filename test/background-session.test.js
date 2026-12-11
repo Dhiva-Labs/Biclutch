@@ -318,3 +318,141 @@ describe('applySession', () => {
     assert.deepStrictEqual([...store.map.entries()], items);
   });
 });
+
+// ---------------------------------------------------------------------------
+// take over: the engine's cookies back into the person's session
+// ---------------------------------------------------------------------------
+
+const engineCookie = (over = {}) => ({
+  name: 'sid', value: 'v2', domain: 'example.com', path: '/', expires: -1, session: true,
+  httpOnly: true, secure: true, sameSite: 'Lax', ...over,
+});
+
+describe('electronCookiesFor (take over)', () => {
+  test('maps CDP sameSite back to Electron\'s', () => {
+    assert.strictEqual(st.fromCdpSameSite('Strict'), 'strict');
+    assert.strictEqual(st.fromCdpSameSite('Lax'), 'lax');
+    assert.strictEqual(st.fromCdpSameSite('None'), 'no_restriction');
+    assert.strictEqual(st.fromCdpSameSite(''), undefined);
+    assert.strictEqual(st.fromCdpSameSite('weird'), undefined);
+  });
+
+  test('keeps the site\'s cookies only: never another site, a lookalike, or a parent public suffix', () => {
+    const jar = [
+      engineCookie({ name: 'a', domain: 'example.com' }),
+      engineCookie({ name: 'b', domain: 'mail.example.com' }),
+      engineCookie({ name: 'c', domain: 'ads.example' }),
+      engineCookie({ name: 'd', domain: 'example.com.evil.test' }),
+      engineCookie({ name: 'e', domain: 'notexample.com' }),
+      engineCookie({ name: 'f', domain: 'com' }),
+      engineCookie({ name: 'g', domain: '.Example.COM' }),
+    ];
+    const out = st.electronCookiesFor(jar, 'https://www.example.com/inbox', { now: NOW });
+    assert.deepStrictEqual(out.map((c) => c.name), ['a', 'b', 'g']);
+  });
+
+  test('a host with no registrable domain gets exactly its own cookies, host-only', () => {
+    const jar = [
+      engineCookie({ name: 'mine', domain: 'alice.github.io' }),
+      engineCookie({ name: 'other', domain: 'bob.github.io' }),
+      engineCookie({ name: 'suffix', domain: 'github.io' }),
+    ];
+    assert.deepStrictEqual(st.electronCookiesFor(jar, 'https://alice.github.io/', { now: NOW }).map((c) => [c.name, c.domain]), [['mine', undefined]]);
+    const ip = st.electronCookiesFor([engineCookie({ name: 'x', domain: '127.0.0.1', secure: false }), engineCookie({ name: 'y', domain: 'localhost' })],
+      'http://127.0.0.1:8080/', { now: NOW });
+    assert.deepStrictEqual(ip, [{ url: 'http://127.0.0.1/', name: 'x', value: 'v2', path: '/', secure: false, httpOnly: true, sameSite: 'lax' }]);
+  });
+
+  test('scope: a cookie the person has keeps its own; a new one is host-only on its own domain unless something shows otherwise', () => {
+    const existing = [
+      electronCookie({ name: 'sid', domain: '.example.com', hostOnly: false }),
+      electronCookie({ name: 'host', domain: 'www.example.com', hostOnly: true, sameSite: 'unspecified' }),
+      electronCookie({ name: 'pathy', domain: '.example.com', hostOnly: false, path: '/mail' }),
+      electronCookie({ name: 'narrow', domain: 'example.com', hostOnly: true, path: '/mail' }),
+    ];
+    const jar = [
+      engineCookie({ name: 'sid', domain: 'example.com' }),
+      engineCookie({ name: 'host', domain: 'www.example.com', sameSite: 'Lax' }),
+      // A host-only session cookie the apex set during a redirect looks just like this.
+      engineCookie({ name: 'parent', domain: 'example.com' }),
+      engineCookie({ name: 'same', domain: 'www.example.com' }),
+      engineCookie({ name: 'sibling', domain: 'accounts.example.com' }),
+      // The person has it as a domain cookie on another path: a domain cookie.
+      engineCookie({ name: 'pathy', domain: 'example.com' }),
+      // ...or as a host-only one on another path: host-only.
+      engineCookie({ name: 'narrow', domain: 'example.com' }),
+      // An engine that reports scope is believed, Chrome's leading dot too.
+      engineCookie({ name: 'said-wide', domain: 'example.com', hostOnly: false }),
+      engineCookie({ name: 'said-host', domain: 'example.com', hostOnly: true }),
+      engineCookie({ name: 'dotted', domain: '.example.com' }),
+    ];
+    const out = Object.fromEntries(st.electronCookiesFor(jar, 'https://www.example.com/', { existing, now: NOW }).map((c) => [c.name, c]));
+    assert.strictEqual(out.sid.domain, 'example.com');
+    assert.strictEqual(out.sid.url, 'https://example.com/');
+    assert.strictEqual(out.host.domain, undefined);
+    assert.strictEqual(out.host.sameSite, 'unspecified', 'the engine reports no SameSite as Lax');
+    assert.strictEqual(out.parent.domain, undefined, 'never widened to every subdomain on a guess');
+    assert.strictEqual(out.parent.url, 'https://example.com/');
+    assert.strictEqual(out.same.domain, undefined);
+    assert.strictEqual(out.sibling.domain, undefined);
+    assert.strictEqual(out.sibling.url, 'https://accounts.example.com/');
+    assert.strictEqual(out.pathy.domain, 'example.com');
+    assert.strictEqual(out.narrow.domain, undefined);
+    assert.strictEqual(out['said-wide'].domain, 'example.com');
+    assert.strictEqual(out['said-host'].domain, undefined);
+    assert.strictEqual(out.dotted.domain, 'example.com');
+    // A host with no registrable domain never gets a domain cookie, whatever the engine says.
+    const ip = st.electronCookiesFor([engineCookie({ name: 'x', domain: '127.0.0.1', hostOnly: false, secure: false })], 'http://127.0.0.1/', { now: NOW });
+    assert.strictEqual(ip[0].domain, undefined);
+  });
+
+  test('expiry, session cookies, paths, flags, and expired or malformed cookies', () => {
+    const jar = [
+      engineCookie({ name: 'keep', expires: NOW + 60, session: false, path: '/app', secure: false, httpOnly: false, sameSite: 'Strict' }),
+      engineCookie({ name: 'session', expires: -1, session: true }),
+      engineCookie({ name: 'gone', expires: NOW - 1, session: false }),
+      engineCookie({ name: 'nopath', path: 'relative' }),
+      { name: 42, value: 'x', domain: 'example.com' },
+      engineCookie({ name: 'bad', domain: 'exa mple.com' }),
+      engineCookie({ name: 'nodomain', domain: '' }),
+      null,
+    ];
+    const out = st.electronCookiesFor(jar, 'https://example.com/', { now: NOW });
+    assert.deepStrictEqual(out, [
+      { url: 'http://example.com/app', name: 'keep', value: 'v2', path: '/app', secure: false, httpOnly: false, sameSite: 'strict', expirationDate: NOW + 60 },
+      { url: 'https://example.com/', name: 'session', value: 'v2', path: '/', secure: true, httpOnly: true, sameSite: 'lax' },
+      { url: 'https://example.com/', name: 'nopath', value: 'v2', path: '/', secure: true, httpOnly: true, sameSite: 'lax' },
+    ]);
+  });
+
+  test('at most MAX_COOKIES, and duplicates once', () => {
+    const many = Array.from({ length: 700 }, (_, i) => engineCookie({ name: `c${i}` }));
+    assert.strictEqual(st.electronCookiesFor(many, 'https://example.com/', { now: NOW }).length, 500);
+    const twice = st.electronCookiesFor([engineCookie(), engineCookie({ value: 'later' })], 'https://example.com/', { now: NOW });
+    assert.deepStrictEqual(twice.map((c) => c.value), ['v2']);
+  });
+
+  test('copyCookiesBack sets the site\'s cookies in the session, counts refusals, and never removes any', async () => {
+    const set = [];
+    const removed = [];
+    const session = {
+      cookies: {
+        async get() { return [electronCookie({ name: 'sid', domain: '.example.com', hostOnly: false }), electronCookie({ name: 'x', domain: 'other.test' })]; },
+        async set(details) {
+          if (details.name === 'refused') throw new Error('Failed to set cookie');
+          set.push(details);
+        },
+        async remove(...args) { removed.push(args); },
+      },
+    };
+    const jar = [engineCookie({ name: 'sid' }), engineCookie({ name: 'refused' }), engineCookie({ name: 'track', domain: 'ads.example' })];
+    assert.deepStrictEqual(await st.copyCookiesBack(session, jar, 'https://example.com/'), { copied: 1, failed: 1 });
+    assert.deepStrictEqual(set.map((d) => [d.name, d.domain]), [['sid', 'example.com']]);
+    assert.deepStrictEqual(removed, []);
+    await assert.rejects(st.copyCookiesBack(null, jar, 'https://example.com/'), /no browser session/);
+    await assert.rejects(st.copyCookiesBack(session, jar, 'file:///etc/passwd'), /http and https/);
+    const ac = new AbortController();
+    ac.abort(new Error('stopped'));
+    await assert.rejects(st.copyCookiesBack(session, jar, 'https://example.com/', { signal: ac.signal }), /stopped/);
+  });
+});

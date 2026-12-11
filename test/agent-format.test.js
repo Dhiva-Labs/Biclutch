@@ -135,3 +135,60 @@ test('formatHidden says what a screenshot blacked out, and nothing when nothing 
   assert.equal(formatHidden({ frames: 3 }),
     'Blacked out in the image: 3 embedded frames from another site. Use snapshot to see what the page contains.');
 });
+
+test('formatSnapshot lists frame elements under their frame, a blocked frame only by its key, and frame text after the page\'s', () => {
+  const { formatSnapshot: format } = require('../src/main/agent/format');
+  const text = format({
+    title: 'Shop',
+    url: 'https://shop.example/',
+    elements: [
+      { ref: 'e1', role: 'button', name: 'Buy' },
+      { ref: 'e2', role: 'file', name: 'Photo', hidden: true },
+      { ref: 'f1:e1', role: 'button', name: 'Map', frame: 'f1' },
+      { ref: 'f1:e2', role: 'textbox', name: 'Card number', redacted: true, frame: 'f1' },
+    ],
+    frames: [
+      { key: 'f1', url: 'https://maps.example/embed', usable: true, text: 'Map data', count: 2 },
+      { key: 'f2', usable: false },
+      { key: 'f3', url: 'https://ads.example/', usable: true, skipped: true },
+    ],
+    text: 'Shop text',
+    truncated: false,
+  });
+  assert.equal(text, [
+    'Page: Shop',
+    'URL: https://shop.example/',
+    '[e1] button "Buy"',
+    '[e2] file "Photo" (hidden)',
+    '--- frame f1: https://maps.example/embed ---',
+    '[f1:e1] button "Map"',
+    '[f1:e2] textbox "Card number" value=[hidden]',
+    '--- frame f2: a page agents cannot use (left out) ---',
+    '--- frame f3: https://ads.example/ (not looked into: too many frames or elements) ---',
+    '--- text ---',
+    'Shop text',
+    '--- frame f1 text ---',
+    'Map data',
+  ].join('\n'));
+});
+
+test('formatSnapshot says when frames could not be looked into', () => {
+  const { formatSnapshot: format } = require('../src/main/agent/format');
+  const text = format({ title: 'T', url: 'https://a.example/', elements: [], text: '', framesNote: 'This page has embedded frames, and x.' });
+  assert.match(text, /\n--- This page has embedded frames, and x\. ---\n--- text ---/);
+});
+
+test('formatBytes, formatMatches and formatDownloads', () => {
+  const { formatBytes, formatMatches, formatDownloads } = require('../src/main/agent/format');
+  assert.equal(formatBytes(0), '0 B');
+  assert.equal(formatBytes(1023), '1023 B');
+  assert.equal(formatBytes(1536), '1.5 KB');
+  assert.equal(formatBytes(5 * 1024 * 1024), '5.0 MB');
+  assert.equal(formatBytes(-1), 'unknown size');
+  assert.equal(formatMatches('Sign in', { matches: [] }), 'No visible element contains "Sign in".');
+  assert.equal(formatMatches('Sign in', { matches: [{ ref: 'e3', role: 'button', name: 'Sign in' }], more: true }),
+    'Found 1 element containing "Sign in":\n[e3] button "Sign in"\n--- more matches were left out: give longer text, or take a snapshot ---');
+  assert.equal(formatDownloads([]), 'No downloads were caused by tabs you could use.');
+  assert.equal(formatDownloads([{ filename: 'a "b".txt', size: 0, state: 'interrupted', path: '' }]),
+    'Downloads caused by tabs you could use (newest first):\n- "a \\"b\\".txt" (unknown size, failed) saved to (not saved)');
+});

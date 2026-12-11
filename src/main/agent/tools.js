@@ -10,9 +10,17 @@
 // Both drivers have the same function names and result shapes, so every tool
 // routes by kind; only navigate and release_tab differ.
 
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const policy = require('./policy');
-const { formatSnapshot, formatTabs, formatPageText, formatHidden } = require('./format');
-const { KEY_NAMES, WORLD_ID } = require('./page-driver');
+const cdpTab = require('./cdp-tab');
+const {
+  formatSnapshot, formatTabs, formatPageText, formatHidden, formatMatches, formatDownloads, formatBytes,
+} = require('./format');
+const {
+  KEY_NAMES, WORLD_ID, parseKey, keyRefusal, dragRefusal, dialogNote, splitRef,
+} = require('./page-driver');
 const { CALL_TIMEOUT_MS } = require('./mcp-server');
 
 const NAV_SETTLE_MS = 15000;
@@ -25,6 +33,17 @@ const FORM_LOOKUP_LOAD_MS = 5000;
 const FORM_LOOKUP_MS = 3000;
 
 const NO_ANSWER = 'The person did not answer in time; ask them in chat before trying again.';
+const MAX_FIELDS = 50;
+const MAX_UPLOADS = 10;
+const MAX_PATH = 4096;
+const MAX_LISTED_DOWNLOADS = 50;
+// Entries of each refused folder looked at for symlinks (upload_file).
+const MAX_LINKS_LOOKED_AT = 1000;
+// What background tabs cannot do yet; bring_to_front moves one into a visible tab.
+const IN_BACKGROUND = (what) => `${what} does not work in background tabs yet. Call bring_to_front to move this tab into `
+  + 'a visible tab (it keeps its sign-in), then try again.';
+// A prompt() asking for one of these is for the person to answer.
+const SECRET_PROMPT_RE = /\b(pass(word|code|phrase)?|passwd|pwd|pin|otp|one[\s-]?time|verification[\s-]?code|security[\s-]?code|auth(entication)?[\s-]?code|2fa|mfa|cvc|cvv|card[\s-]?number|credit[\s-]?card|debit[\s-]?card|expiry|expiration|ssn|social[\s-]?security)\b/i;
 
 // ---------- risky actions (docs/agent-mode.md, "Approval prompts") ----------
 
@@ -335,10 +354,29 @@ function errorResult(text) {
 }
 
 const TAB_ID = { type: 'integer', minimum: 1, description: 'Tab id from list_tabs or open_tab.' };
-const REF = { type: 'string', pattern: '^e[0-9]+$', description: 'Element ref from the latest snapshot, for example "e12".' };
+const REF = {
+  type: 'string',
+  pattern: '^(f[0-9]+:)?e[0-9]+$',
+  description: 'Element ref from the latest snapshot, for example "e12", or "f2:e5" for an element inside a frame.',
+};
+const POINT = {
+  type: 'object',
+  properties: {
+    x: { type: 'number', minimum: 0, description: 'Pixels from the left edge of the last screenshot.' },
+    y: { type: 'number', minimum: 0, description: 'Pixels from the top edge of the last screenshot.' },
+  },
+  required: ['x', 'y'],
+  additionalProperties: false,
+};
 
 const PATTERN_HINTS = {
-  ref: '"ref" must be an element ref like "e12" from the latest snapshot.',
+  ref: '"ref" must be an element ref like "e12" (or "f2:e5" inside a frame) from the latest snapshot.',
+};
+// What an argument that may take one of several forms must look like.
+const ANY_OF_HINTS = {
+  from: '"from" must be an element ref like "e12" or a point like {"x": 120, "y": 340} in the last screenshot.',
+  to: '"to" must be an element ref like "e12" or a point like {"x": 120, "y": 340} in the last screenshot.',
+  value: 'must be text, or true or false for a checkbox, switch or radio button.',
 };
 
 function objectSchema(properties, required = []) {
@@ -352,12 +390,36 @@ function rangeMessage(name, lo, hi) {
   return lo !== undefined ? `${name} must be at least ${lo}.` : `${name} must be at most ${hi}.`;
 }
 
+const TYPE_WORDS = {
+  integer: 'a whole number', number: 'a number', string: 'a string', boolean: 'true or false', array: 'a list', object: 'an object',
+};
+
+function typeOk(type, value) {
+  switch (type) {
+    case 'integer': return Number.isInteger(value);
+    case 'number': return typeof value === 'number' && Number.isFinite(value);
+    case 'string': return typeof value === 'string';
+    case 'boolean': return typeof value === 'boolean';
+    case 'array': return Array.isArray(value);
+    case 'object': return !!value && typeof value === 'object' && !Array.isArray(value);
+    default: return true;
+  }
+}
+
 function checkValue(key, value, spec) {
   const name = `"${key}"`;
-  if (spec.type === 'integer' && !Number.isInteger(value)) throw new Error(`${name} must be a whole number.`);
-  if (spec.type === 'number' && (typeof value !== 'number' || !Number.isFinite(value))) throw new Error(`${name} must be a number.`);
-  if (spec.type === 'string' && typeof value !== 'string') throw new Error(`${name} must be a string.`);
-  if (spec.type === 'boolean' && typeof value !== 'boolean') throw new Error(`${name} must be true or false.`);
+  // The property's own name ("ref" for "fields[2].ref"), for the hints.
+  const base = key.replace(/^.*\./, '').replace(/\[\d+\]$/, '');
+  if (Array.isArray(spec.anyOf)) {
+    for (const option of spec.anyOf) {
+      try {
+        return checkValue(key, value, option);
+      } catch { /* try the next form */ }
+    }
+    const hint = ANY_OF_HINTS[base];
+    throw new Error(hint ? (hint.startsWith('"') ? hint : `${name} ${hint}`) : `${name} is not in the expected format.`);
+  }
+  if (spec.type && !typeOk(spec.type, value)) throw new Error(`${name} must be ${TYPE_WORDS[spec.type] || spec.type}.`);
   if (spec.enum && !spec.enum.includes(value)) throw new Error(`${name} must be one of: ${spec.enum.join(', ')}.`);
   if (typeof value === 'number'
     && ((spec.minimum !== undefined && value < spec.minimum) || (spec.maximum !== undefined && value > spec.maximum))) {
@@ -371,22 +433,28 @@ function checkValue(key, value, spec) {
       throw new Error(`${name} is too long (at most ${spec.maxLength} characters).`);
     }
     if (spec.pattern && !new RegExp(spec.pattern).test(value)) {
-      throw new Error(PATTERN_HINTS[key] || `${name} is not in the expected format.`);
+      throw new Error(PATTERN_HINTS[base] || `${name} is not in the expected format.`);
     }
   }
+  if (Array.isArray(value)) {
+    if (spec.minItems !== undefined && value.length < spec.minItems) {
+      throw new Error(spec.minItems === 1 ? `${name} must not be empty.` : `${name} must have at least ${spec.minItems} items.`);
+    }
+    if (spec.maxItems !== undefined && value.length > spec.maxItems) throw new Error(`${name} has too many items (at most ${spec.maxItems}).`);
+    return spec.items ? value.map((item, i) => checkValue(`${key}[${i}]`, item, spec.items)) : value;
+  }
+  if (spec.type === 'object' && spec.properties) return checkObject(value, spec, `${key}.`);
   return value;
 }
 
-/** Checks `args` against the subset of JSON Schema the tools use; returns the known keys. */
-function validate(args, schema) {
-  const input = args === undefined || args === null ? {} : args;
-  if (typeof input !== 'object' || Array.isArray(input)) throw new Error('Arguments must be a JSON object.');
+/** Checks an object against `schema` (properties, required, closed); returns the known keys. */
+function checkObject(input, schema, prefix = '') {
   const props = schema.properties || {};
   const names = Object.keys(props);
   for (const key of Object.keys(input)) {
     if (!Object.prototype.hasOwnProperty.call(props, key)) {
       throw new Error(names.length
-        ? `Unknown argument "${key}". This tool takes: ${names.join(', ')}.`
+        ? `Unknown argument "${prefix}${key}". ${prefix ? `It takes: ${names.join(', ')}.` : `This tool takes: ${names.join(', ')}.`}`
         : `Unknown argument "${key}". This tool takes no arguments.`);
     }
   }
@@ -395,12 +463,19 @@ function validate(args, schema) {
     const value = input[key];
     // Some clients send null for optional arguments they leave out.
     if (value === undefined || value === null) {
-      if ((schema.required || []).includes(key)) throw new Error(`Missing required argument "${key}".`);
+      if ((schema.required || []).includes(key)) throw new Error(`Missing required argument "${prefix}${key}".`);
       continue;
     }
-    out[key] = checkValue(key, value, props[key]);
+    out[key] = checkValue(`${prefix}${key}`, value, props[key]);
   }
   return out;
+}
+
+/** Checks `args` against the subset of JSON Schema the tools use; returns the known keys. */
+function validate(args, schema) {
+  const input = args === undefined || args === null ? {} : args;
+  if (typeof input !== 'object' || Array.isArray(input)) throw new Error('Arguments must be a JSON object.');
+  return checkObject(input, schema);
 }
 
 function textResult(text) {
@@ -489,12 +564,64 @@ function say(target, text) {
 
 const tabQueues = new WeakMap(); // bridge -> Map(tabId -> queue tail)
 
+/** An http(s) origin for the person ("https://shop.example"), or ''. */
+function originOf(url) {
+  try {
+    const u = new URL(String(url || '').replace(/^blob:/i, ''));
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.origin : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * A file path as the upload question shows it: in double quotes, with any
+ * quote, backslash or control character in it escaped (JSON), so a name
+ * cannot close the quotes and read as another file or another site. The
+ * bridge then shows what is left that could mislead (bidi marks, line
+ * separators) as escapes too. Windows names hold none of those, and keep
+ * their backslashes as they are.
+ */
+function quotePath(p) {
+  return process.platform === 'win32' ? `"${p}"` : JSON.stringify(String(p));
+}
+
+function realOr(p) {
+  try { return fs.realpathSync(p); } catch { return p; }
+}
+
+/** What kind of form field fill_form sees in elementCenter's `info`: 'text' | 'select' | 'toggle' | ''. */
+function fieldKind(info) {
+  const tag = String(info.tag || '').toLowerCase();
+  const type = String(info.type || '').toLowerCase();
+  const role = String(info.role || '').toLowerCase();
+  if (tag === 'select') return 'select';
+  if ((tag === 'input' && (type === 'checkbox' || type === 'radio'))
+    || ['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio'].includes(role)) return 'toggle';
+  if (tag === 'input' && ['date', 'time', 'datetime-local', 'month', 'week'].includes(type)) return 'text';
+  if (info.editable) return 'text';
+  return '';
+}
+
+/** A checkbox value: true, false, or null when `value` is not one. */
+function toggleValue(value) {
+  if (typeof value === 'boolean') return value;
+  const v = String(value).trim().toLowerCase();
+  if (['true', 'checked', 'on', 'yes', '1', 'check'].includes(v)) return true;
+  if (['false', 'unchecked', 'off', 'no', '0', 'uncheck'].includes(v)) return false;
+  return null;
+}
+
 /**
  * `driver` works Chromium tabs (page-driver.js); background tabs go to
  * `options.backgroundDriver`, else to the bridge's (bridge.backgroundDriver()).
+ * options.profileDir and options.home (tests) stand in for Biclutch's profile
+ * folder and the home folder upload_file keeps files from; options.downloads
+ * for the download list (else the app's, bridge.ctx.dl).
  */
-function createTools(bridge, driver = require('./page-driver'), { backgroundDriver } = {}) {
+function createTools(bridge, driver = require('./page-driver'), options = {}) {
   if (!bridge) throw new TypeError('createTools needs a bridge');
+  const { backgroundDriver } = options || {};
 
   function backgroundDriverNow() {
     const bg = backgroundDriver || (typeof bridge.backgroundDriver === 'function' ? bridge.backgroundDriver() : null);
@@ -503,21 +630,49 @@ function createTools(bridge, driver = require('./page-driver'), { backgroundDriv
   }
 
   /**
-   * The tab a tool works on: { kind, page, driver, signal, tab, win, wc }.
+   * The tab a tool works on: { kind, page, driver, signal, tab, win, wc, cdp, cdpError }.
    * `page` is what the driver takes (the webContents, or the background
-   * driver's tab); tab, win and wc are set for Chromium tabs only.
+   * driver's tab); tab, win and wc are set for Chromium tabs only. A
+   * Chromium tab gets its DevTools connection (cdp-tab.js) here, held until
+   * the agent's access ends; without one (DevTools in the way) cdpError says
+   * why, and only frames, dialogs, uploads and drags need it. A dialog the
+   * page is showing stops every tool but those given `dialogOk`.
    */
-  async function useTab(tabId, ctx) {
+  async function useTab(tabId, ctx, { dialogOk = false } = {}) {
     const target = await bridge.requireTab(tabId);
     const signal = anySignal(target.signal, ctx && ctx.signal);
+    let on;
     if (target.kind === 'background') {
-      return {
-        kind: 'background', page: target.handle, driver: backgroundDriverNow(), signal, tab: null, win: null, wc: null,
+      on = {
+        kind: 'background', page: target.handle, driver: backgroundDriverNow(), signal, tab: null, win: null, wc: null, cdp: null, cdpError: '',
       };
+    } else {
+      const { tab, win } = target;
+      const wc = target.wc || tab.wc;
+      let cdp = null;
+      let cdpError = '';
+      try {
+        cdp = await cdpTab.attach(wc, { signal: target.signal });
+      } catch (err) {
+        if (target.signal && target.signal.aborted) throw stopReason(target.signal);
+        cdpError = err && err.message ? err.message : String(err);
+      }
+      on = { kind: 'tab', page: wc, driver, signal, tab, win, wc, cdp, cdpError };
     }
-    const { tab, win } = target;
-    const wc = target.wc || tab.wc;
-    return { kind: 'tab', page: wc, driver, signal, tab, win, wc };
+    if (ctx && typeof ctx === 'object') ctx.target = on;
+    if (!dialogOk && on.cdp && on.cdp.dialog) throw new Error(dialogNote(on.cdp.dialog, bridge.blockedHosts()));
+    return on;
+  }
+
+  /** Driver options: the signal, and for Chromium tabs the blocked sites frames are checked against. */
+  const opts = (on, extra = {}) => (on.kind === 'tab'
+    ? { signal: on.signal, blockedHosts: bridge.blockedHosts(), ...extra }
+    : { signal: on.signal, ...extra });
+
+  /** Throws unless the Chromium tab has its DevTools connection. */
+  function needCdp(on, what) {
+    if (on.kind !== 'tab') return;
+    if (!on.cdp || !on.cdp.attached) throw new Error(`${what} needs Biclutch's DevTools connection to the tab. ${on.cdpError || cdpTab.DEVTOOLS_BUSY}`);
   }
 
   /**
@@ -525,20 +680,37 @@ function createTools(bridge, driver = require('./page-driver'), { backgroundDriv
    * within the call's `deadline` (ms since the epoch). Resolves
    * { refused, asked }: refused is null to go ahead, or the MCP error result
    * to return instead; asked says whether the person was asked at all. A take-back, a closed tab or a cancelled call
-   * rejects with its reason.
+   * rejects with its reason. `always` asks even when the person turned off
+   * "Ask before risky actions" (uploads, frames that cannot be checked);
+   * `kind` names the question in the activity log.
    */
-  async function confirmRisky(tabId, text, signal, deadline) {
+  async function confirmRisky(tabId, text, signal, deadline, { always = false, kind = 'risky' } = {}) {
     let outcome;
+    const ask = { signal, deadline, always, kind };
     if (typeof bridge.approval === 'function') {
-      outcome = await bridge.approval(tabId, text, { signal, deadline });
+      outcome = await bridge.approval(tabId, text, ask);
     } else if (typeof bridge.requestApproval === 'function') {
-      outcome = { allow: await bridge.requestApproval(tabId, text, { signal, deadline }) === true, reason: 'denied' };
+      outcome = { allow: await bridge.requestApproval(tabId, text, ask) === true, reason: 'denied' };
     } else {
       // Nothing can ask the person, so the action is not taken for them.
       return { refused: errorResult(`The person has not allowed "${text}"; ask them in chat.`), asked: false };
     }
-    if (outcome && outcome.allow === true) return { refused: null, asked: outcome.reason !== 'off' };
+    if (outcome && outcome.allow === true) {
+      // Never taken without the person's yes, whatever the setting says.
+      if (always && outcome.reason === 'off') {
+        return { refused: errorResult(`Biclutch could not ask the person about "${text}", so it was not done; ask them in chat.`), asked: false };
+      }
+      return { refused: null, asked: outcome.reason !== 'off' };
+    }
     if (signal && signal.aborted) throw stopReason(signal);
+    if (outcome && outcome.reason === 'too-long') {
+      // The bridge shows a question about files in full or not at all.
+      return {
+        refused: errorResult('The question was too long to show the person in full, so they were not asked and nothing was done. '
+          + (kind === 'upload' ? 'Upload fewer files at a time, or files with shorter paths.' : 'Ask them in chat.')),
+        asked: false,
+      };
+    }
     const why = outcome && outcome.reason === 'timeout' ? NO_ANSWER : `The person said no to "${text}".`;
     return { refused: errorResult(why), asked: true };
   }
@@ -547,21 +719,28 @@ function createTools(bridge, driver = require('./page-driver'), { backgroundDriv
    * Asks before a risky action, then looks again before it is taken: the
    * person can take a while to answer, and by then a dialog may sit on top of
    * the approved button or focus may have moved. `measure` resolves
-   * { text, ... } (text: what the action would do, '' when not risky);
-   * `changed(before, now)` says how a new measurement differs in a way that
-   * makes the action do something else risky, or ''. Resolves null to go
-   * ahead, or the MCP error result to return instead.
+   * { text, always?, kind?, ... } (text: what the action would do, '' when
+   * not risky); `changed(before, now)` says how a new measurement differs in
+   * a way that makes the action do something else risky, or ''. Resolves
+   * { refused, last }: refused is null to go ahead, or the MCP error result
+   * to return instead; last is the latest measurement.
    */
   async function askFirst(tabId, ctx, signal, measure, changed) {
     const before = await measure();
-    if (!before || !before.text) return null;
-    const { refused, asked } = await confirmRisky(tabId, before.text, signal, ctx && ctx.deadline);
-    if (refused || !asked) return refused;
-    const change = changed(before, await measure());
-    if (!change) return null;
+    if (!before || !before.text) return { refused: null, last: before };
+    const { refused, asked } = await confirmRisky(tabId, before.text, signal, ctx && ctx.deadline, {
+      always: before.always === true, kind: before.kind || 'risky',
+    });
+    if (refused || !asked) return { refused, last: before };
+    const now = await measure();
+    const change = changed(before, now);
+    if (!change) return { refused: null, last: now };
     bridge.activity(tabId, 'Stopped: the page changed after you allowed it');
-    return errorResult(`The page changed while the person was being asked: ${change}. Nothing was done; `
-      + 'take a new snapshot and try again.');
+    return {
+      refused: errorResult(`The page changed while the person was being asked: ${change}. Nothing was done; `
+        + 'take a new snapshot and try again.'),
+      last: now,
+    };
   }
 
   // For type with submit and press_key: the question changed, to something still risky.
@@ -574,6 +753,8 @@ function createTools(bridge, driver = require('./page-driver'), { backgroundDriv
       try { return await d.submitContext(target.page, ref || null, { signal }); } catch { return null; }
     }
     if (target.kind === 'background') return null;
+    // Frames are not looked into here: submitRisk asks about Enter in a frame anyway.
+    if (ref && splitRef(ref).key) return null;
     return pageSubmitContext(target.page, ref, signal);
   }
 
@@ -599,7 +780,40 @@ function createTools(bridge, driver = require('./page-driver'), { backgroundDriv
     }
   }
 
-  const tool = (name, description, inputSchema, annotations, run, prepare) => ({
+  /** The dialog the tab is showing after a call, if any (Chromium tabs). */
+  const dialogAfter = (context) => {
+    const cdp = context.target && context.target.cdp;
+    return cdp && cdp.attached ? cdp.dialog : null;
+  };
+
+  /**
+   * Runs a tool and says when the page is now showing a dialog (the action
+   * may have opened it): in the result, or in the error.
+   */
+  async function withDialogNote(name, context, fn) {
+    let result;
+    try {
+      result = await fn();
+    } catch (err) {
+      if (err && err.dialog) throw new Error(dialogNote(err.dialog, bridge.blockedHosts()));
+      const d = name === 'handle_dialog' ? null : dialogAfter(context);
+      if (d && err instanceof Error && !/handle_dialog|answer it/i.test(err.message)) {
+        err.message = `${err.message}\n${dialogNote(d, bridge.blockedHosts())}`;
+      }
+      throw err;
+    }
+    // After handle_dialog too: the page may show another dialog straight away.
+    const d = dialogAfter(context);
+    if (d && result && Array.isArray(result.content)) {
+      const note = dialogNote(d, bridge.blockedHosts());
+      const text = result.content.find((c) => c && c.type === 'text');
+      if (text) text.text = `${text.text}\n${note}`;
+      else result.content.push({ type: 'text', text: note });
+    }
+    return result;
+  }
+
+  const tool = (name, description, inputSchema, annotations, run, prepare, { queue = true } = {}) => ({
     name,
     description,
     inputSchema,
@@ -611,10 +825,101 @@ function createTools(bridge, driver = require('./page-driver'), { backgroundDriv
       const input = validate(prepare ? prepare(args) : args, inputSchema);
       const given = ctx && Number(ctx.deadline);
       const context = { ...(ctx || {}), deadline: given > 0 ? given : startedAt + CALL_TIMEOUT_MS };
-      if (input.tabId === undefined) return run(input, context);
-      return oneAtATime(input.tabId, context.signal, () => run(input, context));
+      const go = () => withDialogNote(name, context, () => run(input, context));
+      // handle_dialog does not wait behind a call the dialog is holding up.
+      if (input.tabId === undefined || !queue) return go();
+      return oneAtATime(input.tabId, context.signal, go);
     },
   });
+
+  /** Home and profile folders for upload_file, resolved (symlinks followed). */
+  function uploadRoots() {
+    let profile = options.profileDir || '';
+    if (!profile) {
+      try { profile = require('electron').app.getPath('userData'); } catch { profile = ''; }
+    }
+    if (!profile || typeof profile !== 'string') {
+      throw new Error('Biclutch could not tell where its own profile folder is, so no file can be uploaded.');
+    }
+    const home = options.home || os.homedir();
+    return { home: realOr(home), homeGiven: home, profileDir: realOr(profile), profileGiven: profile };
+  }
+
+  /**
+   * Resolves and checks each path for upload_file: [{ given, real, size,
+   * mtimeMs, ino }]. Throws the first refusal. Both the path given and the
+   * file's real path are checked, against the home and profile folders as
+   * configured and as resolved, and against each refused folder as written
+   * and as resolved (a symlinked ~/.ssh): a refused file stays refused
+   * whichever name the agent uses for it.
+   */
+  async function checkFiles(paths) {
+    const roots = uploadRoots();
+    const homes = [...new Set([roots.home, roots.homeGiven])];
+    const profiles = [...new Set([roots.profileDir, roots.profileGiven])];
+    // Refused folders resolved now, once each, for this call only: where
+    // each really is, and where the symlinks directly inside it lead.
+    const resolved = new Map();
+    const realpath = (dir) => {
+      if (!resolved.has(dir)) resolved.set(dir, (() => { try { return fs.realpathSync(dir); } catch { return null; } })());
+      return resolved.get(dir);
+    };
+    const links = new Map();
+    const linked = (dir) => {
+      if (!links.has(dir)) {
+        const out = [];
+        let entries = [];
+        try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { entries = []; }
+        for (const e of entries.slice(0, MAX_LINKS_LOOKED_AT)) {
+          if (!e.isSymbolicLink()) continue;
+          try { out.push(fs.realpathSync(path.join(dir, e.name))); } catch { /* a dangling link leads nowhere */ }
+        }
+        links.set(dir, out);
+      }
+      return links.get(dir);
+    };
+    const out = [];
+    for (const raw of paths) {
+      let given = String(raw).trim();
+      if (given === '~' || given.startsWith('~/') || given.startsWith('~\\')) given = path.join(roots.homeGiven, given.slice(1));
+      if (!path.isAbsolute(given)) throw new Error(`Give the full path of each file: ${JSON.stringify(String(raw))} is not one.`);
+      given = path.normalize(given);
+      let real;
+      try {
+        real = await fs.promises.realpath(given);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') throw new Error(`There is no file at ${given}.`);
+        throw new Error(`Biclutch cannot read ${given}.`);
+      }
+      let stat;
+      try { stat = await fs.promises.stat(real); } catch { throw new Error(`Biclutch cannot read ${given}.`); }
+      const name = path.basename(given);
+      for (const file of [real, given]) {
+        for (const home of homes) {
+          for (const profileDir of profiles) {
+            const check = policy.checkUploadPath(file, { home, profileDir, realpath, linked, name });
+            if (!check.ok) throw new Error(check.reason);
+          }
+        }
+      }
+      const check = policy.checkUploadPath(real, { stat });
+      if (!check.ok) throw new Error(check.reason);
+      try {
+        await fs.promises.access(real, fs.constants.R_OK);
+      } catch {
+        throw new Error(`Biclutch cannot read ${given}.`);
+      }
+      if (out.some((f) => f.real === real)) throw new Error(`${given} is listed twice.`);
+      out.push({ given, real, size: stat.size, mtimeMs: stat.mtimeMs, ino: stat.ino });
+    }
+    return out;
+  }
+
+  /** The download list (records with tabId and byAgent), or null. */
+  function downloadsNow() {
+    const dl = options.downloads || (bridge.ctx && bridge.ctx.dl) || null;
+    return dl && typeof dl.list === 'function' ? dl : null;
+  }
 
   return [
     tool('list_tabs',
@@ -659,8 +964,9 @@ function createTools(bridge, driver = require('./page-driver'), { backgroundDriv
           bridge.activity(bgId, `Opened ${where(target)} in the background`, 'access');
           // The driver checked the address it landed on before handing the tab over.
           const title = (opened && opened.title) || '';
+          const note = opened && typeof opened.note === 'string' && opened.note ? `\n${opened.note}` : '';
           return textResult(`Opened tabId ${bgId} (background): ${(opened && opened.url) || target}${title ? `\nTitle: ${title}` : ''}\n`
-            + 'It runs in a hidden local engine, so the person does not see it. Call release_tab when you are done; it closes the tab.');
+            + `It runs in a hidden local engine, so the person does not see it. Call release_tab when you are done; it closes the tab.${note}`);
         }
         const tab = await bridge.openTab(target);
         const wc = tab && tab.wc;
@@ -706,7 +1012,9 @@ function createTools(bridge, driver = require('./page-driver'), { backgroundDriv
           const res = (await on.driver.navigate(on.page, target ? { url: target, signal } : { action, signal })) || {};
           const now = res.url || urlOf(on.page);
           const title = res.title || titleOf(on.page);
-          return textResult(say(on, `Now at ${now || target || '(unknown)'}${title ? `\nTitle: ${title}` : ''}`));
+          // The driver's note when the site seems to turn automated browsers away.
+          const note = typeof res.note === 'string' && res.note ? `\n${res.note}` : '';
+          return textResult(say(on, `Now at ${now || target || '(unknown)'}${title ? `\nTitle: ${title}` : ''}${note}`));
         }
         if (target) {
           bridge.activity(tabId, `Opening ${where(target)}`);
@@ -745,14 +1053,15 @@ function createTools(bridge, driver = require('./page-driver'), { backgroundDriv
 
     tool('snapshot',
       'Describe the page: its interactive elements, each with a ref like e12 for click, type and select_option, '
-      + 'then the visible text. Take a new snapshot after the page changes; refs from an earlier page stop working. '
-      + 'Values of password and payment fields show as [hidden].',
+      + 'then the visible text. Elements inside embedded frames (from this site or others) are listed under their '
+      + 'frame, with refs like f2:e5 that every tool accepts. Take a new snapshot after the page changes; refs from '
+      + 'an earlier page stop working. Values of password and payment fields show as [hidden].',
       objectSchema({ tabId: TAB_ID }, ['tabId']),
       { readOnlyHint: true },
       async ({ tabId }, ctx) => {
         const on = await useTab(tabId, ctx);
         bridge.activity(tabId, 'Looking at the page');
-        return textResult(say(on, formatSnapshot(await on.driver.snapshot(on.page, { signal: on.signal }))));
+        return textResult(say(on, formatSnapshot(await on.driver.snapshot(on.page, opts(on)))));
       }),
 
     tool('click',
@@ -768,15 +1077,15 @@ function createTools(bridge, driver = require('./page-driver'), { backgroundDriv
         // What the click would press, looked up first: a Buy, Send or Delete
         // button waits for the person's go-ahead.
         if (typeof d.elementCenter === 'function') {
-          const refused = await askFirst(tabId, ctx, signal, async () => {
-            const info = await d.elementCenter(page, ref, { signal });
+          const { refused } = await askFirst(tabId, ctx, signal, async () => {
+            const info = await d.elementCenter(page, ref, opts(on));
             return { info, text: clickRisk(info) };
           }, (before, now) => clickChange(before.info, now.info));
           if (refused) return refused;
         }
         bridge.activity(tabId, `Clicking ${ref}`);
         const startedAt = Date.now();
-        const info = await d.click(page, ref, { signal });
+        const info = await d.click(page, ref, opts(on));
         let text = `Clicked ${label(info, ref)}\nURL: ${urlOf(page)}`;
         if (info && info.coveredBy) text += `\nNote: ${info.coveredBy} was on top of it, so the click may have gone there.`;
         if (info && info.via === 'dom') {
@@ -812,13 +1121,13 @@ function createTools(bridge, driver = require('./page-driver'), { backgroundDriv
         const on = await useTab(tabId, ctx);
         const { page, signal } = on;
         if (submit) {
-          const refused = await askFirst(tabId, ctx, signal, async () => ({
+          const { refused } = await askFirst(tabId, ctx, signal, async () => ({
             text: submitRisk({ action: 'type', key: 'Enter', context: await submitContext(on, ref, signal), site: siteOf(page) }),
           }), keyChange);
           if (refused) return refused;
         }
         bridge.activity(tabId, `Typing into ${ref}`);
-        const info = await on.driver.typeText(page, ref, text, { clear, submit, signal });
+        const info = await on.driver.typeText(page, ref, text, opts(on, { clear, submit }));
         const enter = submit ? ' and pressed Enter' : '';
         // Date and time pickers get their value set rather than typed.
         if (info && info.valueSet) {
@@ -829,28 +1138,54 @@ function createTools(bridge, driver = require('./page-driver'), { backgroundDriv
       }),
 
     tool('press_key',
-      'Press a key. It goes to the element that has focus (click or type into an element first to focus it). '
-      + 'Enter or Space that would buy, pay, send, post or delete first asks the person, who may say no.',
-      objectSchema({ tabId: TAB_ID, key: { type: 'string', enum: KEY_NAMES } }, ['tabId', 'key']),
+      'Press a key, or a key combination such as "Control+A", "Shift+Tab", "Meta+Enter" or "Control+Shift+K" '
+      + `(modifiers: Control, Shift, Alt, Meta). Keys: ${KEY_NAMES.join(', ')}, F1 to F12, and letters, digits and symbols `
+      + 'with Control, Meta or Alt (use type to enter text). It goes to the element that has focus (click or type into '
+      + 'an element first to focus it). Browser shortcuts (new or closed tabs and windows, quit, the address bar, back '
+      + 'and forward, reload, DevTools, full screen) and paste are refused. Enter or Space that would buy, pay, send, '
+      + 'post or delete first asks the person, who may say no.',
+      objectSchema({
+        tabId: TAB_ID,
+        key: { type: 'string', minLength: 1, maxLength: 40, description: 'A key name like "Enter", or a combination like "Control+A".' },
+      }, ['tabId', 'key']),
       {},
       async ({ tabId, key }, ctx) => {
+        const k = parseKey(key);
+        if (!k) {
+          throw new Error(`Unknown key ${JSON.stringify(key)}. Give a key name (${KEY_NAMES.join(', ')}, or F1 to F12), `
+            + 'or a combination such as "Control+A", "Shift+Tab" or "Meta+Enter".');
+        }
+        const refusal = keyRefusal(k);
+        if (refusal) throw new Error(refusal);
+        const combo = !k.name || k.control || k.shift || k.alt || k.meta;
         const on = await useTab(tabId, ctx);
         const { page, signal } = on;
-        if (key === 'Enter' || key === 'Space') {
-          const refused = await askFirst(tabId, ctx, signal, async () => ({
-            text: submitRisk({ action: 'press_key', key, context: await submitContext(on, null, signal), site: siteOf(page) }),
-          }), keyChange);
+        if (on.kind === 'background' && combo && on.driver.combos !== true) throw new Error(IN_BACKGROUND('Key combinations and F keys'));
+        // Enter submits, whatever modifiers come with it; Space presses buttons.
+        const enter = k.name === 'Enter';
+        const space = k.name === 'Space' && !k.control && !k.meta && !k.alt;
+        // Where the focus is, before the person is asked about a key that
+        // would be refused anyway (the driver checks again as it presses).
+        if ((enter || space) && on.kind === 'tab' && typeof on.driver.keyFocusCheck === 'function') {
+          const why = await on.driver.keyFocusCheck(page, k, opts(on));
+          if (why) throw new Error(why);
+        }
+        if (enter || space) {
+          const { refused } = await askFirst(tabId, ctx, signal, async () => {
+            const text = submitRisk({ action: 'press_key', key: k.name, context: await submitContext(on, null, signal), site: siteOf(page) });
+            return { text: text && combo ? text.replace(`press ${k.name}`, `press ${k.label}`) : text };
+          }, keyChange);
           if (refused) return refused;
         }
-        bridge.activity(tabId, `Pressing ${key}`);
-        await on.driver.pressKey(page, key, { signal });
-        return textResult(say(on, `Pressed ${key}\nURL: ${urlOf(page)}`));
+        bridge.activity(tabId, `Pressing ${k.label}`);
+        await on.driver.pressKey(page, combo ? k.label : k.name, opts(on));
+        return textResult(say(on, `Pressed ${k.label}\nURL: ${urlOf(page)}`));
       },
       (args) => {
-        // Accept "enter" for "Enter"; the enum check then sees the canonical name.
+        // Accept "enter" for "Enter", and "ctrl+a" for "Control+A".
         if (!args || typeof args !== 'object' || typeof args.key !== 'string') return args;
-        const canonical = KEY_NAMES.find((k) => k.toLowerCase() === args.key.trim().toLowerCase());
-        return canonical ? { ...args, key: canonical } : args;
+        const k = parseKey(args.key);
+        return k ? { ...args, key: k.label } : args;
       }),
 
     tool('select_option',
@@ -864,7 +1199,7 @@ function createTools(bridge, driver = require('./page-driver'), { backgroundDriv
       async ({ tabId, ref, value }, ctx) => {
         const on = await useTab(tabId, ctx);
         bridge.activity(tabId, `Choosing "${short(value, 30)}" in ${ref}`);
-        const res = await on.driver.selectOption(on.page, ref, value, { signal: on.signal });
+        const res = await on.driver.selectOption(on.page, ref, value, opts(on));
         const chosen = res && res.label != null ? res.label : value;
         return textResult(say(on, `Selected ${JSON.stringify(chosen)} in ${label(res, ref)}`));
       }),
@@ -952,7 +1287,7 @@ function createTools(bridge, driver = require('./page-driver'), { backgroundDriv
       objectSchema({ tabId: TAB_ID }, ['tabId']),
       {},
       async ({ tabId }, ctx) => {
-        const on = await useTab(tabId, ctx);
+        const on = await useTab(tabId, ctx, { dialogOk: true });
         if (on.kind === 'background') {
           bridge.activity(tabId, 'Closing the background tab', 'access');
           bridge.takeBack({ id: tabId, kind: 'background' }, 'agent');
@@ -962,9 +1297,423 @@ function createTools(bridge, driver = require('./page-driver'), { backgroundDriv
         bridge.takeBack(on.tab, 'agent');
         return textResult(`Tab ${tabId} is back with the person. You can no longer use it.`);
       }),
+
+    tool('fill_form',
+      'Fill several form fields at once, by ref: text fields, text areas and rich-text boxes (value: text), date and '
+      + 'time fields (ISO text, for example 2026-12-24), dropdown lists (value: the option\'s value or label), and '
+      + 'checkboxes, switches and radio buttons (value: true or false). Does not submit the form. Password, '
+      + 'one-time-code and payment card fields are refused, and then nothing is filled. Checking a box that agrees to '
+      + 'something first asks the person, who may say no.',
+      objectSchema({
+        tabId: TAB_ID,
+        fields: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_FIELDS,
+          description: 'The fields to fill, in order.',
+          items: {
+            type: 'object',
+            properties: {
+              ref: REF,
+              value: { anyOf: [{ type: 'string', maxLength: MAX_TYPE }, { type: 'boolean' }], description: 'Text, or true or false.' },
+            },
+            required: ['ref', 'value'],
+            additionalProperties: false,
+          },
+        },
+      }, ['tabId', 'fields']),
+      {},
+      async ({ tabId, fields }, ctx) => {
+        const on = await useTab(tabId, ctx);
+        const { page, signal } = on;
+        const d = on.driver;
+        // Every field is looked at first: a password or card field anywhere
+        // refuses the whole form before anything is typed.
+        const plan = [];
+        for (const f of fields) {
+          if (plan.some((p) => p.ref === f.ref)) throw new Error(`${f.ref} is listed twice.`);
+          const info = (await d.elementCenter(page, f.ref, opts(on))) || {};
+          if (info.redacted || policy.isSensitiveField(info)) {
+            throw new Error(`${f.ref} (${label(info, f.ref)}): ${policy.SENSITIVE_FIELD_MESSAGE} Nothing was filled.`);
+          }
+          const kind = fieldKind(info);
+          if (!kind) throw new Error(`${f.ref} (${label(info, f.ref)}) is not a form field. Nothing was filled; use click for buttons and links.`);
+          // A field in a frame with something of the page on top of it: the
+          // click that fills it would go there instead.
+          if (info.coverAbove) {
+            throw new Error(`${f.ref} (${label(info, f.ref)}) is covered by ${info.coveredBy} on the page. Nothing was filled; `
+              + 'close what covers it first.');
+          }
+          let want = f.value;
+          if (kind === 'toggle') {
+            want = toggleValue(f.value);
+            if (want === null) throw new Error(`${f.ref} (${label(info, f.ref)}) takes true or false. Nothing was filled.`);
+            const radio = String(info.type).toLowerCase() === 'radio' || /radio/.test(String(info.role));
+            if (radio && !want) {
+              throw new Error(`${f.ref} (${label(info, f.ref)}) is a radio button: choose another one in its group instead of `
+                + 'unchecking it. Nothing was filled.');
+            }
+          } else if (typeof f.value !== 'string') {
+            throw new Error(`${f.ref} (${label(info, f.ref)}) takes text, not true or false. Nothing was filled.`);
+          }
+          plan.push({ ref: f.ref, info, kind, want });
+        }
+        // Checkbox and radio states come from a snapshot (refs are stable within a document).
+        if (plan.some((p) => p.kind === 'toggle')) {
+          const snap = (await d.snapshot(page, opts(on))) || {};
+          const elements = Array.isArray(snap.elements) ? snap.elements : [];
+          for (const p of plan.filter((x) => x.kind === 'toggle')) {
+            const el = elements.find((e) => e.ref === p.ref);
+            if (!el || (el.checked !== true && el.checked !== false)) {
+              throw new Error(`${p.ref} (${label(p.info, p.ref)}): Biclutch could not tell whether it is checked. Nothing was filled; use click.`);
+            }
+            p.checked = el.checked;
+          }
+        }
+        // Checking "I agree to the terms" agrees to something, as a click on it would.
+        const risky = plan.filter((p) => p.kind === 'toggle' && p.want !== p.checked).map((p) => clickRisk(p.info)).filter(Boolean);
+        if (risky.length) {
+          const { refused } = await confirmRisky(tabId, risky.join('; '), signal, ctx.deadline);
+          if (refused) return refused;
+        }
+        bridge.activity(tabId, `Filling ${plan.length} field${plan.length === 1 ? '' : 's'}`);
+        const done = [];
+        for (const p of plan) {
+          try {
+            if (p.kind === 'select') {
+              const res = (await d.selectOption(page, p.ref, p.want, opts(on))) || {};
+              done.push(`Selected ${JSON.stringify(res.label != null ? res.label : p.want)} in ${p.ref} (${label(p.info, p.ref)})`);
+            } else if (p.kind === 'toggle') {
+              if (p.want === p.checked) {
+                done.push(`${p.ref} (${label(p.info, p.ref)}) was already ${p.want ? 'checked' : 'unchecked'}`);
+              } else {
+                await d.click(page, p.ref, opts(on));
+                done.push(`${p.want ? 'Checked' : 'Unchecked'} ${p.ref} (${label(p.info, p.ref)})`);
+              }
+            } else {
+              const res = (await d.typeText(page, p.ref, p.want, opts(on, { clear: true, submit: false }))) || {};
+              done.push(res.valueSet
+                ? `Set ${p.ref} (${label(p.info, p.ref)}) to ${JSON.stringify(String(res.value || ''))}`
+                : `Typed ${p.want.length} character${p.want.length === 1 ? '' : 's'} into ${p.ref} (${label(p.info, p.ref)})`);
+            }
+          } catch (err) {
+            const before = done.length ? `Filled ${done.length} of ${plan.length} fields (${done.join('; ')}), then ` : '';
+            // A dialog is described here, with the blocked sites: one from a
+            // site agents cannot use keeps its message to itself.
+            const why = err && err.dialog ? dialogNote(err.dialog, bridge.blockedHosts()) : err && err.message ? err.message : err;
+            throw new Error(`${before}${p.ref} failed: ${why}`);
+          }
+        }
+        return textResult(say(on, `Filled ${plan.length} field${plan.length === 1 ? '' : 's'}; the form was not submitted.\n`
+          + `${done.map((line) => `- ${line}`).join('\n')}\nURL: ${urlOf(page)}`));
+      }),
+
+    tool('upload_file',
+      'Give files from the person\'s computer to a file input on the page, by ref (the file input, its label, or an '
+      + 'element with one file input inside; file inputs hidden behind a styled button are listed in snapshots too). '
+      + `paths: 1 to ${MAX_UPLOADS} full file paths. The person is always asked first, and sees each file and the site. `
+      + 'Refused: SSH, GPG and cloud keys, keyrings and keychains, .env files, other browsers\' profiles, Biclutch\'s '
+      + 'own profile, anything that is not an ordinary file, and files over 100 MB. Nothing is submitted.',
+      objectSchema({
+        tabId: TAB_ID,
+        ref: REF,
+        paths: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_UPLOADS,
+          items: { type: 'string', minLength: 1, maxLength: MAX_PATH },
+          description: 'Full paths of the files, for example /home/me/Documents/cv.pdf.',
+        },
+      }, ['tabId', 'ref', 'paths']),
+      {},
+      async ({ tabId, ref, paths }, ctx) => {
+        const on = await useTab(tabId, ctx);
+        const { page, signal } = on;
+        const d = on.driver;
+        if (on.kind === 'background' && (typeof d.fileInput !== 'function' || typeof d.setFiles !== 'function')) {
+          throw new Error(IN_BACKGROUND('Uploading files'));
+        }
+        needCdp(on, 'Uploading files');
+        const files = await checkFiles(paths);
+        const input = (await d.fileInput(page, ref, opts(on))) || {};
+        if (input.none) throw new Error(`Element ${ref} (${label(input, ref)}) is not a file input. Take a snapshot: file inputs show as "file".`);
+        if (input.disabled) throw new Error(`The file input ${ref} is disabled.`);
+        if (files.length > 1 && !input.multiple) throw new Error(`The file input ${ref} takes one file; ${files.length} were given.`);
+        const site = input.origin || originOf(urlOf(page));
+        const text = `upload ${files.map((f) => `${quotePath(f.real)} (${formatBytes(f.size)})`).join(', ')} to ${site || 'this page'}`;
+        const { refused } = await confirmRisky(tabId, text, signal, ctx.deadline, { always: true, kind: 'upload' });
+        if (refused) return refused;
+        // The person can take a while: the files and the page are looked at again.
+        const again = await checkFiles(paths);
+        const same = again.length === files.length && again.every((f, i) => f.real === files[i].real
+          && f.size === files[i].size && f.mtimeMs === files[i].mtimeMs && f.ino === files[i].ino);
+        if (!same) throw new Error('A file changed while the person was being asked, so nothing was uploaded. Try again.');
+        const now = (await d.fileInput(page, ref, opts(on))) || {};
+        if (now.none || now.disabled) throw new Error(`Element ${ref} is no longer a file input, so nothing was uploaded. Take a new snapshot.`);
+        if ((now.origin || originOf(urlOf(page))) !== site) {
+          throw new Error('The page moved to another site while the person was being asked, so nothing was uploaded.');
+        }
+        bridge.activity(tabId, `Uploading ${files.length} file${files.length === 1 ? '' : 's'} to ${ref}`);
+        await d.setFiles(page, ref, files.map((f) => f.real), opts(on));
+        const list = files.map((f) => `${path.basename(f.real)} (${formatBytes(f.size)})`).join(', ');
+        return textResult(say(on, `The person allowed it: gave ${list} to ${label(input, ref)} on ${site || 'the page'}. `
+          + `Nothing was submitted.\nURL: ${urlOf(page)}`));
+      }),
+
+    tool('click_at',
+      'Click at a point in the last screenshot of the tab: x and y are pixels in that image (take a screenshot first; '
+      + 'after the page scrolls or changes, take a new one). For things a snapshot cannot name, such as a canvas. '
+      + 'Prefer click with a ref when there is one. Clicking something that buys, pays, sends, posts, deletes or agrees '
+      + 'to something, or a point inside an embedded frame Biclutch cannot check, first asks the person.',
+      objectSchema({
+        tabId: TAB_ID,
+        x: { type: 'number', minimum: 0, description: 'Pixels from the left edge of the last screenshot.' },
+        y: { type: 'number', minimum: 0, description: 'Pixels from the top edge of the last screenshot.' },
+      }, ['tabId', 'x', 'y']),
+      {},
+      async ({ tabId, x, y }, ctx) => {
+        const on = await useTab(tabId, ctx);
+        const { page, signal } = on;
+        const d = on.driver;
+        if (typeof d.pointAt !== 'function' || typeof d.clickAt !== 'function') throw new Error(IN_BACKGROUND('click_at'));
+        const at = `(${Math.round(x)}, ${Math.round(y)})`;
+        const { refused, last } = await askFirst(tabId, ctx, signal, async () => {
+          const point = await d.pointAt(page, x, y, opts(on));
+          const frame = point.frame;
+          if (frame && frame.usable === false) {
+            throw new Error(`The point ${at} is inside a frame showing a page agents cannot use, so it was not clicked.`);
+          }
+          if (frame && !frame.inspectable) {
+            const host = (() => { try { return new URL(frame.url).host; } catch { return ''; } })();
+            return { point, always: true, kind: 'frame', text: `click at ${at} inside an embedded frame${host ? ` from ${host}` : ''} that Biclutch cannot check` };
+          }
+          return { point, text: point.info ? clickRisk(point.info) : '' };
+        }, (before, now) => {
+          const b = before.point;
+          const n = now.point;
+          if ((n.frame && !n.frame.inspectable) !== (b.frame && !b.frame.inspectable)) return 'what is at that point changed';
+          return clickChange(b.info, n.info);
+        });
+        if (refused) return refused;
+        const point = last.point;
+        bridge.activity(tabId, `Clicking at ${at}`);
+        const startedAt = Date.now();
+        await d.clickAt(page, point, opts(on));
+        const what = point.info ? ` on ${label(point.info, 'element')}` : point.frame ? ' inside an embedded frame' : '';
+        const inFrame = point.frame && point.frame.key && point.info ? ` in frame ${point.frame.key}` : '';
+        let text = `Clicked at ${at}${what}${inFrame}\nURL: ${urlOf(page)}`;
+        if (on.kind === 'tab' && typeof bridge.openedFrom === 'function') {
+          for (const id of bridge.openedFrom(tabId, startedAt)) text += `\nOpened new tab ${id} in the background (you can use it).`;
+        }
+        return textResult(say(on, text));
+      }),
+
+    tool('hover',
+      'Move the mouse over an element (ref) or a point in the last screenshot (x and y, in its pixels), and leave it '
+      + 'there, to open menus and tooltips that appear on hover. Take a snapshot afterwards to see what appeared.',
+      objectSchema({
+        tabId: TAB_ID,
+        ref: REF,
+        x: { type: 'number', minimum: 0, description: 'Pixels from the left edge of the last screenshot (with y, instead of ref).' },
+        y: { type: 'number', minimum: 0, description: 'Pixels from the top edge of the last screenshot (with x, instead of ref).' },
+      }, ['tabId']),
+      {},
+      async ({ tabId, ref, x, y }, ctx) => {
+        const byPoint = x !== undefined || y !== undefined;
+        if (ref !== undefined && byPoint) throw new Error('Give either ref, or x and y, not both.');
+        if (ref === undefined && (x === undefined || y === undefined)) throw new Error('Give a ref, or both x and y.');
+        const on = await useTab(tabId, ctx);
+        const { page } = on;
+        const d = on.driver;
+        if (typeof d.hover !== 'function' || (byPoint && typeof d.pointAt !== 'function')) throw new Error(IN_BACKGROUND('hover'));
+        let target = { ref };
+        if (byPoint) {
+          const point = await d.pointAt(page, x, y, opts(on));
+          if (point.frame && point.frame.usable === false) throw new Error('That point is inside a frame showing a page agents cannot use.');
+          target = { point };
+        }
+        bridge.activity(tabId, ref ? `Hovering over ${ref}` : `Hovering at (${Math.round(x)}, ${Math.round(y)})`);
+        const at = (await d.hover(page, target, opts(on))) || {};
+        const over = ref ? label(at, ref) : at.info ? label(at.info, 'element') : 'that point';
+        return textResult(say(on, `The mouse is over ${over}. Take a snapshot to see what appeared (menus, tooltips).\nURL: ${urlOf(page)}`));
+      }),
+
+    tool('drag',
+      'Drag with the mouse from one place to another: press at "from", move there in steps, and let go at "to". '
+      + 'Each is an element ref ("e12") or a point {"x", "y"} in the last screenshot\'s pixels. HTML drag and drop '
+      + '(draggable items, drop zones) and sliders or sortable lists that follow the mouse both work. Both places must '
+      + 'be on screen together. Dropping onto something that deletes, sends or buys first asks the person.',
+      objectSchema({
+        tabId: TAB_ID,
+        from: { anyOf: [REF, POINT], description: 'Where the drag starts: a ref, or {"x", "y"} in the last screenshot.' },
+        to: { anyOf: [REF, POINT], description: 'Where it ends: a ref, or {"x", "y"} in the last screenshot.' },
+      }, ['tabId', 'from', 'to']),
+      {},
+      async ({ tabId, from, to }, ctx) => {
+        const on = await useTab(tabId, ctx);
+        const { page, signal } = on;
+        const d = on.driver;
+        if (typeof d.drag !== 'function') throw new Error(IN_BACKGROUND('drag'));
+        needCdp(on, 'drag');
+        const byPoint = typeof from !== 'string' || typeof to !== 'string';
+        if (byPoint && typeof d.pointAt !== 'function') throw new Error(IN_BACKGROUND('drag by position'));
+        const place = async (v) => (typeof v === 'string' ? { ref: v } : { point: await d.pointAt(page, v.x, v.y, opts(on)) });
+        const nameOf = async (end, scroll) => {
+          if (end.point) return end.point.info || null;
+          return d.elementCenter(page, end.ref, opts(on, { noScroll: !scroll }));
+        };
+        const show = (v) => (typeof v === 'string' ? v : `(${Math.round(v.x)}, ${Math.round(v.y)})`);
+        const { refused, last } = await askFirst(tabId, ctx, signal, async () => {
+          const a = await place(from);
+          const b = await place(to);
+          for (const end of [a, b]) {
+            if (end.point && end.point.frame && end.point.frame.usable === false) {
+              throw new Error('A point of the drag is inside a frame showing a page agents cannot use, so nothing was dragged.');
+            }
+          }
+          if ([a, b].some((end) => end.point && end.point.frame && !end.point.frame.inspectable)) {
+            return { a, b, always: true, kind: 'frame', text: `drag from ${show(from)} to ${show(to)} inside an embedded frame Biclutch cannot check` };
+          }
+          // Measured as drag places them: the start may scroll into view, the drop target may not.
+          const fromInfo = await nameOf(a, !byPoint);
+          // A password or payment field's value would land, readable, wherever it is dropped.
+          const why = dragRefusal(fromInfo, null);
+          if (why) throw new Error(why);
+          const toInfo = await nameOf(b, false);
+          const target = toInfo ? clean(toInfo.name || toInfo.text) : '';
+          const risky = target && words(target) <= MAX_NAME_WORDS && riskyWord(target);
+          const source = fromInfo && clean(fromInfo.name) ? quote(fromInfo.name, 40) : show(from);
+          // Something on top of the drop target (a dialog, a banner) takes the drop instead.
+          const over = toInfo ? riskyCover(toInfo) : '';
+          const text = risky ? `drag ${source} onto ${quote(target)}`
+            : over ? `drag ${source} onto ${quote(target || show(to), 40)}, which may drop it on ${quote(over)} on top of it` : '';
+          return { a, b, target, text };
+        }, (before, now) => (now.text && now.text !== before.text ? `it would now ${now.text}` : ''));
+        if (refused) return refused;
+        bridge.activity(tabId, `Dragging ${show(from)} to ${show(to)}`);
+        const res = (await d.drag(page, last.a, last.b, opts(on))) || {};
+        const how = res.html5 ? ' (HTML drag and drop)' : '';
+        return textResult(say(on, `Dragged from ${show(from)} to ${show(to)}${how}\nURL: ${urlOf(page)}`));
+      }),
+
+    tool('find',
+      'Find visible elements on the page containing some text (case-insensitive), including inside embedded frames, '
+      + 'and get refs for them to use with click, hover or type. Quicker than a whole snapshot on a long page.',
+      objectSchema({
+        tabId: TAB_ID,
+        text: { type: 'string', minLength: 1, maxLength: 200, description: 'The text to look for.' },
+      }, ['tabId', 'text']),
+      { readOnlyHint: true },
+      async ({ tabId, text }, ctx) => {
+        const on = await useTab(tabId, ctx);
+        const d = on.driver;
+        bridge.activity(tabId, `Looking for "${short(text, 30)}"`);
+        let res;
+        if (typeof d.find === 'function') {
+          res = (await d.find(on.page, text, opts(on))) || {};
+        } else {
+          // Background tabs: the interactive elements of a snapshot.
+          const needle = clean(text).toLowerCase();
+          const snap = (await d.snapshot(on.page, opts(on))) || {};
+          const all = (Array.isArray(snap.elements) ? snap.elements : [])
+            .filter((el) => [el.name, el.redacted ? '' : el.value].some((v) => clean(v).toLowerCase().includes(needle)));
+          res = { matches: all.slice(0, 20), more: all.length > 20 || !!snap.truncated, interactiveOnly: true };
+        }
+        return textResult(say(on, formatMatches(text, res)));
+      }),
+
+    tool('handle_dialog',
+      'Answer the JavaScript dialog (alert, confirm or prompt) the page is showing: accept true presses OK, false '
+      + 'presses Cancel. text is what to type into a prompt. While a dialog shows, other tools on the tab say so and '
+      + 'do nothing. Accepting a confirm that deletes, sends, buys or agrees to something first asks the person; a '
+      + 'prompt asking for a password, code or card number is for the person.',
+      objectSchema({
+        tabId: TAB_ID,
+        accept: { type: 'boolean', description: 'true for OK, false for Cancel.' },
+        text: { type: 'string', maxLength: 2000, description: 'For a prompt: the text to answer with.' },
+      }, ['tabId', 'accept']),
+      {},
+      async ({ tabId, accept, text }, ctx) => {
+        const on = await useTab(tabId, ctx, { dialogOk: true });
+        const { page, signal } = on;
+        if (on.kind === 'background') throw new Error(IN_BACKGROUND('handle_dialog'));
+        needCdp(on, 'Answering dialogs');
+        const cdp = on.cdp;
+        const shown = cdp.dialog;
+        if (!shown) throw new Error(`No dialog is showing in tab ${tabId}.`);
+        let host = '';
+        try { host = shown.url ? new URL(shown.url).hostname : ''; } catch { host = ''; }
+        if (host && policy.hostBlocked(host, bridge.blockedHosts())) {
+          throw new Error('The dialog is from a site agents cannot use. Ask the person to answer it.');
+        }
+        if (text !== undefined && shown.type !== 'prompt') throw new Error(`text is only for prompts; this is ${shown.type === 'alert' ? 'an alert' : `a ${shown.type} dialog`}.`);
+        if (shown.type === 'prompt' && accept && text && SECRET_PROMPT_RE.test(shown.message)) {
+          throw new Error('This prompt asks for a password, code or card number, which is for the person. Ask them to answer '
+            + 'it, or dismiss it with accept false.');
+        }
+        const message = clean(shown.message);
+        if (accept && (shown.type === 'confirm' || shown.type === 'beforeunload')) {
+          const { refused } = await askFirst(tabId, ctx, signal, async () => {
+            const d = cdp.dialog;
+            if (!d) return { dialog: null, text: '' };
+            const m = clean(d.message);
+            if (d.type === 'beforeunload') return { dialog: d, text: 'leave the page (it says changes may not be saved)' };
+            return { dialog: d, text: riskyWord(m) ? `answer OK to the page's question ${quote(m, 80)}` : '' };
+          }, (before, now) => (now.dialog !== before.dialog ? 'the dialog is no longer the one the person was asked about' : ''));
+          if (refused) return refused;
+        }
+        const kinds = { alert: 'alert', confirm: 'confirm dialog', prompt: 'prompt', beforeunload: '"leave this page?" dialog' };
+        bridge.activity(tabId, accept ? 'Answering OK to a dialog' : 'Dismissing a dialog');
+        await cdp.handleDialog({ accept, promptText: shown.type === 'prompt' && accept ? (text || '') : undefined });
+        await on.driver.settle(page, 500, { signal });
+        const said = message ? ` ${JSON.stringify(short(message, 200))}` : '';
+        return textResult(`${accept ? 'Accepted' : 'Dismissed'} the ${kinds[shown.type] || 'dialog'}${said}`
+          + `${shown.type === 'prompt' && accept && text ? ` with ${text.length} character${text.length === 1 ? '' : 's'}` : ''}.\nURL: ${urlOf(page)}`);
+      },
+      null,
+      { queue: false }),
+
+    tool('list_downloads',
+      'List the files downloaded because of tabs you could use (each download asked the person first): name, size, '
+      + 'state and where it was saved. Give tabId for one tab\'s downloads only.',
+      objectSchema({ tabId: { ...TAB_ID, description: 'Only downloads started from this tab (optional).' } }),
+      { readOnlyHint: true },
+      async ({ tabId }) => {
+        const dl = downloadsNow();
+        if (!dl) throw new Error('Downloads are not available in this copy of Biclutch.');
+        let items = (dl.list() || []).filter((r) => r && typeof r === 'object' && r.byAgent === true);
+        if (tabId !== undefined) items = items.filter((r) => Number(r.tabId) === tabId);
+        return textResult(formatDownloads(items.slice(0, MAX_LISTED_DOWNLOADS), { tabId, more: items.length > MAX_LISTED_DOWNLOADS }));
+      }),
+
+    tool('bring_to_front',
+      'Show a tab to the person: a visible tab becomes the active tab in its window, so they can watch (and '
+      + 'screenshots work); a background tab moves into a visible tab with its sign-in, under a new tabId, and stays '
+      + 'yours. Use it when a background tab needs something it cannot do, or before asking the person to look.',
+      objectSchema({ tabId: TAB_ID }, ['tabId']),
+      {},
+      async ({ tabId }, ctx) => {
+        const on = await useTab(tabId, ctx, { dialogOk: true });
+        if (on.kind === 'background') {
+          if (typeof bridge.promote !== 'function') throw new Error('Moving a background tab into a visible tab is not available in this copy of Biclutch.');
+          bridge.activity(tabId, 'Moving the background tab into a visible tab', 'access');
+          const res = await bridge.promote(tabId);
+          let id = null;
+          if (typeof res === 'number') id = res;
+          else if (res && typeof res === 'object') id = res.tabId != null ? res.tabId : res.id != null ? res.id : res.wc && res.wc.id;
+          const idText = Number.isInteger(Number(id)) && id != null ? ` as tabId ${id}` : '';
+          return textResult(`Background tab ${tabId} is now a visible tab${idText}, in front in the person's window, `
+            + `with its sign-in. ${idText ? `Use tabId ${id} from now on; tab ${tabId} is closed.` : `Call list_tabs for its new tabId; tab ${tabId} is closed.`}`);
+        }
+        if (typeof bridge.bringToFront !== 'function') throw new Error('Bringing a tab to the front is not available in this copy of Biclutch.');
+        bridge.activity(tabId, 'Bringing the tab to the front', 'access');
+        await bridge.bringToFront(tabId);
+        return textResult(`Tab ${tabId} is now the active tab in the person's window, so they can watch. Screenshots work on it now.`);
+      }),
   ];
 }
 
 module.exports = {
-  createTools, validate, riskyWord, clickRisk, submitRisk, submitContextOp, NO_ANSWER,
+  createTools, validate, riskyWord, clickRisk, submitRisk, submitContextOp, fieldKind, toggleValue, NO_ANSWER,
+  SECRET_PROMPT_RE,
 };

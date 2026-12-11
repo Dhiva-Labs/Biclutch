@@ -36,6 +36,13 @@ const PRESETS = {
 Only the Claude models are hard-coded. Every other provider lists its models through
 `GET {baseUrl}/models` (`listModels`), and the person can also type a model name.
 
+Ollama and LM Studio talk to a fixed port on 127.0.0.1. Biclutch can't tell which program is
+listening there, so any program on this computer that takes that port first receives the
+conversation, including page text the assistant reads. A cloud provider's key is never sent to
+a local or custom address: presets that need a key always use their own base URL. The assistant
+only sends to the provider and address chosen in Settings. Choose a local preset only when you
+run that server yourself.
+
 ### `anthropic.js`: Claude provider
 
 It uses the official `@anthropic-ai/sdk`.
@@ -93,6 +100,12 @@ Plain `fetch` (Node 24, built in), no new dependency.
     follows the tool messages. When `vision` is false, the screenshot tool result text says
     the model can't see images, so it should use snapshot.
 - `finish_reason`: `tool_calls` runs the tools and continues; `stop` means done; `length` is an error.
+- A 200 reply that holds no chat reply is an error, never an empty answer:
+  - "<label> sent something that isn't a chat reply: \"<excerpt>\"" for an HTML page, JSON of
+    another shape, or text with no chat chunk. The excerpt is one line, with markup dropped and
+    the key and bearer tokens masked.
+  - "<label> sent an empty reply."
+  - "<label> sent a reply that isn't valid JSON." for a body labelled `application/json` that doesn't parse.
 - Unparseable `function.arguments` becomes the tool result text
   `Tool input was not valid JSON; try again.`.
 - HTTP errors:
@@ -118,9 +131,10 @@ class Assistant {
 - `tools` are the MCP tool definitions from `createTools(bridge, driver)`. The loop calls
   `tool.handler(args, { signal })` directly. The access checks and never-expose rules in the
   tools apply unchanged, so the panel can use only handed-over tabs or tabs it opened itself.
-- `tabContext` is `{ tabId, title, url, access }` for the tab the person is looking at. It is
-  added to the person's message as a short preamble, such as
-  `[Current tab 12: "Inbox" https://mail.example.com: handed over]`. It never goes in the system prompt.
+- `tabContext` is `{ tabId, title, url, access }` for the tab the person is looking at. Only its
+  id and the assistant's access go in the person's message, as a short preamble such as
+  `[Current tab 12: handed over]`. The page sets the title and address, so they never go in the
+  person's turn or the system prompt. The model reads them in tool results (`list_tabs`, `snapshot`).
 - Events passed to `onEvent`:
   - `{ type: 'start' }`
   - `{ type: 'text', delta }`
@@ -169,12 +183,21 @@ async function runStdioBridge({ settingsFile, input, output, fetchImpl, errorLog
   (`agents.port` is 0 until then). A missing, zero or invalid port means Biclutch is not
   running, so the token is never sent to a guessed port where another program could be
   listening.
+- **Only to a running Biclutch.** Settings keep the port after Biclutch quits or crashes. So
+  before sending the token, read `agent-server.json` next to `settingsFile`. Biclutch writes it
+  (`{ pid, port, startedAt }`, mode `0600`) while its MCP server listens and removes it when the
+  server stops. The token is sent only when `pid` is a live process and `port` equals
+  `agents.port`. Otherwise the request gets the not-running error, with one of these details on
+  `errorLog`: no `agent-server.json` next to the settings file, it cannot be read, it is not
+  valid JSON, it has no valid pid, the process (pid N) is not running, or it names port X
+  while the settings say Y.
 - Requests (with an `id`) write the server's JSON reply plus `\n`. Notifications (no `id`)
   and the client's own responses write nothing.
 - A request gets the JSON-RPC error
   `{ code: -32000, message: 'Biclutch is not running with "Browse with agents" turned on. Open Biclutch and choose Browse with agents.' }`
   when `mode !== 'agents'`, the settings file is missing or not JSON, the port is missing,
-  zero or invalid, there is no token yet, or the connection is refused.
+  zero or invalid, there is no token yet, `agent-server.json` does not show a running
+  Biclutch on that port, or the connection is refused.
   A 401 gets `{ code: -32000, message: 'Biclutch rejected the connection token.' }`.
   No reply within 120 s gets `Biclutch did not answer within 120 s.`
 - Messages are handled in order, one at a time. Invalid JSON lines get the JSON-RPC parse
@@ -187,12 +210,22 @@ async function runStdioBridge({ settingsFile, input, output, fetchImpl, errorLog
 function claudeDesktopConfigPath({ platform, env, homedir })
 // linux:  $XDG_CONFIG_HOME/Claude/claude_desktop_config.json, or ~/.config/Claude/claude_desktop_config.json
 // darwin: ~/Library/Application Support/Claude/claude_desktop_config.json
-// win32:  %APPDATA%\Claude\claude_desktop_config.json
-function desktopStatus({ configPath })                     // { path, exists, installed, entry }
+// win32:  see below
+function desktopStatus({ configPath, command, args })     // { path, exists, installed, entry, stale? }
 function installDesktopEntry({ configPath, command, args }) // sets mcpServers.biclutch = { command, args }
 function removeDesktopEntry({ configPath })
 ```
 
+- On Windows the config is looked up in this order: the Microsoft Store build's own copy,
+  `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Roaming\Claude\claude_desktop_config.json`, when it
+  exists; else `%APPDATA%\Claude\claude_desktop_config.json` when that exists; else a new file in the
+  Store build's `LocalCache\Roaming\Claude` folder when that folder exists; else
+  `%APPDATA%\Claude\claude_desktop_config.json`.
+- `stale` (only when `command` is given) is true when the existing entry runs another command or
+  other args; installing again updates it, and Settings offers that.
+- A config file or folder that is a link to something missing is never replaced: "Claude Desktop's
+  config file is a link to a file that doesn't exist; fix or remove the link first." (or "config
+  folder ... to a folder").
 - Keep every other key and server untouched.
 - An invalid JSON file is never overwritten: throw "Claude Desktop's config file isn't valid JSON; fix it first."
 - Write a backup (`.bak`) before changing an existing file, and write atomically (tmp file + rename).

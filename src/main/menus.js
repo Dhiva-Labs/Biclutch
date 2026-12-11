@@ -5,6 +5,10 @@
 const { Menu, clipboard, app } = require('electron');
 const { searchUrl } = require('./omni');
 
+// macOS takes the first menu as the app's own and keeps Cmd+Tab (app
+// switcher), Cmd+H (hide) and F11 (show desktop) for itself; see template().
+const IS_MAC = process.platform === 'darwin';
+
 function buildMenus(ctx) {
   const withWin = (fn) => () => {
     const w = ctx.wm.focused();
@@ -83,6 +87,9 @@ function buildMenus(ctx) {
   }
 
   const template = () => [
+    // macOS: the app's own menu comes first (About, Hide Cmd+H, Quit Cmd+Q);
+    // without it, File would be shown as that menu.
+    ...(IS_MAC ? [{ role: 'appMenu' }] : []),
     {
       label: 'File',
       submenu: [
@@ -94,8 +101,8 @@ function buildMenus(ctx) {
         { label: 'Close Tab', accelerator: 'CmdOrCtrl+W', click: actions.closeTab },
         { type: 'separator' },
         { label: 'Print…', accelerator: 'CmdOrCtrl+P', click: actions.print },
-        { type: 'separator' },
-        { label: 'Quit', accelerator: 'CmdOrCtrl+Q', click: () => app.quit() },
+        // On macOS Quit is in the app menu.
+        ...(IS_MAC ? [] : [{ type: 'separator' }, { label: 'Quit', accelerator: 'CmdOrCtrl+Q', click: () => app.quit() }]),
       ],
     },
     {
@@ -120,7 +127,7 @@ function buildMenus(ctx) {
         { type: 'separator' },
         { label: 'Reader View', accelerator: 'CmdOrCtrl+Alt+R', click: actions.reader },
         { type: 'separator' },
-        { label: 'Full Screen', accelerator: 'F11', click: actions.fullscreen },
+        { label: 'Full Screen', accelerator: IS_MAC ? 'Ctrl+Cmd+F' : 'F11', click: actions.fullscreen },
         { label: 'Developer Tools', accelerator: 'F12', click: actions.devtools },
         { label: 'Developer Tools (Ctrl)', accelerator: 'CmdOrCtrl+Shift+I', click: actions.devtools, visible: false },
       ],
@@ -134,8 +141,9 @@ function buildMenus(ctx) {
         { type: 'separator' },
         { label: 'Focus Address Bar', accelerator: 'CmdOrCtrl+L', click: actions.focusOmni },
         { type: 'separator' },
-        { label: 'Next Tab', accelerator: 'CmdOrCtrl+Tab', click: actions.nextTab },
-        { label: 'Previous Tab', accelerator: 'CmdOrCtrl+Shift+Tab', click: actions.prevTab },
+        // Ctrl on every platform: Cmd+Tab switches apps on macOS.
+        { label: 'Next Tab', accelerator: 'Ctrl+Tab', click: actions.nextTab },
+        { label: 'Previous Tab', accelerator: 'Ctrl+Shift+Tab', click: actions.prevTab },
         ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => ({
           label: `Tab ${n}`, accelerator: `CmdOrCtrl+${n}`, visible: false,
           click: () => actions.tabIndex(n - 1),
@@ -147,7 +155,8 @@ function buildMenus(ctx) {
       submenu: [
         { label: 'Bookmark This Page', accelerator: 'CmdOrCtrl+D', click: actions.bookmark },
         { label: 'Bookmarks', accelerator: 'CmdOrCtrl+Shift+O', click: () => actions.openPage('bookmarks') },
-        { label: 'History', accelerator: 'CmdOrCtrl+H', click: () => actions.openPage('history') },
+        // Cmd+H hides the app on macOS; Cmd+Y is History there, as in other browsers.
+        { label: 'History', accelerator: IS_MAC ? 'Cmd+Y' : 'CmdOrCtrl+H', click: () => actions.openPage('history') },
         { label: 'Downloads', accelerator: 'CmdOrCtrl+J', click: () => actions.openPage('downloads') },
         { label: 'Agent Activity', click: () => actions.openPage('activity') },
         { type: 'separator' },
@@ -164,6 +173,8 @@ function buildMenus(ctx) {
         { label: 'Agent Activity', click: () => actions.openPage('activity') },
       ],
     },
+    // macOS: the standard Window menu (Minimize Cmd+M, Zoom, Bring All to Front).
+    ...(IS_MAC ? [{ role: 'windowMenu' }] : []),
   ];
 
   Menu.setApplicationMenu(Menu.buildFromTemplate(template()));
@@ -223,7 +234,14 @@ function buildMenus(ctx) {
     if (params.mediaType === 'image' && params.srcURL) {
       items.push(
         { label: 'Open Image in New Tab', click: () => fwin.tabs.create(params.srcURL, { background: true }) },
-        { label: 'Save Image', click: () => tab.wc.downloadURL(params.srcURL) },
+        {
+          label: 'Save Image',
+          click: () => {
+            // The person's own download: not asked about in a tab an agent can use.
+            ctx.dl.markPersonDownload(tab.wc, params.srcURL);
+            tab.wc.downloadURL(params.srcURL);
+          },
+        },
         { label: 'Copy Image', click: () => tab.wc.copyImageAt(params.x, params.y) },
         { label: 'Copy Image Address', click: () => clipboard.writeText(params.srcURL) },
         { type: 'separator' },

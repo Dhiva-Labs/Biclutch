@@ -18,21 +18,42 @@ function formatElement(el) {
   else if (el.checked === 'mixed') line += ' checked=mixed';
   else if (el.checked === false) line += ' unchecked';
   if (el.disabled) line += ' disabled';
+  if (el.hidden) line += ' (hidden)';
   if (el.href) line += ` -> ${el.href}`;
   return line;
+}
+
+/** The header line of a frame in a snapshot: "--- frame f2: https://maps.example/embed ---". */
+function frameHeader(f) {
+  if (!f.usable) return `--- frame ${f.key}: a page agents cannot use (left out) ---`;
+  let line = `--- frame ${f.key}: ${f.url || '(no address)'}`;
+  if (f.skipped) line += ' (not looked into: too many frames or elements)';
+  else if (f.error) line += ` (${f.error})`;
+  return `${line} ---`;
 }
 
 function formatSnapshot(snapshot) {
   const s = snapshot || {};
   const elements = Array.isArray(s.elements) ? s.elements : [];
+  const frames = Array.isArray(s.frames) ? s.frames : [];
   const lines = [`Page: ${s.title || '(untitled)'}`, `URL: ${s.url || ''}`];
-  if (elements.length) {
-    for (const el of elements) lines.push(formatElement(el));
+  const own = elements.filter((el) => !el.frame);
+  if (own.length) {
+    for (const el of own) lines.push(formatElement(el));
   } else {
     lines.push('(no interactive elements)');
   }
+  // Elements inside frames, under their frame; refs like f2:e5 work in every tool.
+  for (const f of frames) {
+    lines.push(frameHeader(f));
+    for (const el of elements) if (el.frame === f.key) lines.push(formatElement(el));
+  }
+  if (s.framesNote) lines.push(`--- ${s.framesNote} ---`);
   lines.push('--- text ---', s.text || '(no text)');
-  if (s.truncated) {
+  for (const f of frames) {
+    if (f.usable && f.text) lines.push(`--- frame ${f.key} text ---`, f.text);
+  }
+  if (s.truncated || frames.some((f) => f.truncated)) {
     lines.push('--- truncated: elements far from the visible area or text past the limit were left out. '
       + 'Scroll and take a new snapshot, or use read_page for the full text. ---');
   }
@@ -70,4 +91,62 @@ function formatTabs(list) {
   return lines.join('\n');
 }
 
-module.exports = { formatSnapshot, formatElement, formatPageText, formatHidden, formatTabs, NO_TABS_HINT };
+/** "512 B", "1.4 KB", "23.0 MB": a file size for the person and the agent. */
+function formatBytes(n) {
+  const size = Number(n);
+  if (!Number.isFinite(size) || size < 0) return 'unknown size';
+  if (size < 1024) return `${size} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let v = size / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(1)} ${units[i]}`;
+}
+
+/** find's result: one line per element (with its text when that differs from its name). */
+function formatMatches(text, res) {
+  const r = res || {};
+  const matches = Array.isArray(r.matches) ? r.matches : [];
+  const what = quote(text);
+  if (!matches.length) {
+    const lines = [r.interactiveOnly ? `No interactive element mentions ${what}. Use read_page to search the text.`
+      : `No visible element contains ${what}.`];
+    if (r.framesNote) lines.push(r.framesNote);
+    return lines.join('\n');
+  }
+  const lines = [`Found ${matches.length} element${matches.length === 1 ? '' : 's'} containing ${what}:`];
+  for (const m of matches) {
+    let line = formatElement(m);
+    if (m.text) line += ` text=${quote(m.text)}`;
+    lines.push(line);
+  }
+  if (r.more) lines.push('--- more matches were left out: give longer text, or take a snapshot ---');
+  if (r.framesNote) lines.push(r.framesNote);
+  return lines.join('\n');
+}
+
+const DOWNLOAD_STATES = { running: 'downloading', progressing: 'downloading', paused: 'paused', done: 'finished', cancelled: 'cancelled', interrupted: 'failed' };
+
+/** list_downloads' result. `items` are download records: { filename, size, received, state, path, tabId }. */
+function formatDownloads(items, { tabId, more = false } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const where = tabId !== undefined ? ` from tab ${tabId}` : '';
+  if (!list.length) return `No downloads${where} were caused by tabs you could use.`;
+  const lines = [`Downloads${where} caused by tabs you could use (newest first):`];
+  for (const r of list) {
+    const state = DOWNLOAD_STATES[r.state] || String(r.state || 'unknown');
+    const size = Number(r.size) > 0 ? formatBytes(r.size) : 'unknown size';
+    const progress = state === 'downloading' && Number(r.size) > 0 ? `, ${Math.floor((Number(r.received) / Number(r.size)) * 100)}%` : '';
+    const from = r.tabId !== undefined && r.tabId !== null && tabId === undefined ? `, from tab ${r.tabId}` : '';
+    lines.push(`- ${quote(r.filename || '(no name)')} (${size}, ${state}${progress}${from}) saved to ${r.path || '(not saved)'}`);
+  }
+  if (more) lines.push('--- older downloads were left out ---');
+  return lines.join('\n');
+}
+
+module.exports = {
+  formatSnapshot, formatElement, formatPageText, formatHidden, formatTabs, formatBytes, formatMatches, formatDownloads, NO_TABS_HINT,
+};

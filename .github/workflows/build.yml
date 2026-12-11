@@ -1,7 +1,8 @@
 name: Build
 
-# Builds the Biclutch installers on a runner of each target architecture,
-# runs the unit tests and (on Linux) the in-app smoke suite, and keeps the
+# Builds the Biclutch installers on a runner of each target architecture
+# (Linux, Windows, macOS), runs the unit tests and (on Linux) the in-app smoke
+# suite, checks the Electron fuses of every packaged app, and keeps the
 # installers as workflow artifacts. On a v* tag it then drafts a GitHub
 # release with all of them, for a person to review and publish.
 #
@@ -163,6 +164,38 @@ jobs:
           has_engine "$check/tar"
           rm -rf "$check"
 
+      # The fuses electron-builder flips (package.json > build.electronFuses):
+      # no ELECTRON_RUN_AS_NODE, NODE_OPTIONS or --inspect, encrypted cookies,
+      # app code only from the integrity-checked app.asar. Linux has no ASAR
+      # integrity check yet (macOS and Windows do); the fuse is set anyway.
+      - name: Check the Electron fuses
+        run: |
+          unpacked=(dist/linux*-unpacked)
+          test "${#unpacked[@]}" -eq 1
+          out=$(npx --no-install @electron/fuses read --app "${unpacked[0]}/biclutch")
+          echo "$out"
+          for want in "RunAsNode is Disabled" "EnableNodeOptionsEnvironmentVariable is Disabled" \
+            "EnableNodeCliInspectArguments is Disabled" "EnableCookieEncryption is Enabled" \
+            "EnableEmbeddedAsarIntegrityValidation is Enabled" "OnlyLoadAppFromAsar is Enabled"; do
+            grep -qF "$want" <<<"$out" || { echo "::error::fuse not set: $want"; exit 1; }
+          done
+
+      # `biclutch --mcp-stdio` from the fused app must still answer JSON-RPC
+      # (it never relies on ELECTRON_RUN_AS_NODE). With no browser running it
+      # answers initialize with "not running", which is enough to prove it.
+      # --password-store=basic keeps it away from any keyring.
+      - name: Check the packaged stdio bridge
+        timeout-minutes: 3
+        run: |
+          unpacked=(dist/linux*-unpacked)
+          test "${#unpacked[@]}" -eq 1
+          profile="$RUNNER_TEMP/stdio-profile"
+          mkdir -p "$profile"
+          reply=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' \
+            | "${unpacked[0]}/biclutch" --mcp-stdio --no-sandbox --password-store=basic --profile-dir="$profile")
+          echo "$reply"
+          grep -q '"jsonrpc":"2.0"' <<<"$reply" || { echo "::error::the stdio bridge wrote no JSON-RPC reply"; exit 1; }
+
       - name: Upload packages
         uses: actions/upload-artifact@v7
         with:
@@ -245,6 +278,19 @@ jobs:
           test -f dist/win-unpacked/resources/THIRD_PARTY_NOTICES.md \
             || { echo "::error::dist/win-unpacked lacks resources/THIRD_PARTY_NOTICES.md"; exit 1; }
 
+      # See the Linux job. On Windows electron-builder also embeds the
+      # app.asar header hash the integrity fuse checks at startup.
+      - name: Check the Electron fuses
+        run: |
+          exes=(dist/win-unpacked/*.exe)
+          out=$(npx --no-install @electron/fuses read --app "${exes[0]}")
+          echo "$out"
+          for want in "RunAsNode is Disabled" "EnableNodeOptionsEnvironmentVariable is Disabled" \
+            "EnableNodeCliInspectArguments is Disabled" "EnableCookieEncryption is Enabled" \
+            "EnableEmbeddedAsarIntegrityValidation is Enabled" "OnlyLoadAppFromAsar is Enabled"; do
+            grep -qF "$want" <<<"$out" || { echo "::error::fuse not set: $want"; exit 1; }
+          done
+
       - name: Upload installer
         uses: actions/upload-artifact@v7
         with:
@@ -253,11 +299,105 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # Unsigned macOS builds: a .dmg and a .zip per architecture. There is no
+  # Apple Developer ID yet, so the app is only ad-hoc signed (package.json >
+  # build.mac.identity "-", which also re-signs it after the fuses are flipped)
+  # and not notarized: Gatekeeper asks people to confirm the first launch
+  # (System Settings > Privacy & Security > Open Anyway). The Obscura engine
+  # has no pinned macOS build, so this job does not fetch it: these packages
+  # have no background mode, and Settings says the engine is not installed.
+  macos:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Check the tag matches package.json
+        if: github.ref_type == 'tag'
+        run: |
+          ver=$(node -p "require('./package.json').version")
+          if [ "$GITHUB_REF_NAME" != "v$ver" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match package.json version $ver (expected v$ver)"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Unit tests
+        env:
+          TMPDIR: ${{ github.workspace }}/.tmp
+        run: |
+          mkdir -p "$TMPDIR"
+          npm test
+
+      # No Obscura step: build/obscura stays empty and electron-builder
+      # skips that extraResources entry. CSC_IDENTITY_AUTO_DISCOVERY=false so
+      # a certificate on the runner is never picked up instead of ad-hoc.
+      - name: Build packages
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run dist
+
+      - name: Check the packages, the architecture and the fuses
+        run: |
+          arch=${{ matrix.arch }}
+          ver=$(node -p "require('./package.json').version")
+          for f in "dist/biclutch-$ver-$arch.dmg" "dist/biclutch-$ver-$arch.zip"; do
+            test -f "$f" || { echo "::error::missing $f"; ls -l dist; exit 1; }
+          done
+          ls -l dist/biclutch-*
+          case "$arch" in arm64) app_dir=dist/mac-arm64 ;; x64) app_dir=dist/mac ;; esac
+          app="$app_dir/Biclutch.app"
+          test -d "$app" || { echo "::error::missing $app"; ls -l dist; exit 1; }
+          bin="$app/Contents/MacOS/Biclutch"
+          file "$bin"
+          case "$arch" in
+            arm64) file "$bin" | grep -q 'arm64' ;;
+            x64) file "$bin" | grep -q 'x86_64' ;;
+          esac || { echo "::error::$bin is not $arch"; exit 1; }
+          codesign --verify --deep --strict "$app" || { echo "::error::the ad-hoc signature does not verify"; exit 1; }
+          out=$(npx --no-install @electron/fuses read --app "$app")
+          echo "$out"
+          for want in "RunAsNode is Disabled" "EnableNodeOptionsEnvironmentVariable is Disabled" \
+            "EnableNodeCliInspectArguments is Disabled" "EnableCookieEncryption is Enabled" \
+            "EnableEmbeddedAsarIntegrityValidation is Enabled" "OnlyLoadAppFromAsar is Enabled"; do
+            grep -qF "$want" <<<"$out" || { echo "::error::fuse not set: $want"; exit 1; }
+          done
+          test -f "$app/Contents/Resources/THIRD_PARTY_NOTICES.md" \
+            || { echo "::error::$app lacks Resources/THIRD_PARTY_NOTICES.md"; exit 1; }
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: biclutch-macos-${{ matrix.arch }}
+          path: |
+            dist/biclutch-*.dmg
+            dist/biclutch-*.zip
+          if-no-files-found: error
+          retention-days: 14
+
   # The only job that can write to the repository. It creates the release as
   # a draft: nothing is public until a person reviews it and clicks Publish.
   release:
     name: Draft GitHub release
-    needs: [linux, windows]
+    needs: [linux, windows, macos]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 15

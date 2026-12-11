@@ -517,12 +517,12 @@ describe('approvals on background tabs', () => {
       for (const w of [win, other]) {
         const st = w.lastState();
         assert.equal(st.background.length, 1);
-        assert.deepStrictEqual(st.background[0].pending, { id: ask.id, text: 'click “Place order”' });
+        assert.deepStrictEqual(st.background[0].pending, { id: ask.id, text: 'click “Place order”', kind: 'risky', site: '' });
         assert.equal(st.background[0].tabId, id);
         // The top-level pending stays for the window's own tabs.
         assert.equal(st.pending, null);
       }
-      assert.deepStrictEqual(bridge.backgroundList()[0].pending, { id: ask.id, text: 'click “Place order”' });
+      assert.deepStrictEqual(bridge.backgroundList()[0].pending, { id: ask.id, text: 'click “Place order”', kind: 'risky', site: '' });
       assert.equal(engine.calls.filter((c) => c[0] === 'click').length, 0, 'not clicked before the answer');
       // The window the question was answered from does not matter.
       assert.equal(bridge.approve(ask.id, true, other), true);

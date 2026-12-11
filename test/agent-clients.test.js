@@ -335,6 +335,30 @@ test('Claude Code: an entry for another copy of Biclutch is reported, and Connec
   assert.strictEqual(rowOf(list, 'claude-code').error, '');
 });
 
+test('a config file that is a link to a missing file is reported, and neither the app nor Biclutch writes it', { skip: !POSIX }, async () => {
+  const sb = sandbox({ programs: ['codex', 'code'] });
+  const targets = {
+    codex: [sb.file('.codex/config.toml'), path.join(sb.dir, 'dotfiles', 'config.toml')],
+    vscode: [sb.file('.config/Code/User/mcp.json'), path.join(sb.dir, 'dotfiles', 'mcp.json')],
+  };
+  for (const [link, target] of Object.values(targets)) {
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(target, link);
+  }
+  const reg = sb.registry();
+  for (const [id, [link, target]] of Object.entries(targets)) {
+    const row = rowOf(reg.list(), id);
+    assert.strictEqual(row.connected, false, id);
+    assert.match(row.error, /config file is a link to a file that doesn't exist; fix or remove the link first\.$/, id);
+    await assert.rejects(reg.connect(id), /is a link to a file that doesn't exist/, id);
+    await assert.rejects(reg.disconnect(id), /is a link to a file that doesn't exist/, id);
+    assert.ok(fs.lstatSync(link).isSymbolicLink(), id);
+    assert.ok(!fs.existsSync(target), id);
+  }
+  // The apps' own commands were never run.
+  assert.deepStrictEqual(sb.calls(), []);
+});
+
 test('Codex: connect and disconnect run `codex mcp`, keep the rest of config.toml and a backup', async () => {
   const sb = sandbox({ programs: ['codex'] });
   const file = sb.file('.codex/config.toml');

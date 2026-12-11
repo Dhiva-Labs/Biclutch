@@ -202,7 +202,7 @@ Biclutch's `settings.json`:
 | System | Location |
 |---|---|
 | Linux | `$XDG_CONFIG_HOME/Biclutch/settings.json`, or `~/.config/Biclutch/settings.json` |
-| Linux, Snap Store build | `~/snap/biclutch/current/.config/Biclutch/settings.json` (used when the file above does not exist) |
+| Linux, Snap Store build | `~/snap/biclutch/current/.config/Biclutch/settings.json` (used when the file above does not exist, or when the Snap build is the one running) |
 | macOS | `~/Library/Application Support/Biclutch/settings.json` |
 | Windows | `%APPDATA%\Biclutch\settings.json` |
 
@@ -219,7 +219,10 @@ claude mcp add --scope user biclutch -e BICLUTCH_SETTINGS=/path/to/profile/setti
 
 - **"Biclutch is not running with "Browse with agents" turned on."** Start
   Biclutch and switch to Browse with agents. The details (which file, which
-  port) are written to the AI app's MCP log, on stderr.
+  port) are written to the AI app's MCP log, on stderr. If Biclutch is open
+  and in Browse with agents mode but the log says agent-server.json is
+  missing, names a process that is not running, or names another port,
+  restart Biclutch.
 - **"Biclutch rejected the connection token."** The token changed (for
   example after **Regenerate** next to the token in Settings > Agents) while a request
   was on its way. Try again; the bridge reads the new token on the next message.
@@ -232,10 +235,17 @@ claude mcp add --scope user biclutch -e BICLUTCH_SETTINGS=/path/to/profile/setti
 The MCP client writes newline-delimited JSON-RPC to the bridge's stdin. For
 every message the bridge reads `settings.json`, checks that Biclutch is in
 agents mode, and posts the message to `http://127.0.0.1:<port>/mcp` with the
-token as a Bearer header, then writes the reply to stdout. It never guesses a
-port, never follows a redirect and never sends an `Origin` header. stdout
-carries only JSON-RPC; diagnostics go to stderr. The bridge is the same code
-that ships inside Biclutch as `biclutch --mcp-stdio`.
+token as a Bearer header, then writes the reply to stdout.
+
+Before it sends the token, the bridge reads `agent-server.json`, which
+Biclutch writes next to `settings.json` while its agent server is listening.
+The process it names must be running, and its port must match the settings.
+If not, the bridge answers that Biclutch is not running: after Biclutch quits,
+another program could be waiting on that port for the token.
+
+It never guesses a port, never follows a redirect and never sends an `Origin`
+header. stdout carries only JSON-RPC; diagnostics go to stderr. The bridge is
+the same code that ships inside Biclutch as `biclutch --mcp-stdio`.
 
 ## License
 

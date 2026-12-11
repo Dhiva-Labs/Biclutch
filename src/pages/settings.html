@@ -227,6 +227,30 @@
         </div>
       </div>
       <div class="row">
+        <div class="grow">
+          <div class="label">Block third-party cookies</div>
+          <div class="sub multiline">Sites embedded in the page you're on can't use their cookies to follow you from site to site. Signing in through another site (single sign-on, embedded sign-in boxes) may stop working.</div>
+          <div class="sub multiline warn" id="thirdPartyCookiesRestart" hidden></div>
+        </div>
+        <label class="switch"><input type="checkbox" id="thirdPartyCookies"><span class="knob"></span></label>
+      </div>
+      <div class="row">
+        <div class="grow">
+          <div class="label">Hide your local network address from WebRTC</div>
+          <div class="sub multiline">Video calls and other WebRTC features keep working, but sites can't see this computer's addresses on your home, office or VPN network.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="webrtcProtect" checked><span class="knob"></span></label>
+      </div>
+      <div class="row">
+        <div class="grow">
+          <div class="label">Check for updates</div>
+          <div class="sub multiline">Once a day, ask GitHub whether a newer Biclutch is out and show a link here. Nothing else is sent, and nothing is downloaded or installed.</div>
+          <div class="sub status" id="updateStatus" hidden></div>
+          <a id="updateLink" class="small-link" target="_blank" rel="noopener noreferrer" hidden>See what's new</a>
+        </div>
+        <label class="switch"><input type="checkbox" id="updateCheck"><span class="knob"></span></label>
+      </div>
+      <div class="row">
         <div class="grow"><div class="label">Clear browsing data</div><div class="sub">Cache, cookies and site data, history</div></div>
         <div class="actions">
           <button id="clearCache" class="small">Cache</button>

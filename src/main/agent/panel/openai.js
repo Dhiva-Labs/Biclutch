@@ -22,6 +22,10 @@ const MAX_REPLY_CHARS = 2000000;
 const MAX_RAW_CHARS = 4 * MAX_REPLY_CHARS;
 // An HTTP error body is read only this far; only a short detail is kept.
 const MAX_ERROR_BODY_CHARS = 65536;
+// A reply that isn't a chat reply is quoted this far in the error, and its
+// first characters are kept this far to make that quote.
+const MAX_EXCERPT = 120;
+const MAX_HEAD_CHARS = 4096;
 const MAX_EXTRA_DEPTH = 8;
 const ENTRY_COST = 32; // counted for each tool call or reasoning entry, however empty
 const IMAGE_MIME_RE = /^image\/(jpeg|png|webp|gif)$/;
@@ -100,6 +104,39 @@ function connectionError(local, label, base, cause) {
     : `Couldn't reach ${label} at ${base}.`);
   if (cause) err.cause = cause;
   return err;
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * A short, one-line quote of a reply body for an error message: markup
+ * dropped, and the person's key (or anything starting like it) and bearer
+ * tokens masked before it is cut, so no part of a key is ever shown.
+ */
+function safeExcerpt(text, key) {
+  let s = String(text == null ? '' : text);
+  // A body cut off here may end partway through a key: its last word goes.
+  if (s.length >= MAX_HEAD_CHARS) s = s.slice(0, MAX_HEAD_CHARS).replace(/\S*$/, '');
+  const k = typeof key === 'string' ? key.trim() : '';
+  if (k) {
+    s = s.split(k).join('[key]');
+    if (k.length >= 8) s = s.replace(new RegExp(`${escapeRegExp(k.slice(0, 8))}[^\\s"'<>,]*`, 'g'), '[key]');
+  }
+  s = s.replace(/\b(Bearer|Basic)\s+[^\s"'<>,]+/gi, '$1 [key]');
+  s = s.replace(/<(script|style)\b[\s\S]*?(<\/\1\s*>|$)/gi, ' ').replace(/<[^>]*>?/g, ' ');
+  // eslint-disable-next-line no-control-regex
+  s = s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ');
+  return cut(s, MAX_EXCERPT);
+}
+
+/** A 200 reply that holds no chat reply (an HTML page, a JSON error of another shape, nothing). */
+function unreadableReply(label, text, key) {
+  const excerpt = safeExcerpt(text, key);
+  return new Error(excerpt
+    ? `${label} sent something that isn't a chat reply: "${excerpt}"`
+    : `${label} sent an empty reply.`);
 }
 
 /**
@@ -408,6 +445,9 @@ class Reply {
     this.byIndex = new Map();
     this.byId = new Map();
     this.size = 0;
+    // Chunks (or a whole completion) that had a choices list: zero means
+    // the body was something else, which is not an empty answer.
+    this.chunks = 0;
   }
 
   tooLong() {
@@ -424,6 +464,7 @@ class Reply {
     if (!chunk || typeof chunk !== 'object') return;
     if (chunk.error) throw streamError(chunk.error, this.label);
     if (type === 'error') throw streamError(chunk, this.label);
+    if (Array.isArray(chunk.choices)) this.chunks += 1;
     const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
     const choice = choices.find((c) => c && (c.index === 0 || c.index === undefined)) || choices[0];
     if (!choice || typeof choice !== 'object') return;
@@ -548,6 +589,10 @@ class Reply {
   }
 }
 
+/**
+ * Reads server-sent events into `reply`. Resolves the first characters of
+ * the body (for an error that quotes a body that wasn't events).
+ */
 async function readStream(body, signal, reply, lost) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -555,26 +600,32 @@ async function readStream(body, signal, reply, lost) {
     maxChars: MAX_RAW_CHARS,
     tooLong: () => reply.tooLong(),
   });
+  let head = '';
+  const push = (text) => {
+    if (head.length < MAX_HEAD_CHARS) head += text.slice(0, MAX_HEAD_CHARS - head.length);
+    parser.push(text);
+  };
   const onAbort = () => { reader.cancel().catch(() => {}); };
   if (signal) signal.addEventListener('abort', onAbort, { once: true });
   try {
     for (;;) {
-      if (signal && signal.aborted) return;
+      if (signal && signal.aborted) return head;
       let chunk;
       try {
         chunk = await reader.read();
       } catch (err) {
-        if (signal && signal.aborted) return;
+        if (signal && signal.aborted) return head;
         throw lost(err);
       }
       if (chunk.done) break;
       const value = chunk.value;
-      parser.push(typeof value === 'string' ? value : decoder.decode(value, { stream: true }));
-      if (parser.done) return;
+      push(typeof value === 'string' ? value : decoder.decode(value, { stream: true }));
+      if (parser.done) return head;
     }
-    if (signal && signal.aborted) return;
-    parser.push(decoder.decode());
+    if (signal && signal.aborted) return head;
+    push(decoder.decode());
     parser.end();
+    return head;
   } finally {
     if (signal) signal.removeEventListener('abort', onAbort);
     reader.cancel().catch(() => {});
@@ -670,8 +721,21 @@ function createProvider({ preset, config = {}, key = '', fetchImpl } = {}) {
             throw new Error(`${label} sent a reply that isn't valid JSON.`);
           }
           reply.apply(json, 'message', true);
+          if (!reply.chunks) throw unreadableReply(label, raw.text, key);
+        } else if (/^\s*(text\/html|application\/xhtml\+xml)/i.test(type)) {
+          // A web page (a proxy's error or sign-in page, say), never a chat reply.
+          let raw = { text: '' };
+          try { raw = await readCapped(response, MAX_HEAD_CHARS, signal); } catch { /* quoted as far as it came */ }
+          if (signal && signal.aborted) return stopped(history, '');
+          throw unreadableReply(label, raw.text, key);
         } else if (response.body) {
-          await readStream(response.body, signal, reply, lost);
+          const head = await readStream(response.body, signal, reply, lost);
+          if (signal && signal.aborted) return stopped(history, reply.content);
+          // Not one chat chunk: an error page or JSON sent as plain text,
+          // not an empty answer.
+          if (!reply.chunks) throw unreadableReply(label, head, key);
+        } else {
+          throw unreadableReply(label, '', key);
         }
       } catch (err) {
         if (signal && signal.aborted) return stopped(history, reply.content);

@@ -1106,3 +1106,75 @@ describe('openai: size limits', () => {
     assert.strictEqual(p.done, true);
   });
 });
+
+describe('openai: a 200 reply that is not a chat reply', () => {
+  const KEY = 'sk-live-0123456789abcdefghij';
+  const bodyResponse = (body, type) => new Response(body, { status: 200, headers: type ? { 'content-type': type } : {} });
+
+  async function failsWith(response, pattern) {
+    const p = provider('openai', fakeFetch(response), { key: KEY });
+    const history = [{ role: 'user', content: 'hi' }];
+    const err = await runTurn(p, history).then(() => null, (e) => e);
+    assert.ok(err, 'the turn was accepted as an empty answer');
+    assert.match(err.message, pattern);
+    assert.ok(!err.message.includes(KEY), 'the key is never quoted');
+    assert.ok(!err.message.includes(KEY.slice(0, 8)), 'no part of the key is quoted');
+    assert.strictEqual(history.length, 1, 'nothing was added to the history');
+    return err.message;
+  }
+
+  test('an HTML page is an error quoting its text, without markup', async () => {
+    const html = '<!doctype html><html><head><title>502 Bad Gateway</title><style>body{color:red}</style>'
+      + '<script>var k="x"</script></head><body><h1>Bad gateway</h1><p>The proxy could not reach the model.</p></body></html>';
+    const message = await failsWith(bodyResponse(html, 'text/html; charset=utf-8'), /^OpenAI sent something that isn't a chat reply: "502 Bad Gateway Bad gateway The proxy could not reach the model\."$/);
+    assert.doesNotMatch(message, /[<>]|color:red|var k/);
+  });
+
+  test('JSON of another shape (an error the server words its own way) is an error, with the key masked', async () => {
+    const message = await failsWith(jsonResponse(200, { detail: `Invalid token ${KEY}`, hint: 'Bearer abc.def.ghi' }), /^OpenAI sent something that isn't a chat reply: /);
+    assert.match(message, /Invalid token \[key\]/);
+    assert.match(message, /Bearer \[key\]/);
+    assert.doesNotMatch(message, /abc\.def/);
+  });
+
+  test('plain text or JSON sent as a stream is an error; the quote is one short line', async () => {
+    const long = `Upstream error for key ${KEY.slice(0, 12)}…\n\n${'x'.repeat(500)}`;
+    const message = await failsWith(bodyResponse(long, 'text/plain'), /^OpenAI sent something that isn't a chat reply: "Upstream error for key \[key\] x+…"$/);
+    assert.ok(message.length < 220, String(message.length));
+    assert.doesNotMatch(message, /\n/);
+    await failsWith(bodyResponse('{"error_code":"QUOTA","msg":"out of credit"}', 'text/event-stream'), /isn't a chat reply: "\{"error_code":"QUOTA","msg":"out of credit"\}"/);
+    await failsWith(bodyResponse('data: {"detail":"nope"}\n\ndata: [DONE]\n\n', 'text/event-stream'), /isn't a chat reply/);
+  });
+
+  test('a key cut off at the end of a long body is not quoted in part', async () => {
+    const body = `${' '.repeat(4090)}${KEY}`;
+    const message = await failsWith(bodyResponse(body, 'text/plain'), /^OpenAI sent an empty reply\.$/);
+    assert.ok(!message.includes(KEY.slice(0, 6)));
+  });
+
+  test('an empty body is an error, not an empty answer', async () => {
+    await failsWith(bodyResponse('', 'text/event-stream'), /^OpenAI sent an empty reply\.$/);
+    await failsWith(bodyResponse(null, 'text/event-stream'), /^OpenAI sent an empty reply\.$/);
+    await failsWith(bodyResponse('', 'application/json'), /isn't valid JSON/);
+  });
+
+  test('the content type is only a hint: events without one, or as text/plain, still work', async () => {
+    for (const type of [undefined, 'text/plain', 'application/octet-stream']) {
+      const p = provider('openai', fakeFetch(bodyResponse(sse([text('Hello'), finish('stop')]), type)), { key: KEY });
+      const history = [{ role: 'user', content: 'hi' }];
+      const { result } = await runTurn(p, history);
+      assert.strictEqual(result.stopReason, 'end', String(type));
+      assert.deepStrictEqual(history[1], { role: 'assistant', content: 'Hello' });
+    }
+  });
+
+  test('a stop before any event arrives is a stop, not an error', async () => {
+    const ac = new AbortController();
+    const res = new Response(byteStream([], { hang: true }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    const p = provider('openai', fakeFetch(res), { key: KEY });
+    const pending = runTurn(p, [{ role: 'user', content: 'hi' }], { signal: ac.signal });
+    setTimeout(() => ac.abort(), 20);
+    const { result } = await pending;
+    assert.strictEqual(result.stopReason, 'stopped');
+  });
+});

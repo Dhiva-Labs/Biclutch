@@ -2,13 +2,16 @@
 /* global biclutchPages */
 
 // biclutch://activity: the agent's background tabs (pages in the Obscura
-// engine, which have no tab in the strip), each with a Stop button, then what
-// agents did and asked in the person's tabs, newest first. The main process
-// keeps the log in memory only. Everything is shown with textContent: entries
-// hold page text such as button names and page titles.
+// engine, which have no tab in the strip), each with Take over and Stop, then
+// what agents did and asked in the person's tabs, newest first, with Take
+// over on the newest line of each tab the agent can still use. The main
+// process keeps the log in memory only. Everything is shown with
+// textContent: entries hold page text such as button names and page titles.
 
 const REFRESH_MS = 2000;
 const KIND_LABEL = { action: 'Action', approval: 'Approval', denied: 'Denied', access: 'Access' };
+// What a question was about, when it was not a risky click or key.
+const ASK_LABEL = { upload: 'file upload', download: 'download', frame: 'frame from another site' };
 // Background tab ids start here, so they never collide with a tab's own id.
 const BACKGROUND_MIN_ID = 1000000;
 
@@ -41,7 +44,7 @@ function hostOf(url) {
 
 // Rows are kept per tab and only their text is changed, so a refresh never
 // takes keyboard focus off a Stop button or a selection off the text.
-const bgRows = new Map(); // tabId -> { row, dot, title, host, ask, last, stop }
+const bgRows = new Map(); // tabId -> { row, dot, title, host, ask, last, takeOver, stop }
 let bgError = false;
 // Answers are applied in the order they were asked for, so a refresh that
 // started before a Stop cannot bring the stopped tab back.
@@ -65,7 +68,23 @@ async function loadBackground(request, showError) {
   if (seq > bgApplied) { bgApplied = seq; renderBackground(list); }
 }
 
-/** pages:agent-background, checked: [{ tabId, url, title, busy, last, pending }]. */
+// Where an upload goes or a download comes from (pending.site): an origin, nothing else.
+const ASK_SITE_RE = /^[a-z][a-z0-9+.-]*:\/\/[^\s"'/\\?#]+$/i;
+
+/**
+ * What a background tab's question is about, in one line: the site first for
+ * an upload or a download (a long text's end, where the site is, would be
+ * cut off), else its text.
+ */
+function pendingLine(p) {
+  if (!p || typeof p !== 'object' || typeof p.text !== 'string') return null;
+  const site = typeof p.site === 'string' && p.site.length <= 300 && ASK_SITE_RE.test(p.site) ? p.site : '';
+  if (site && p.kind === 'upload') return `upload to ${site} (the files are listed there)`;
+  if (site && p.kind === 'download') return `download from ${site}`;
+  return p.text.replace(/\s+/g, ' ').trim();
+}
+
+/** pages:agent-background, checked: [{ tabId, url, title, busy, last, pending }], pending being one line or null. */
 function cleanBackground(list) {
   if (!Array.isArray(list)) return [];
   return list.filter((b) => b && typeof b === 'object' && Number.isInteger(b.tabId)).map((b) => ({
@@ -74,7 +93,7 @@ function cleanBackground(list) {
     title: typeof b.title === 'string' ? b.title : '',
     busy: b.busy === true,
     last: typeof b.last === 'string' ? b.last : '',
-    pending: b.pending && typeof b.pending === 'object' && typeof b.pending.text === 'string' ? b.pending.text : null,
+    pending: pendingLine(b.pending),
   }));
 }
 
@@ -92,11 +111,14 @@ function bgRow(tabId) {
   const ask = el('div', 'bg-ask');
   const last = el('div', 'bg-last');
   grow.append(title, host, ask, last);
+  const takeOver = el('button', 'small primary', 'Take over');
+  takeOver.type = 'button';
+  takeOver.addEventListener('click', () => takeOverTab(tabId, takeOver));
   const stop = el('button', 'small', 'Stop');
   stop.type = 'button';
   stop.addEventListener('click', () => stopBackground(tabId, stop));
-  row.append(dot, grow, stop);
-  const entry = { row, dot, title, host, ask, last, stop };
+  row.append(dot, grow, takeOver, stop);
+  const entry = { row, dot, title, host, ask, last, takeOver, stop };
   bgRows.set(tabId, entry);
   return entry;
 }
@@ -124,6 +146,7 @@ function renderBackground(list) {
     e.dot.classList.toggle('ask', !!b.pending);
     e.dot.title = b.pending ? 'Waiting for your answer' : b.busy ? 'Working' : 'Idle';
     e.stop.title = `Close this background tab${host ? ` (${host})` : ''} and end the agent's access to it`;
+    e.takeOver.title = `Open ${host || 'this page'} in a tab of your own, signed in as the agent was, and close the background tab`;
     // Moved only when out of order, which keeps focus on its Stop button.
     const want = prev ? prev.nextSibling : box.firstChild;
     if (want !== e.row) box.insertBefore(e.row, want);
@@ -169,6 +192,29 @@ async function stopBackground(tabId, btn) {
   btn.disabled = false;
 }
 
+/**
+ * Take over: the tab becomes the person's (a background tab opens as a
+ * visible tab in this window). The main process answers { ok, tabId, error }.
+ */
+async function takeOverTab(tabId, btn) {
+  btn.disabled = true;
+  const label = btn.textContent;
+  btn.textContent = 'Taking over';
+  let result = null;
+  try {
+    result = await biclutchPages.invoke('pages:agent-take-over', tabId);
+  } catch {
+    result = null;
+  }
+  const ok = !!(result && result.ok);
+  btn.textContent = ok ? 'Taken over' : 'Try again';
+  btn.title = ok ? '' : String((result && result.error) || 'The tab could not be taken over.');
+  btn.disabled = ok;
+  if (!ok) setTimeout(() => { btn.textContent = label; }, 3000);
+  lastKey = '';
+  refresh();
+}
+
 /* ---------- log ---------- */
 
 // Re-rendered only when the log changed, so a selection survives the refresh.
@@ -177,7 +223,9 @@ let lastKey = '';
 function render(entries) {
   const list = $('list');
   const items = Array.isArray(entries) ? entries : [];
-  const key = items.length ? `${items.length}|${items[0].at}|${items[0].text}|${items[items.length - 1].at}` : 'empty';
+  // Which tabs can be taken over changes without a new line.
+  const live = items.filter((it) => it && it.canTakeOver === true).map((it) => it.tabId).join(',');
+  const key = items.length ? `${items.length}|${items[0].at}|${items[0].text}|${items[items.length - 1].at}|${live}` : 'empty';
   if (key === lastKey) return;
   lastKey = key;
   list.textContent = '';
@@ -186,6 +234,8 @@ function render(entries) {
     list.appendChild(el('div', 'empty', 'Nothing yet. What your agent does in your tabs shows up here.'));
     return;
   }
+  // Take over goes on the newest line of each tab the agent can still use.
+  const offered = new Set();
   for (const it of items) {
     const kind = Object.prototype.hasOwnProperty.call(KIND_LABEL, it.kind) ? it.kind : 'action';
     const row = el('div', 'row act-row');
@@ -194,8 +244,19 @@ function render(entries) {
     row.appendChild(el('span', `act-kind ${kind}`, KIND_LABEL[kind]));
     const grow = el('div', 'grow');
     grow.appendChild(el('div', 'act-text', String(it.text == null ? '' : it.text)));
-    grow.appendChild(el('div', 'act-tab', tabLabel(it.tabId)));
+    const about = Object.prototype.hasOwnProperty.call(ASK_LABEL, it.ask) ? ` · ${ASK_LABEL[it.ask]}` : '';
+    grow.appendChild(el('div', 'act-tab', tabLabel(it.tabId) + about));
     row.appendChild(grow);
+    if (it.canTakeOver === true && Number.isInteger(it.tabId) && !offered.has(it.tabId)) {
+      offered.add(it.tabId);
+      const btn = el('button', 'small', 'Take over');
+      btn.type = 'button';
+      btn.title = it.tabId >= BACKGROUND_MIN_ID
+        ? 'Open this background tab as a tab of your own and end the agent\'s access to it'
+        : 'End the agent\'s access to this tab; it stays open as your tab';
+      btn.addEventListener('click', () => takeOverTab(it.tabId, btn));
+      row.appendChild(btn);
+    }
     list.appendChild(row);
   }
 }

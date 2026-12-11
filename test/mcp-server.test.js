@@ -6,7 +6,7 @@ const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
 const {
-  McpServer, PROTOCOL_VERSIONS, MAX_BODY_BYTES, MAX_CONNECTIONS, REQUEST_TIMEOUT_MS,
+  McpServer, PROTOCOL_VERSIONS, MAX_BODY_BYTES, MAX_CONNECTIONS, HARD_MAX_CONNECTIONS, REQUEST_TIMEOUT_MS, IDLE_TIMEOUT_MS,
 } = require('../src/main/agent/mcp-server');
 
 const TOKEN = 'a'.repeat(64);
@@ -850,7 +850,10 @@ test('replies after authentication keep the connection open', async () => {
 test('the server caps connections and the time to receive a request by default', () => {
   assert.equal(REQUEST_TIMEOUT_MS, 10 * 1000);
   assert.ok(MAX_CONNECTIONS >= 4 && MAX_CONNECTIONS <= 32, String(MAX_CONNECTIONS));
-  assert.equal(server._server.maxConnections, MAX_CONNECTIONS);
+  // The server keeps MAX_CONNECTIONS itself; Node's own cap is only a backstop above it.
+  assert.ok(HARD_MAX_CONNECTIONS > MAX_CONNECTIONS && HARD_MAX_CONNECTIONS <= 64, String(HARD_MAX_CONNECTIONS));
+  assert.equal(server._server.maxConnections, HARD_MAX_CONNECTIONS);
+  assert.ok(IDLE_TIMEOUT_MS > 0 && IDLE_TIMEOUT_MS <= 5000, String(IDLE_TIMEOUT_MS));
   assert.equal(server._server.headersTimeout, REQUEST_TIMEOUT_MS);
   assert.equal(server._server.requestTimeout, REQUEST_TIMEOUT_MS);
 });
@@ -894,5 +897,243 @@ test('a connection that does not send its whole request in time gets 408 and is 
     assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
   } finally {
     await s.stop();
+  }
+});
+
+/** A raw connection the server has accepted, that sends nothing. Resolves the socket. */
+function idleSocket(p) {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect({ host: '127.0.0.1', port: p }, () => resolve(sock));
+    sock.closedAt = 0;
+    sock.on('close', () => { sock.closedAt = Date.now(); });
+    sock.on('error', () => { /* reset when evicted */ });
+    sock.once('error', reject);
+  });
+}
+
+/** One authenticated ping on `sock`, kept open; resolves the raw reply. */
+function pingOn(sock, p) {
+  const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' });
+  return new Promise((resolve, reject) => {
+    let text = '';
+    const onData = (c) => {
+      text += c.toString('utf8');
+      if (text.includes('\r\n\r\n') && text.endsWith('}')) {
+        sock.removeListener('data', onData);
+        resolve(text);
+      }
+    };
+    sock.on('data', onData);
+    sock.once('close', () => reject(new Error('the connection was closed')));
+    sock.write(rawPost(p, { headers: [`Authorization: Bearer ${TOKEN}`], body }));
+  });
+}
+
+test(`${MAX_CONNECTIONS} idle connections without the token cannot lock the agent out`, async () => {
+  // A long idle timeout, so only the cap closes connections here.
+  const s = new McpServer({ port: 0, getToken: () => TOKEN, tools, idleTimeoutMs: 60000 });
+  const { port: p } = await s.start();
+  const idle = [];
+  let agentSock = null;
+  try {
+    for (let i = 0; i < MAX_CONNECTIONS; i++) {
+      idle.push(await idleSocket(p));
+      await eventually(() => s._sockets.size === i + 1);
+    }
+    // The agent still gets in: the oldest idle connection makes room for it.
+    agentSock = await idleSocket(p);
+    assert.match(await pingOn(agentSock, p), /^HTTP\/1\.1 200 /);
+    await eventually(() => idle[0].closedAt > 0);
+    assert.ok(idle.slice(1).every((sock) => !sock.closedAt), 'only the oldest idle connection was closed');
+    assert.equal(s._sockets.size, MAX_CONNECTIONS);
+
+    // More idle connections push out the other idle ones, oldest first, never
+    // the agent's authenticated connection, which keeps working.
+    for (let i = 0; i < MAX_CONNECTIONS; i++) idle.push(await idleSocket(p));
+    await eventually(() => idle.slice(1, MAX_CONNECTIONS).every((sock) => sock.closedAt > 0));
+    assert.ok(s._sockets.size <= MAX_CONNECTIONS, String(s._sockets.size));
+    assert.match(await pingOn(agentSock, p), /^HTTP\/1\.1 200 /);
+  } finally {
+    for (const sock of idle) sock.destroy();
+    if (agentSock) agentSock.destroy();
+    await s.stop();
+  }
+});
+
+test('a connection that sends no request gets 408 after the idle timeout', async () => {
+  // The request timeout is the default 10 s: the idle timeout answers first.
+  const s = new McpServer({ port: 0, getToken: () => TOKEN, tools, idleTimeoutMs: 150 });
+  const { port: p } = await s.start();
+  try {
+    const started = Date.now();
+    const { text, error } = await rawExchange(p, '');
+    assert.equal(error, undefined);
+    const reply = parseRaw(text);
+    assert.equal(reply.status, 408);
+    assert.equal(reply.headers.connection, 'close');
+    assertNoStore(reply);
+    assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+    await eventually(() => s._sockets.size === 0);
+    // A client that sends its request at once is not affected.
+    const ok = await rawExchange(p, rawPost(p, { headers: [`Authorization: Bearer ${TOKEN}`, 'Connection: close'], body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) }));
+    assert.equal(parseRaw(ok.text).status, 200);
+  } finally {
+    await s.stop();
+  }
+});
+
+test('a connection turned away without the token is not kept to count against the cap', async () => {
+  const s = new McpServer({ port: 0, getToken: () => TOKEN, tools, idleTimeoutMs: 60000 });
+  const { port: p } = await s.start();
+  try {
+    for (let i = 0; i < MAX_CONNECTIONS + 4; i++) {
+      const { text } = await rawExchange(p, rawPost(p, { headers: ['Authorization: Bearer wrong'], body: '{}' }));
+      assert.equal(parseRaw(text).status, 401);
+    }
+    await eventually(() => s._sockets.size === 0);
+  } finally {
+    await s.stop();
+  }
+});
+
+/** Splits raw HTTP replies sent one after another into [{ status, headers, json }]. */
+function parseAllRaw(text) {
+  const out = [];
+  let rest = text;
+  while (rest) {
+    const split = rest.indexOf('\r\n\r\n');
+    assert.ok(split > 0, `not an HTTP reply: ${JSON.stringify(rest)}`);
+    const length = Number(/\r\ncontent-length:\s*(\d+)/i.exec(rest.slice(0, split))[1]);
+    const end = split + 4 + length;
+    out.push(parseRaw(rest.slice(0, end)));
+    rest = rest.slice(end);
+  }
+  return out;
+}
+
+test('a request without the token pipelined behind one with it is turned away and closes the connection', async () => {
+  const auth = `Authorization: Bearer ${TOKEN}`;
+  const ping = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' });
+  const call = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'echo', arguments: { text: 'x' } } });
+  calls.length = 0;
+  const cases = [
+    rawPost(port, { body: call }),
+    rawPost(port, { headers: ['Authorization: Bearer wrong'], body: call }),
+    rawPost(port, { headers: [auth, 'Origin: https://evil.example'], body: call }),
+    rawPost(port, { headers: [auth], body: call }).replace(`Host: 127.0.0.1:${port}`, 'Host: evil.example'),
+  ];
+  for (const second of cases) {
+    // A third, good request after it must not be answered either.
+    const { text, error } = await rawExchange(port, rawPost(port, { headers: [auth], body: ping }) + second + rawPost(port, { headers: [auth], body: call }));
+    assert.equal(error, undefined, 'the server closed the connection');
+    const replies = parseAllRaw(text);
+    assert.deepEqual(replies.map((r) => r.status), [200, second.includes('evil') ? 403 : 401]);
+    assert.equal(replies[0].headers.connection, 'keep-alive');
+    assert.equal(replies[1].headers.connection, 'close');
+  }
+  assert.deepEqual(calls, [], 'no call without the token ran, and none after it');
+});
+
+test('a malformed request after an answered one gets 400 and the connection is closed', async () => {
+  const s = new McpServer({ port: 0, getToken: () => TOKEN, tools, idleTimeoutMs: 60000 });
+  const { port: p } = await s.start();
+  try {
+    const sock = await idleSocket(p);
+    assert.match(await pingOn(sock, p), /^HTTP\/1\.1 200 /);
+    let text = '';
+    sock.on('data', (c) => { text += c; });
+    sock.write('GARBAGE\r\n\r\n');
+    await eventually(() => sock.closedAt > 0);
+    const reply = parseRaw(text);
+    assert.equal(reply.status, 400);
+    assert.equal(reply.headers.connection, 'close');
+    await eventually(() => s._sockets.size === 0);
+  } finally {
+    await s.stop();
+  }
+});
+
+test('headers sent a little at a time never complete a request, so the idle timeout closes the connection', async () => {
+  const s = new McpServer({ port: 0, getToken: () => TOKEN, tools, idleTimeoutMs: 150 });
+  const { port: p } = await s.start();
+  try {
+    const started = Date.now();
+    const reply = await new Promise((resolve) => {
+      let text = '';
+      const sock = net.connect({ host: '127.0.0.1', port: p }, () => sock.write('POST /mcp HTTP/1.1\r\n'));
+      const drip = setInterval(() => { if (!sock.destroyed) sock.write('X-Slow: 1\r\n'); }, 30);
+      sock.on('data', (c) => { text += c; });
+      sock.on('error', () => {});
+      sock.on('close', () => { clearInterval(drip); resolve(text); });
+      sock.setTimeout(8000, () => sock.destroy());
+    });
+    assert.equal(parseRaw(reply).status, 408);
+    // Well before the 10 s request timeout.
+    assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+  } finally {
+    await s.stop();
+  }
+});
+
+test(`${MAX_CONNECTIONS} half-open connections that sent a malformed request cannot lock the agent out`, async () => {
+  const s = new McpServer({ port: 0, getToken: () => TOKEN, tools, idleTimeoutMs: 60000 });
+  const { port: p } = await s.start();
+  const bad = [];
+  let agentSock = null;
+  try {
+    for (let i = 0; i < MAX_CONNECTIONS; i++) {
+      // allowHalfOpen: the client keeps its side open after the server's reply.
+      const sock = await new Promise((resolve, reject) => {
+        const c = net.connect({ host: '127.0.0.1', port: p, allowHalfOpen: true }, () => resolve(c));
+        c.once('error', reject);
+      });
+      sock.closedAt = 0;
+      sock.on('close', () => { sock.closedAt = Date.now(); });
+      sock.on('error', () => {});
+      sock.write('GARBAGE\r\n\r\n');
+      await new Promise((resolve) => sock.once('data', resolve));
+      bad.push(sock);
+    }
+    // The server keeps them all open: the clients never close their side.
+    await eventually(() => s._sockets.size === MAX_CONNECTIONS);
+    agentSock = await idleSocket(p);
+    assert.match(await pingOn(agentSock, p), /^HTTP\/1\.1 200 /);
+    // One of them made room (the client side of a half-closed socket sees nothing of it).
+    await eventually(() => s._sockets.size === MAX_CONNECTIONS);
+    assert.match(await pingOn(agentSock, p), /^HTTP\/1\.1 200 /);
+  } finally {
+    for (const sock of bad) sock.destroy();
+    if (agentSock) agentSock.destroy();
+    await s.stop();
+  }
+});
+
+test('connections already destroyed do not count against the cap, so a new one is not closed for them', () => {
+  // Sockets leave the set only on 'close', which comes after destroy(): a
+  // burst of connections just turned away must not make the next one (the
+  // agent's, say) the one that is closed.
+  const { EventEmitter } = require('node:events');
+  const s = new McpServer({ port: 0, getToken: () => TOKEN, tools, idleTimeoutMs: 60000 });
+  const stub = () => {
+    const sock = new EventEmitter();
+    sock.destroyed = false;
+    sock.destroy = () => { sock.destroyed = true; };
+    return sock;
+  };
+  const all = [];
+  const accept = () => { const sock = stub(); all.push(sock); s._accept(sock); return sock; };
+  try {
+    const turnedAway = Array.from({ length: MAX_CONNECTIONS }, accept);
+    for (const sock of turnedAway) sock.destroy();
+    const agentSock = accept();
+    assert.equal(agentSock.destroyed, false, 'the new connection was closed for connections already gone');
+    s._conns.get(agentSock).authed = true;
+    // Over the cap with open connections, the oldest idle one still makes room.
+    const idle = Array.from({ length: MAX_CONNECTIONS }, accept);
+    assert.equal(agentSock.destroyed, false);
+    assert.equal(idle[0].destroyed, true);
+    assert.ok(idle.slice(1).every((sock) => !sock.destroyed));
+  } finally {
+    for (const sock of all) { sock.destroyed = true; sock.emit('close'); }
   }
 });

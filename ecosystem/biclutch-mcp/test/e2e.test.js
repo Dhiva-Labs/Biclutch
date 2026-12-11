@@ -11,7 +11,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { NOT_RUNNING, TOKEN_REJECTED } = require('../lib/stdio-bridge');
 const { version } = require('../package.json');
 
@@ -29,10 +29,28 @@ function newToken() {
 }
 
 let settingsCount = 0;
-function writeSettings(settings) {
-  const file = path.join(dir, `settings-${++settingsCount}.json`);
+/**
+ * A profile folder of its own with settings.json and, as Biclutch writes it
+ * while its MCP server listens, agent-server.json naming a live process (this
+ * one) and the settings' port. `server: null` leaves agent-server.json out;
+ * an object is written instead of the default.
+ */
+function writeSettings(settings, { server } = {}) {
+  const profile = path.join(dir, `profile-${++settingsCount}`);
+  fs.mkdirSync(profile);
+  const file = path.join(profile, 'settings.json');
   fs.writeFileSync(file, JSON.stringify(settings, null, 1), { mode: 0o600 });
+  const info = server === undefined
+    ? { pid: process.pid, port: settings.agents && settings.agents.port, startedAt: Date.now() }
+    : server;
+  if (info) fs.writeFileSync(path.join(profile, 'agent-server.json'), JSON.stringify(info), { mode: 0o600 });
   return file;
+}
+
+/** The pid of a process that has exited. */
+function deadPid() {
+  const res = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' });
+  return Number(res.stdout);
 }
 
 function agentsSettings(port, token, mode = 'agents') {
@@ -219,6 +237,28 @@ test('Just browse mode answers "not running" without contacting the port', async
   assert.deepStrictEqual(jsonLines(run.stdout), [{ jsonrpc: '2.0', id: 1, error: { code: -32000, message: NOT_RUNNING } }]);
   assert.strictEqual(fake.requests.length, 0);
   assert.ok(!run.stderr.includes(fake.token));
+});
+
+test('without agent-server.json from a live Biclutch on that port, the token is never sent', async () => {
+  fake.token = newToken();
+  const cases = [
+    ['no agent-server.json', null, /No agent-server\.json next to the settings file/],
+    ['a process that has exited', { pid: deadPid(), port: fake.port, startedAt: Date.now() }, /\(pid \d+\) is not running/],
+    ['another port', { pid: process.pid, port: fake.port + 1, startedAt: Date.now() }, /names port \d+, but the settings file says/],
+  ];
+  for (const [why, server, logged] of cases) {
+    fake.requests = [];
+    const settingsFile = writeSettings(agentsSettings(fake.port, fake.token), { server });
+    const run = await runBin({ env: { BICLUTCH_SETTINGS: settingsFile }, messages: [initialize(1), initialized, toolsList(2)] });
+    assert.strictEqual(run.code, 0, run.stderr);
+    assert.deepStrictEqual(jsonLines(run.stdout), [
+      { jsonrpc: '2.0', id: 1, error: { code: -32000, message: NOT_RUNNING } },
+      { jsonrpc: '2.0', id: 2, error: { code: -32000, message: NOT_RUNNING } },
+    ], why);
+    assert.strictEqual(fake.requests.length, 0, `${why}: nothing reached the port`);
+    assert.match(run.stderr, logged, why);
+    assert.ok(!run.stdout.includes(fake.token) && !run.stderr.includes(fake.token), why);
+  }
 });
 
 test('a rejected token is reported, and the token is not logged', async () => {

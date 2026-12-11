@@ -24,8 +24,18 @@ const CLIENT_ERROR_STATUS = {
 };
 const CLIENT_ERROR_LINGER_MS = 5000;
 // An agent needs only a few connections. The cap stops local clients without
-// the token from using up the browser process's file descriptors.
+// the token from using up the browser process's file descriptors. It is
+// enforced here rather than by Node (which drops new connections at its own
+// cap before anyone sees them): when it is reached, the oldest connection
+// that never sent the token makes room, so a local program holding idle
+// connections cannot lock the agent out. Only when every connection has
+// authenticated is the new one closed. Node's own cap sits above ours, as a
+// backstop for a burst that arrives before the evicted ones have closed.
 const MAX_CONNECTIONS = 16;
+const HARD_MAX_CONNECTIONS = MAX_CONNECTIONS * 2;
+// A connection that has not sent a request this long after connecting gets a
+// 408 and is closed; MCP clients send theirs at once.
+const IDLE_TIMEOUT_MS = 2000;
 // Time to receive a whole request (Node's defaults are 60 s for the headers
 // and 300 s in all), checked every second instead of every 30 s.
 const REQUEST_TIMEOUT_MS = 10 * 1000;
@@ -160,6 +170,7 @@ class McpServer {
     onCall,
     callTimeoutMs = CALL_TIMEOUT_MS,
     requestTimeoutMs = REQUEST_TIMEOUT_MS,
+    idleTimeoutMs = IDLE_TIMEOUT_MS,
   } = {}) {
     this._host = host;
     this._requestedPort = port;
@@ -171,6 +182,7 @@ class McpServer {
     this._onCall = typeof onCall === 'function' ? onCall : null;
     this._callTimeoutMs = callTimeoutMs;
     this._requestTimeoutMs = requestTimeoutMs;
+    this._idleTimeoutMs = idleTimeoutMs;
     this._server = null;
     this._starting = null;
     this._sockets = new Set();
@@ -179,6 +191,10 @@ class McpServer {
     // Socket -> its responses that have not closed yet.
     this._pending = new WeakMap();
     this._inflight = new Set();
+    // Socket -> { seq, requested, authed, timer }: the order it connected in,
+    // whether a request has arrived on it, and whether one carried the token.
+    this._conns = new WeakMap();
+    this._connSeq = 0;
   }
 
   get port() {
@@ -200,6 +216,12 @@ class McpServer {
       // unanswered: the connection is closing, and answering each one would
       // let a client without the token keep the main thread busy.
       if (this._closing.has(req.socket)) return;
+      const conn = this._conns.get(req.socket);
+      if (conn) {
+        conn.requested = true;
+        clearTimeout(conn.timer);
+        conn.timer = null;
+      }
       const pending = this._pending.get(req.socket) || new Set();
       this._pending.set(req.socket, pending.add(res));
       res.once('close', () => pending.delete(res));
@@ -207,11 +229,8 @@ class McpServer {
         try { send(res, 500, rpcError(null, INTERNAL_ERROR, 'Internal error')); } catch { res.destroy(); }
       });
     });
-    server.maxConnections = MAX_CONNECTIONS;
-    server.on('connection', (socket) => {
-      this._sockets.add(socket);
-      socket.on('close', () => this._sockets.delete(socket));
-    });
+    server.maxConnections = HARD_MAX_CONNECTIONS;
+    server.on('connection', (socket) => this._accept(socket));
     // Node's default reply to a request it cannot parse has no Cache-Control.
     server.on('clientError', (err, socket) => {
       // A rejection is already on its way and destroys the socket once sent;
@@ -268,6 +287,69 @@ class McpServer {
     });
   }
 
+  /** Tracks a new connection and keeps the number open within MAX_CONNECTIONS. */
+  _accept(socket) {
+    const conn = { seq: ++this._connSeq, requested: false, authed: false, timer: null };
+    this._conns.set(socket, conn);
+    this._sockets.add(socket);
+    socket.on('close', () => {
+      clearTimeout(conn.timer);
+      this._sockets.delete(socket);
+    });
+    conn.timer = setTimeout(() => this._idle(socket), this._idleTimeoutMs);
+    conn.timer.unref();
+    if (this._sockets.size > MAX_CONNECTIONS && this._liveCount() > MAX_CONNECTIONS) this._makeRoom(socket);
+  }
+
+  /**
+   * Open connections, not counting ones already destroyed: a socket leaves
+   * _sockets only on 'close', which comes later, so a burst of connections
+   * just turned away must not count against a new one (which may be the
+   * agent's).
+   */
+  _liveCount() {
+    let live = 0;
+    for (const socket of this._sockets) if (!socket.destroyed) live++;
+    return live;
+  }
+
+  /**
+   * Over the cap: closes the oldest connection that never authenticated,
+   * preferring one that has not sent a request at all; when every other
+   * connection has authenticated, closes the new one, unanswered.
+   */
+  _makeRoom(fresh) {
+    let victim = null;
+    let victimRank = null;
+    for (const socket of this._sockets) {
+      if (socket === fresh || socket.destroyed) continue;
+      const conn = this._conns.get(socket);
+      if (!conn || conn.authed) continue;
+      // Idle ones first, then the oldest.
+      const rank = [conn.requested ? 1 : 0, conn.seq];
+      if (!victimRank || rank[0] < victimRank[0] || (rank[0] === victimRank[0] && rank[1] < victimRank[1])) {
+        victim = socket;
+        victimRank = rank;
+      }
+    }
+    (victim || fresh).destroy();
+  }
+
+  /** A connection that sent no request in time gets a 408 and is closed. */
+  _idle(socket) {
+    const conn = this._conns.get(socket);
+    if (!conn || conn.requested || socket.destroyed) return;
+    conn.timer = null;
+    this._closing.add(socket);
+    if (!socket.writable) {
+      socket.destroy();
+      return;
+    }
+    socket.end(rawErrorResponse(408), () => socket.destroy());
+    // A client that never reads cannot keep it open either.
+    setTimeout(() => socket.destroy(), CLIENT_ERROR_LINGER_MS).unref();
+  }
+
   /**
    * Answers a request turned away before authentication and destroys its
    * connection once the reply is written, so a client without the token
@@ -304,6 +386,9 @@ class McpServer {
     if (!tokenMatches(req.headers.authorization, expected)) {
       return this._reject(req, res, 401, 'Unauthorized.', { 'WWW-Authenticate': 'Bearer' });
     }
+    // A connection that has shown the token is never closed to make room.
+    const conn = this._conns.get(req.socket);
+    if (conn) conn.authed = true;
 
     const body = await readBody(req, MAX_BODY_BYTES);
     if (body === null) {
@@ -426,4 +511,7 @@ class McpServer {
   }
 }
 
-module.exports = { McpServer, PROTOCOL_VERSIONS, MAX_BODY_BYTES, CALL_TIMEOUT_MS, MAX_CONNECTIONS, REQUEST_TIMEOUT_MS };
+module.exports = {
+  McpServer, PROTOCOL_VERSIONS, MAX_BODY_BYTES, CALL_TIMEOUT_MS, MAX_CONNECTIONS, HARD_MAX_CONNECTIONS, REQUEST_TIMEOUT_MS,
+  IDLE_TIMEOUT_MS,
+};

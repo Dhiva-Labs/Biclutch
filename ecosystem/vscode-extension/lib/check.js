@@ -34,8 +34,17 @@ const DETAIL_NEVER_STARTED = /no valid agents port|no agents token yet/;
 const DETAIL_NO_SETTINGS = /No settings file at/;
 const DETAIL_BAD_SETTINGS = /settings file is not valid JSON|Could not read the settings file/;
 const DETAIL_REFUSED = /Connection refused on/;
-const DETAIL_ANY = new RegExp([DETAIL_AGENTS_OFF, DETAIL_NEVER_STARTED, DETAIL_NO_SETTINGS, DETAIL_BAD_SETTINGS, DETAIL_REFUSED]
-  .map((re) => re.source).join('|'));
+// The bridge sends the token only when agent-server.json, which a running
+// Biclutch writes next to its settings, names a live process and the
+// settings' port. These are its details when that check fails.
+const DETAIL_NO_SERVER_FILE = /No agent-server\.json next to the settings file/;
+const DETAIL_SERVER_GONE = /The Biclutch process in agent-server\.json \(pid \d+\) is not running/;
+const DETAIL_SERVER_PORT = /agent-server\.json names port .*, but the settings file says/;
+const DETAIL_BAD_SERVER_FILE = /agent-server\.json is not valid JSON|agent-server\.json has no valid pid|Could not read agent-server\.json/;
+const DETAIL_ANY = new RegExp([
+  DETAIL_AGENTS_OFF, DETAIL_NEVER_STARTED, DETAIL_NO_SETTINGS, DETAIL_BAD_SETTINGS, DETAIL_REFUSED,
+  DETAIL_NO_SERVER_FILE, DETAIL_SERVER_GONE, DETAIL_SERVER_PORT, DETAIL_BAD_SERVER_FILE,
+].map((re) => re.source).join('|'));
 // The bridge writes its stderr line just before the reply, but the two pipes
 // can arrive in either order: wait this long for the line.
 const DETAIL_WAIT_MS = 1000;
@@ -259,10 +268,30 @@ function classifyReplyError(error, stderr, { platform, command, args }) {
         message: 'Biclutch\'s settings file could not be read. Open Biclutch once so it writes the file again, then check again.',
       };
     }
-    if (DETAIL_REFUSED.test(stderr)) {
+    // Fixed sentences only: never the stderr line itself, which names files
+    // and ports.
+    if (DETAIL_REFUSED.test(stderr) || DETAIL_NO_SERVER_FILE.test(stderr)) {
       return {
         kind: 'not-running',
         message: 'Biclutch is not running. Open Biclutch in Browse with agents mode, then check again.',
+      };
+    }
+    if (DETAIL_SERVER_GONE.test(stderr)) {
+      return {
+        kind: 'not-running',
+        message: 'Biclutch is not running. It may have closed or crashed. Open Biclutch in Browse with agents mode, then check again.',
+      };
+    }
+    if (DETAIL_SERVER_PORT.test(stderr)) {
+      return {
+        kind: 'not-running',
+        message: 'Biclutch\'s agent connection is on a different port than its settings say. Restart Biclutch, then check again.',
+      };
+    }
+    if (DETAIL_BAD_SERVER_FILE.test(stderr)) {
+      return {
+        kind: 'not-running',
+        message: 'Biclutch\'s record of its agent connection could not be read. Restart Biclutch, then check again.',
       };
     }
     return { kind: 'not-running', message: text };
@@ -341,6 +370,8 @@ async function checkConnection({
   cwd,
   timeoutMs = CHECK_TIMEOUT_MS,
   toolsTimeoutMs = TOOLS_TIMEOUT_MS,
+  // How long to wait for a stderr detail the check knows (DETAIL_ANY).
+  detailWaitMs = DETAIL_WAIT_MS,
   signal,
   spawnImpl = childProcess.spawn,
   platform = process.platform,
@@ -379,7 +410,7 @@ async function checkConnection({
       return finish(classifyFailure(err, run, { command, timeoutMs }));
     }
     if (isPlainObject(init.error)) {
-      if (REPLY_NOT_RUNNING.test(String(init.error.message))) await run.waitForStderr(DETAIL_ANY, DETAIL_WAIT_MS);
+      if (REPLY_NOT_RUNNING.test(String(init.error.message))) await run.waitForStderr(DETAIL_ANY, detailWaitMs);
       return finish({ ...classifyReplyError(init.error, run.stderr, { platform, command, args }), error: init.error });
     }
     const result = isPlainObject(init.result) ? init.result : {};

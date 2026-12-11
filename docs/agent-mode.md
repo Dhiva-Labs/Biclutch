@@ -77,6 +77,12 @@ The `agents.token` field is never accepted from `pages:set-settings`; only
   `status().notice` to say so, and shows a toast in every window. The person
   must set up their agent again. If the new port is busy too, `status().error`
   says the port is in use.
+- While the MCP server listens, Biclutch writes `agent-server.json`
+  (`{ pid, port, startedAt }`, mode `0600`) next to `settings.json`, and
+  removes it when the server stops or Biclutch exits (a file left by a
+  process that is gone is removed too). The stdio bridge sends the token only
+  when that file names a live process and the saved port, so a port left in
+  the settings after a crash never gets it.
 - The stdio bridge never guesses a port either (see `docs/assistant.md`).
 
 ## Access model
@@ -147,6 +153,23 @@ Websites, and agents through them, can never reach `biclutch://` pages
   how many were blacked out. A tab in the background is refused with a reason
   (Chromium cannot capture it without bringing it to the front); the agent is
   told to use `snapshot` or `read_page`, or ask the person to switch to the tab.
+- The same rules hold inside frames, each judged by its own page (see
+  "Frames"): a frame from a blocked site is left out of snapshots and `find`,
+  its address and dialogs are not shown, and nothing in it can be used;
+  sensitive fields in any frame are `[hidden]` and refused.
+- `fill_form` refuses the whole form when any field is sensitive, before
+  typing anything. `press_key` never types characters (that is `type`'s job,
+  with its refusals), never pastes the person's clipboard, and never copies or
+  cuts (`Control+C`, `Control+X`, `Meta+C`, `Meta+X`) while the focus or a
+  selection is in a sensitive field.
+- `drag` never starts on a sensitive field (by ref or by point), nor while
+  text in one is selected: dropped into a plain field, the value would show
+  in the next snapshot.
+- `upload_file` always asks the person, whatever "Ask before risky actions"
+  says, and never takes keys, credentials, keyrings, `.env` files, other
+  browsers' profiles or Biclutch's own profile (see "Uploads").
+- A `prompt()` asking for a password, code or card number is the person's to
+  answer.
 - There is no JavaScript-evaluation tool.
 
 ## MCP server (`src/main/agent/mcp-server.js`)
@@ -261,21 +284,44 @@ activity changes:
 Functions over a tab's `webContents`. Page code runs in isolated world `1777`
 (`executeJavaScriptInIsolatedWorld`), so page scripts cannot see or tamper
 with it. Input is sent as trusted events with `webContents.sendInputEvent` and
-`webContents.insertText`. Every function takes `{ signal }`.
+`webContents.insertText`, or through the DevTools protocol where those do not
+reach (frames in another process, see below). Every function takes
+`{ signal }`; functions that take a ref also take `{ blockedHosts }`, against
+which frames are checked.
 
 ```js
-async snapshot(wc, { maxElements = 300, maxText = 4000 })  // -> { title, url, elements: [...], text, truncated }
-async elementCenter(wc, ref)       // scrolls ref into view; -> { x, y, tag, type, redacted } in DIP, zoom applied
+async snapshot(wc, { maxElements = 300, maxText = 4000, blockedHosts })  // -> { title, url, elements, text, truncated, frames?, framesNote? }
+async elementCenter(wc, ref, { noScroll })  // scrolls ref into view; -> { x, y, cx, cy, tag, type, redacted, coveredBy, coverAbove?, css?, frame? } (x, y in DIP, zoom applied)
 async click(wc, ref)               // -> { role, name, coveredBy?, via: 'mouse' | 'devtools' | 'dom' }
 async typeText(wc, ref, text, { clear = true, submit = false })
-async pressKey(wc, key)            // Enter Tab Escape Backspace Delete ArrowUp ArrowDown ArrowLeft ArrowRight PageUp PageDown Home End Space
+async pressKey(wc, key)            // a key name or a combination ("Control+A"), see "Keys"
 async selectOption(wc, ref, value) // by value or visible label
 async scroll(wc, direction, amount = 1)   // 'up' | 'down', amount in screens
 async readText(wc, { maxChars = 20000 })  // -> { title, url, text, truncated }
 async waitFor(wc, { text, timeoutMs = 10000 })
 async screenshot(wc, { maxWidth = 1280 })  // -> { data: base64 JPEG, width, height, hidden: { fields, frames } }
 async settle(wc, ms = 800)          // waits for loading to stop (or ms) after an action
+async pointAt(wc, x, y)            // (x, y) in the last screenshot's pixels -> { x, y, css, client, info?, frame? }
+async clickAt(wc, point)           // a trusted click at a point from pointAt
+async hover(wc, { ref } | { point })
+async drag(wc, from, to)           // each { ref } or { point }; -> { from, to, html5 }
+async find(wc, text)               // -> { matches: [element], more, framesNote? }
+async fileInput(wc, ref)           // -> { multiple, accept, disabled, role, name, origin } or { none: true }
+async setFiles(wc, ref, paths)     // DOM.setFileInputFiles on the file input behind ref
 ```
+
+It also exports `parseKey`, `keyRefusal`, `dialogNote`, `splitRef`,
+`frameVerdict`, `focusedElement(wc, { blockedHosts })` (where the keyboard
+focus is: `{ info, frame, selection }`, through the protocol when it is
+attached, so a loading page is not waited for; see "Keys"),
+`keyFocusCheck(wc, key, { blockedHosts })` (the refusal for a key there, or
+'', looking only when the page has frames or the key copies), `keyFocusRefusal`,
+`dragRefusal`, `copyKey`, and `inPage` (the in-page code, for the background
+driver).
+
+An error for an action a dialog stopped carries the dialog as `err.dialog`,
+and its message leaves out what the dialog says; tools.js words it again with
+the blocked sites (`dialogNote`).
 
 Clicks in a background tab: Chromium may not deliver a mouse event to a tab
 that is not shown, so the driver checks that the press reached the element.
@@ -284,10 +330,12 @@ back to a simulated DOM click (`via: 'dom'`). The `click` result then says it
 was a simulated click, which a few sites ignore.
 
 A snapshot element is
-`{ ref: 'e12', role, name, value?, checked?, disabled?, href?, redacted? }`.
-Refs are stable within one document and stored in the isolated world.
-After a navigation they are invalid: a stale ref fails with
-`Element e12 is gone; take a new snapshot.`
+`{ ref: 'e12', role, name, value?, checked?, disabled?, href?, redacted?, hidden?, frame? }`.
+File inputs are listed even when hidden (`hidden: true`, shown as
+`(hidden)`): pages often hide them behind a styled button. Refs are stable
+within one document and stored in the isolated world. After a navigation they
+are invalid: a stale ref fails with `Element e12 is gone; take a new snapshot.`
+Elements inside frames have refs like `f2:e5` (see "Frames").
 
 `format.js` turns a snapshot into compact text for the agent:
 
@@ -298,41 +346,298 @@ URL: https://example.com/
 [e2] textbox "Email" value="me@example.com"
 [e3] textbox "Password" value=[hidden]
 [e4] button "Sign in"
+--- frame f1: https://maps.example/embed ---
+[f1:e1] button "Zoom in"
+--- frame f2: a page agents cannot use (left out) ---
 --- text ---
 Example Domain This domain is for use in illustrative examples...
+--- frame f1 text ---
+Map data
 ```
+
+## DevTools connection (`src/main/agent/cdp-tab.js`)
+
+`webContents.debugger` (the Chrome DevTools protocol, version 1.3), attached
+only while an agent may use the tab: the first tool call on a Chromium tab
+attaches it, and it detaches when access ends (release, take-back, the tab
+leaving its site, a mode change) or the tab closes. It sends `Page.enable`
+(for dialog events) and nothing that reads cookies, storage or network
+traffic. It never sends `Runtime.enable`, which sites can notice.
+
+When the debugger cannot attach (another debugger holds the tab), every
+tool still works on the main frame; frames, dialogs, uploads and drags fail
+with a message saying so. DevTools opened by the person on the tab does not
+get in the way: Chromium lets both connect.
+
+```js
+attach(wc, { signal })   // -> CdpTab, attached for the access period `signal`; throws DEVTOOLS_BUSY
+peek(wc)                 // the attached CdpTab, or null
+class CdpTab {
+  send(method, params, sessionId, { signal, timeoutMs })
+  dialog                 // { type, message, defaultPrompt, url, frameId } while a JavaScript dialog shows
+  handleDialog({ accept, promptText })
+  frames()               // [{ key, frameId, parentId, sessionId, url, main }], main frame first
+  world(frame) / evaluate(frame, expression, { byValue })   // our isolated world in that frame
+  frameOffset(frame, all)                                   // where its viewport starts, in the main frame's CSS px
+  mouse(type, x, y) / click(x, y) / key(event) / insertText(text) / setFileInputFiles(objectId, paths, sessionId)
+}
+```
+
+## Frames
+
+`snapshot`, `find` and every tool that takes a ref work inside frames, from
+the same site or another one:
+
+- Frames are found with `Page.getFrameTree`, and frames from another site,
+  which Chromium runs in their own process, with `Target.setAutoAttach`
+  (`flatten: true`), each in its own protocol session (frames inside those
+  too).
+- Each frame's page code runs in an isolated world of our own in that frame
+  (`Page.createIsolatedWorld`, the same world for the life of the document;
+  `Runtime.evaluate` in it): the same snapshot, refs and
+  `policy.isSensitiveField` as the main frame, out of the page's reach.
+- A frame's elements get refs `f<n>:e<m>`. `f<n>` stays with its frame for the
+  life of the tab and is never given to another frame; `e<m>` numbering
+  carries on across the frame's documents, as in the main frame.
+- Each frame is judged by its own page, with the tab rules: an http(s)
+  address checked with `policy.checkAgentUrl` and the blocked sites;
+  `about:blank` and `srcdoc` frames take their parent's answer; `blob:` pages
+  their creator's origin; anything else (data:, file:, internal pages) is left
+  out. A frame inside one agents cannot use is left out too. The check runs
+  again at every action on the frame's current page.
+- Positions: an element's centre in its frame plus the content box of each
+  frame element above it. A frame that is hidden, scaled or rotated cannot be
+  used by position.
+- The protocol's input goes to that point of the main frame, so whatever is
+  on top of the frame there takes it. `elementCenter` for a frame ref hit-tests
+  the point from the main frame down (as `click_at` does): when it lands
+  outside the frame's document, `coveredBy` names what is there (`button
+  "Accept all"`) and `coverAbove` is set. `click` then asks first when what
+  is on top has a risky name, as for any covered element (`click “Continue”,
+  which may press “Accept all” on top of it`), and says where it may have gone;
+  `type` and `fill_form` refuse (their focusing click is never asked about).
+  A frame of a blocked site on top, or one that cannot be checked, is refused;
+  so is a main-frame element with a blocked site's frame on top of it.
+- Keys reach focus wherever it is. When the page has frames, `press_key` first
+  walks `document.activeElement` from the main frame down, matching each
+  focused frame element to its frame, and refuses any key while the focus is
+  in a frame of a blocked site or one it cannot identify (without the
+  protocol, any frame from another site): `The keyboard focus is inside a
+  frame showing a page agents cannot use, so Backspace was not pressed. Click
+  an element on the page outside that frame to move the focus first.`
+- Input to elements in frames goes through the protocol
+  (`Input.dispatchMouseEvent`, `Input.insertText`, `Input.dispatchKeyEvent`):
+  Electron's `sendInputEvent` and `insertText` stop at the main frame's process.
+- At most 20 frames are looked into per snapshot; frames with nothing in them
+  are not shown.
+- Screenshots still black out frames from other sites.
+
+## JavaScript dialogs
+
+While a dialog (alert, confirm, `beforeunload`) is showing, the page's
+scripts stop, so page calls would hang. With the protocol attached:
+
+- A call that opens one returns at once, and its result (or error) ends with
+  `The page is showing a confirm dialog: "Delete it?". Answer it with
+  handle_dialog (accept true or false) before doing anything else in this tab.`
+- Every later tool on the tab, except `handle_dialog`, `release_tab` and
+  `bring_to_front`, fails with that note. `handle_dialog` does not wait in the
+  tab's queue behind a call the dialog holds up.
+- `handle_dialog` answers with `Page.handleJavaScriptDialog`. Accepting a
+  confirm whose message has a risky word, or a `beforeunload` (leaving the
+  page), asks the person first. A prompt asking for a password, code or card
+  number is refused. A dialog from a frame of a blocked site keeps its message
+  (in every tool's result and error, `fill_form`'s part-way errors included),
+  and is left to the person.
+- Electron shows alert and confirm in a message box of its own, which stays on
+  screen after the protocol has answered. Biclutch then emits
+  `-cancel-dialogs` on the webContents, the internal event Electron itself
+  uses to close its boxes on navigation (lib/browser/api/web-contents.ts),
+  only when Electron listens for it.
+- `prompt()` throws "prompt() is not supported." in Electron tabs, so no
+  prompt is ever left for an agent there; the prompt rules apply where one
+  is (background engines).
+
+## Uploads (`upload_file`)
+
+1. Each path must be absolute (`~/` is the home folder). It is resolved with
+   `fs.realpath` (symlinks followed) and checked with
+   `policy.checkUploadPath(path, { home, profileDir, realpath, linked, stat,
+   name })`. Both the path given and the real path are checked, against the
+   home and profile folders as configured and as resolved, and each refused
+   folder counts as written, as resolved (`realpath`: a `~/.ssh` that is a
+   symlink to a dotfiles folder) and through the symlinks directly inside it
+   (`linked`: `~/.aws/credentials` linked elsewhere), so a refused file stays
+   refused by any name. Refused:
+   - `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`,
+     `~/.docker`, `~/.netrc`, `~/.pgpass`, `~/.git-credentials`, `~/.password-store`;
+   - keyrings and keychains (`~/.local/share/keyrings`, KWallet,
+     `~/Library/Keychains`, `/Library/Keychains`, Windows credential stores);
+   - other browsers' profiles: Chrome, Chromium, Brave, Edge, Firefox,
+     Vivaldi and Opera on Linux (also snap and Flatpak), macOS and Windows;
+   - Biclutch's own profile folder (`app.getPath('userData')`);
+   - any file named `.env` or `.env.*` (by its real name or the name given);
+   - anything that is not an ordinary file, and files over 100 MB;
+   - files Biclutch cannot read;
+   - on Windows, network and device paths (`\\server\share`, `\\?\`,
+     `\\.\`), since one can lead back to this computer's own folders under
+     another name; this refuses files on network shares too.
+   Windows and macOS paths compare without case. A name inside a refused
+   folder that starts with `..` (`~/.ssh/..id_rsa`) is inside it.
+2. The ref must be a file input, a `<label>` for one, or an element with one
+   file input inside. More than one file needs a `multiple` input.
+3. The person is always asked, even with "Ask before risky actions" off
+   (`approval(tabId, text, { always: true, kind: 'upload' })`), in one
+   question for all files: `upload "/home/me/cv.pdf" (120.4 KB) to
+   https://jobs.example`. The site is the frame's for an input in a frame.
+   Each path is JSON-quoted (on Windows, where names hold no quotes or
+   control characters, just quoted), so a double quote or line break in a
+   name is shown escaped and cannot close the quotes to read as another file
+   or site; the bridge shows bidi marks and other invisible characters as
+   escapes too. An allow that comes back as "not asked" counts as no. The
+   bridge shows a file question in full or not at all: one longer than
+   `APPROVAL_FULL_TEXT_MAX` (4000 characters) is answered `too-long` without
+   being shown, and the agent is told to upload fewer files at a time.
+4. After the answer the files are checked again (same real path, size, time
+   and inode), and so are the input and the site; any change uploads nothing.
+5. `DOM.setFileInputFiles` gives the real paths to the input; the page gets
+   `input` and `change` events as if the person had picked them. Nothing is
+   submitted. A main-frame element is handed from world 1777 to the
+   protocol's world with an event whose name is new each time.
+
+## Downloads (`list_downloads`)
+
+`src/main/downloads.js` pauses a download that starts from a tab agents can
+use and asks the person (`kind: 'download'`), then resumes or cancels it. Its
+records carry `tabId` (the source webContents) and `byAgent`.
+`list_downloads { tabId? }` lists only records with `byAgent: true` (from the
+app's download list, `bridge.ctx.dl`): name, size, state and the saved path,
+newest first, at most 50.
+
+Records with `maybeAgent: true` are downloads that started within a minute
+after the agent let go of a tab, or in a popup opened from a page the agent
+was using. They are asked about too, but never listed to the agent; the
+downloads page marks them "May have come from your agent".
+
+## Keys
+
+`press_key` takes a key name (`Enter`, `Tab`, `Escape`, `Backspace`,
+`Delete`, arrows, `PageUp`, `PageDown`, `Home`, `End`, `Space`, `F1`–`F12`)
+or a combination with `Control`, `Shift`, `Alt` and `Meta` (`Control+A`,
+`Shift+Tab`, `Meta+Enter`, `Control+Shift+K`). Refused:
+
+- browser-level shortcuts: new, close and reopen tabs and windows, switching
+  tabs, quit, the address bar, back and forward (they would skip
+  `navigate`'s history checks), reload, zoom, print, the find bar, page
+  source, DevTools, full screen, history, downloads and bookmarks, and
+  Biclutch's own `Control+Shift+M`; plus anything Biclutch's application menu
+  answers to (read from the menu at call time), except the Edit menu's
+  editing roles. Electron passes keys a page leaves alone on to the
+  application menu, so a synthetic `Control+T` would open a tab;
+- paste (`Control+V`, `Meta+V`, `Shift+Insert`), which would put the person's
+  clipboard in the page;
+- letters, digits and symbols without `Control`, `Meta` or `Alt`, which would
+  type text: `type` does that, with its refusals.
+
+With the protocol attached, keys go through `Input.dispatchKeyEvent` (they
+reach focus in frames from other sites, and the application menu never sees
+them); otherwise through `sendInputEvent`. Enter with any modifier, and
+Space, get the approval check described for `press_key`, the question naming
+the combination (`press Control+Enter in “Message body”, which may send it`).
+
+Where the focus is decides two more refusals, checked just before the key is
+sent (`keyFocusCheck`, when the page has frames, and for copy and cut): no
+key goes into a frame of a blocked site or one Biclutch cannot identify (see
+"Frames"; for Enter and Space this is checked before the person is asked),
+and `Control+C`, `Control+X` (`Meta` on macOS) are refused while the focus
+or a selection is in a password or payment field.
+
+## By position (`click_at`, `hover`, `drag`)
+
+`x` and `y` are pixels in the tab's last screenshot. The driver keeps that
+screenshot's size and the page it showed (address, viewport size, scroll
+position, zoom), and refuses a point once any of those changed, or the tab is
+no longer in front: take a new screenshot. Pixels become page points through
+the viewport width the screenshot showed (and pinch zoom).
+
+- What is at the point is looked up in the page (the nearest interactive
+  ancestor of the element there), descending into frames through the
+  protocol. `click_at` asks before a risky click, as `click` does, and always
+  asks (`kind: 'frame'`) for a point inside a frame it cannot look into; a
+  point in a frame of a blocked site is refused.
+- `hover` moves the mouse there and leaves it.
+- `drag` presses at `from`, moves to `to` in 12 steps and lets go. Drags are
+  intercepted before the press (`Input.setInterceptDrags`), so a page's HTML5
+  drag and drop is finished with `Input.dispatchDragEvent` (`dragEnter`,
+  `dragOver`, `drop`) instead of the system's drag loop, which would wait for
+  the real mouse; drags that follow mouse events get the moves. Interception
+  ends whatever happens, and `drag` is refused without the protocol. Dropping
+  onto something with a risky name, or onto an element with something risky on
+  top of it, asks first. With a point at either end, refs are not scrolled
+  (the screenshot would no longer match). A drag that would start on a
+  password or payment field, or while text in one is selected, is refused,
+  in tools.js before asking and again in the driver just before the press.
 
 ## Tools (`src/main/agent/tools.js`)
 
-`createTools(bridge, driver)` returns MCP tool definitions. Every tool except
-`list_tabs` and `open_tab` takes `tabId` (number) and goes through
-`bridge.requireTab`. Each call records a short activity line. Handlers
-validate their own arguments.
+`createTools(bridge, driver, options)` returns MCP tool definitions. Every
+tool except `list_tabs`, `open_tab` and `list_downloads` takes `tabId`
+(number) and goes through `bridge.requireTab`. Each call records a short
+activity line. Handlers validate their own arguments (including lists,
+objects and either-or arguments such as `drag`'s `from`). `options`:
+`backgroundDriver`; `profileDir`, `home` and `downloads` stand in for the
+app's in tests.
 
 Calls on the same tab run one at a time, in order, across every tool set on
 the bridge (the MCP server and the assistant panel share one queue per tab).
 Run together, clicks and typing would move focus and scroll under each other.
 A queued call that is cancelled never runs. Calls without a `tabId` are not
-queued.
+queued, and neither is `handle_dialog`.
+
+Refs are `e12`, or `f2:e5` for an element in a frame, in every tool.
 
 | tool | input | result |
 |---|---|---|
 | `list_tabs` | `{}` | Accessible tabs (`tabId`, title, url, access). If none, a hint: ask the person to click the two-rings button ("Hand this tab to your agent"), or use `open_tab`. |
-| `open_tab` | `{ url }` | `tabId` of a new background tab opened by the agent. http(s) only; blocked hosts refused. A redirect to a page agents cannot use fails without echoing its address. |
+| `open_tab` | `{ url, background? }` | `tabId` of a new tab opened by the agent. http(s) only; blocked hosts refused. A redirect to a page agents cannot use fails without echoing its address. |
 | `navigate` | `{ tabId, url?, action? }` | `action`: `back`, `forward` or `reload`. Exactly one of `url` / `action`. Back and forward check the history entry they go to first (and go to exactly that entry); one agents cannot use is refused without echoing its address. If any navigate ends up on a page agents cannot use (a redirect, say), it fails without echoing that address either. |
-| `snapshot` | `{ tabId }` | Formatted snapshot text. |
+| `snapshot` | `{ tabId }` | Formatted snapshot text, frames included. |
 | `click` | `{ tabId, ref }` | `Clicked <role> "<name>"` and the URL afterwards, plus notes: an element on top, a simulated click, and `Opened new tab N in the background (you can use it).` for each tab the page opened. |
 | `type` | `{ tabId, ref, text, submit?, clear? }` | Refuses sensitive fields. |
-| `press_key` | `{ tabId, key }` | |
+| `press_key` | `{ tabId, key }` | A key or a combination (see "Keys"). |
 | `select_option` | `{ tabId, ref, value }` | |
 | `scroll` | `{ tabId, direction, amount? }` | |
 | `read_page` | `{ tabId, maxChars? }` | Page text. |
 | `wait_for` | `{ tabId, text?, timeoutMs? }` | Waits for text to appear, or just waits. Max 30 s. |
-| `screenshot` | `{ tabId }` | MCP image content (`image/jpeg`), and a note when something was blacked out. Refused for a background tab. |
+| `screenshot` | `{ tabId }` | MCP image content (`image/jpeg`), and a note when something was blacked out. Refused for a visible tab behind the active one in its window (`bring_to_front` first); a background-engine tab is drawn by the local engine. |
 | `release_tab` | `{ tabId }` | The agent gives the tab back to the person. |
+| `fill_form` | `{ tabId, fields: [{ ref, value }] }` (1–50) | Text fields, text areas and rich-text boxes (text), date and time fields (ISO text), `<select>` (value or label), checkboxes, switches and radio buttons (`true` / `false`). Every field is looked at first; one sensitive field refuses the whole form. Checkbox states come from a snapshot; checking one with a risky name ("I agree to the terms") asks first. Never submits. A failure part way says what was filled. |
+| `upload_file` | `{ tabId, ref, paths }` (1–10) | See "Uploads". Always asks. |
+| `click_at` | `{ tabId, x, y }` | See "By position". |
+| `hover` | `{ tabId, ref }` or `{ tabId, x, y }` | Moves the mouse there and leaves it. |
+| `drag` | `{ tabId, from, to }`, each a ref or `{ x, y }` | See "By position". |
+| `find` | `{ tabId, text }` | Refs of visible elements containing the text (case-insensitive), the smallest element holding it or its nearest interactive ancestor, frames included; at most 20. Background tabs: the interactive elements of a snapshot. |
+| `handle_dialog` | `{ tabId, accept, text? }` | See "JavaScript dialogs". |
+| `list_downloads` | `{ tabId? }` | See "Downloads". |
+| `bring_to_front` | `{ tabId }` | A background tab becomes a visible tab in the person's window through `bridge.promote(tabId)` (it keeps agent access, under the new `tabId` it returns); a visible tab becomes its window's active tab through `bridge.bringToFront(tabId)`, which shows a toast. Without those bridge methods: "not available". |
 
 Annotations: `readOnlyHint` on `list_tabs`, `snapshot`, `read_page`,
-`wait_for` and `screenshot`. `openWorldHint` on `navigate` and `open_tab`.
+`wait_for`, `screenshot`, `find` and `list_downloads`. `openWorldHint` on
+`navigate` and `open_tab`.
+
+Approval questions go through `bridge.approval(tabId, text, { signal,
+deadline, always, kind })` (or `requestApproval` with the same options):
+`always: true` for uploads and frames that cannot be checked, `kind` one of
+`'risky'`, `'upload'`, `'download'`, `'frame'`.
+
+### Background tabs
+
+Background tabs (Obscura) get every tool whose function their driver has.
+`find` and `fill_form` work through `snapshot`, `typeText`, `selectOption`
+and `click`. `upload_file` (`fileInput`, `setFiles`), `click_at`
+(`pointAt`, `clickAt`), `hover`, `drag`, `handle_dialog` and key
+combinations (`combos: true`) are refused with a message pointing to
+`bring_to_front`, which moves the tab into a visible one with its sign-in.
 
 ## Chrome UI
 
@@ -471,5 +776,6 @@ Generic HTTP MCP client config:
 
 ## Later milestones
 
-- Background mode: copy the shared site's session into an Obscura page and work headless.
-- Approval prompts before risky actions (submit, pay, send, delete).
+- The background driver's own `fileInput`, `setFiles`, `pointAt`, `clickAt`,
+  `hover`, `drag` and key combinations, so background tabs need no
+  `bring_to_front` for them.

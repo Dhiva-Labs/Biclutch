@@ -4,6 +4,7 @@
 
 const path = require('path');
 const { WebContentsView } = require('electron');
+const { webrtcPolicy } = require('./hardening');
 
 const TOP_CHROME = 88;
 const PAGES_PRELOAD = path.join(__dirname, '..', 'pages', 'preload-pages.js');
@@ -40,6 +41,7 @@ class Tab {
     });
     this.view.setBackgroundColor(fwin.appCtx.darkTheme() ? '#1b1d22' : '#ffffff');
     this.id = this.view.webContents.id;
+    this.applyPrivacy();
     this.favicon = '';
     this.blocked = 0;
     this.httpsFallbackHost = null;
@@ -56,6 +58,16 @@ class Tab {
   }
 
   get wc() { return this.view.webContents; }
+
+  /**
+   * Settings > Privacy for this tab's page. WebRTC: with 'protect' only the
+   * default route's public address may appear in ICE candidates, never LAN,
+   * VPN or container addresses; RTCPeerConnections made after a change use
+   * the new policy.
+   */
+  applyPrivacy(settings = this.win.appCtx.stores.settings.get()) {
+    try { this.wc.setWebRTCIPHandlingPolicy(webrtcPolicy(settings)); } catch { /* closing */ }
+  }
 
   /** The URL this tab shows, including a not-yet-loaded restored tab. */
   currentUrl() { return this.pendingUrl || this.wc.getURL() || ''; }
@@ -95,6 +107,9 @@ class Tab {
         const byAgent = !!(agents && agents.isAgentActing(this, this.win));
         const tab = this.win.tabs.create(url, { background: byAgent || disposition === 'background-tab' });
         if (byAgent) agents.adoptPopup(this, tab, url);
+        // A popup the page opens later, in a tab the agent holds: the agent
+        // gets no access to it, but a download there is asked about.
+        else if (agents && typeof agents.popupOpened === 'function') agents.popupOpened(this, tab);
       }
       return { action: 'deny' };
     });
@@ -185,6 +200,13 @@ class Tab {
     });
 
     wc.on('focus', () => this.win.sendChrome('chrome:blur-omni'));
+
+    // Web Bluetooth: Electron picks the first device found unless the
+    // handler calls preventDefault, so refuse every request outright.
+    wc.on('select-bluetooth-device', (e, devices, callback) => {
+      e.preventDefault();
+      try { callback(''); } catch { /* already answered */ }
+    });
   }
 
   snapshot(activeId, bookmarks) {
@@ -324,6 +346,11 @@ class TabManager {
   snapshot() {
     const bookmarks = this.win.appCtx.stores.bookmarks;
     return this.tabs.map((t) => t.snapshot(this.activeId, bookmarks));
+  }
+
+  /** Applies Settings > Privacy to every tab (after the person changes it). */
+  applyPrivacy(settings) {
+    for (const t of this.tabs) t.applyPrivacy(settings);
   }
 
   sync(tab) {

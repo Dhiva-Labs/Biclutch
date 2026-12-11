@@ -10,7 +10,12 @@
 //   subdomains', which are other people's sites;
 // - that exact origin's localStorage, read from the person's tab, only when
 //   that tab is on the same origin and not loading.
-// Nothing here logs or returns cookie values to anything but the engine.
+// Take over goes the other way for cookies only: the engine tab's cookies of
+// that same site (and no other site's) go back into the person's session
+// (electronCookiesFor, copyCookiesBack), host-only unless something shows
+// they were domain cookies.
+// Nothing here logs or returns cookie values to anything but the engine and
+// the person's own session.
 
 const { parse } = require('tldts-experimental');
 
@@ -22,6 +27,7 @@ const MAX_COOKIES = 500;
 const STORAGE_READ_TIMEOUT_MS = 3000;
 
 const SAME_SITE_TO_CDP = { strict: 'Strict', lax: 'Lax', no_restriction: 'None' };
+const SAME_SITE_FROM_CDP = { strict: 'strict', lax: 'lax', none: 'no_restriction' };
 
 function normalHost(hostname) {
   return String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
@@ -281,6 +287,135 @@ try {
 })();`;
 }
 
+/** CDP sameSite ('Strict' | 'Lax' | 'None') -> Electron ('strict' | 'lax' | 'no_restriction' | undefined). */
+function fromCdpSameSite(value) {
+  return SAME_SITE_FROM_CDP[String(value || '').toLowerCase()];
+}
+
+/** A cookie domain without its leading dot, lower case: '.Example.com' -> 'example.com'. */
+function bareDomain(domain) {
+  return String(domain || '').toLowerCase().replace(/^\./, '');
+}
+
+/** True when an Electron cookie is host-only (set without a Domain attribute). */
+function isHostOnly(cookie) {
+  if (typeof cookie.hostOnly === 'boolean') return cookie.hostOnly;
+  return !String(cookie.domain || '').startsWith('.');
+}
+
+/**
+ * The engine tab's cookies (CDP Network.Cookie objects) that belong to
+ * `url`'s site, as Electron `cookies.set()` details for the person's session.
+ * Cookies of any other site are left out, as are expired ones, and at most
+ * MAX_COOKIES are returned. Pure, for tests.
+ *
+ * Obscura does not say whether a cookie is host-only or a domain cookie
+ * (its Network.getCookies reports both with a bare domain), and guessing
+ * wide would put a cookie in the person's real profile that every subdomain
+ * of the site gets: a host-only session cookie the apex set during a
+ * redirect would reach user-content subdomains too. So a cookie is a domain
+ * cookie only on evidence:
+ * - the engine says so: hostOnly: false, or a domain with a leading dot
+ *   (Chrome's way), for an engine that reports scope;
+ * - the person already has that cookie (same name, domain and path, from
+ *   `existing`, their Electron cookies): it keeps that cookie's scope;
+ * - the person has a domain cookie of that name on that same domain (another
+ *   path).
+ * Every other cookie comes back host-only on its own domain, the narrower
+ * scope. The cost: a domain cookie with a new name set in the background (a
+ * sign-in on accounts.example.com for example.com) reaches only example.com
+ * itself after take-over, not www.example.com, so the person may have to
+ * sign in again there. A host with no registrable domain of its own (an IP,
+ * localhost, a public suffix) only ever gets host-only cookies.
+ */
+function electronCookiesFor(cdpCookies, url, { existing = [], now = Date.now() / 1000 } = {}) {
+  const u = webUrl(url);
+  const host = normalHost(u.hostname);
+  const { site, exact } = siteScope(host);
+  const known = new Map();
+  // "name\ndomain" of the person's domain cookies, whatever their path.
+  const wide = new Set();
+  for (const c of Array.isArray(existing) ? existing : []) {
+    if (!c || typeof c.name !== 'string') continue;
+    known.set(`${c.name}\n${bareDomain(c.domain)}\n${c.path || '/'}`, c);
+    if (!isHostOnly(c)) wide.add(`${c.name}\n${bareDomain(c.domain)}`);
+  }
+  const out = [];
+  const seen = new Set();
+  for (const c of Array.isArray(cdpCookies) ? cdpCookies : []) {
+    if (out.length >= MAX_COOKIES) break;
+    if (!c || typeof c.name !== 'string') continue;
+    const domain = bareDomain(c.domain);
+    if (!domain || /[/\s?#@]/.test(domain)) continue;
+    // That site only: the engine's jar also holds cookies other sites set.
+    if (!cookieInSite({ domain }, site, exact)) continue;
+    const expires = Number(c.expires);
+    const session = c.session === true || !(Number.isFinite(expires) && expires > 0);
+    if (!session && expires <= now) continue;
+    const path = typeof c.path === 'string' && c.path.startsWith('/') ? c.path : '/';
+    const key = `${c.name}\n${domain}\n${path}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const prior = known.get(key);
+    let hostOnly;
+    if (exact) hostOnly = true;
+    else if (typeof c.hostOnly === 'boolean') hostOnly = c.hostOnly;
+    else if (String(c.domain).startsWith('.')) hostOnly = false;
+    else if (prior) hostOnly = isHostOnly(prior);
+    else hostOnly = !wide.has(`${c.name}\n${domain}`);
+    const hostPart = domain.includes(':') ? `[${domain}]` : domain;
+    const secure = c.secure === true;
+    const details = {
+      url: `${secure ? 'https' : 'http'}://${hostPart}${path}`,
+      name: c.name,
+      value: String(c.value == null ? '' : c.value),
+      path,
+      secure,
+      httpOnly: c.httpOnly === true,
+    };
+    // Electron makes a cookie with a domain a domain cookie (it adds the dot).
+    if (!hostOnly) details.domain = domain;
+    let sameSite = fromCdpSameSite(c.sameSite);
+    // The engine reports a cookie without SameSite as Lax.
+    if (prior && prior.sameSite === 'unspecified' && sameSite === 'lax') sameSite = 'unspecified';
+    if (sameSite) details.sameSite = sameSite;
+    if (!session) details.expirationDate = expires;
+    out.push(details);
+  }
+  return out;
+}
+
+/**
+ * Take over: copies the engine tab's cookies of `url`'s site (and only that
+ * site) into the person's Electron `session`. Cookies are added or updated,
+ * never removed. Resolves { copied, failed }.
+ */
+async function copyCookiesBack(session, cdpCookies, url, { signal } = {}) {
+  const u = webUrl(url);
+  if (!session || !session.cookies || typeof session.cookies.set !== 'function') {
+    throw new Error('There is no browser session to copy into.');
+  }
+  throwIfAborted(signal);
+  const { site, exact } = siteScope(u.hostname);
+  const all = typeof session.cookies.get === 'function' ? await session.cookies.get({}) : [];
+  throwIfAborted(signal);
+  const existing = (all || []).filter((c) => cookieInSite(c, site, exact));
+  const list = electronCookiesFor(cdpCookies, u.href, { existing });
+  let copied = 0;
+  let failed = 0;
+  for (const details of list) {
+    throwIfAborted(signal);
+    try {
+      await session.cookies.set(details);
+      copied++;
+    } catch {
+      // Chromium refuses a few (a __Host- cookie with a domain, say); the rest still count.
+      failed++;
+    }
+  }
+  return { copied, failed };
+}
+
 /**
  * Puts `collected` into a background tab before it navigates: cookies with
  * Network.setCookies (into that tab's own browser context), localStorage with
@@ -326,4 +461,7 @@ module.exports = {
   storageWriterScript,
   cleanStorage,
   applySession,
+  fromCdpSameSite,
+  electronCookiesFor,
+  copyCookiesBack,
 };

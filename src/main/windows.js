@@ -8,6 +8,7 @@
 const path = require('path');
 const { BaseWindow, WebContentsView, session, nativeTheme } = require('electron');
 const { TabManager, TOP_CHROME } = require('./tabs');
+const { webrtcPolicy } = require('./hardening');
 
 // Height of the violet "your agent can use this tab" bar under the toolbar.
 const AGENT_BAR = 30;
@@ -83,7 +84,8 @@ class AppWindow {
     this.win.on('unmaximize', () => this.sendChrome('chrome:maximized', false));
     this.win.on('focus', () => { this.appCtx.wm.focusedId = this.id; });
     this.win.on('close', () => {
-      if (!this.incognito) this.appCtx.wm.saveSession();
+      // While quitting, before-quit has saved every window already.
+      if (!this.incognito && !this.appCtx.wm.quitting) this.appCtx.wm.saveSession();
     });
     this.win.on('closed', () => {
       if (this.appCtx.assistant) this.appCtx.assistant.forget(this);
@@ -101,9 +103,28 @@ class AppWindow {
 
   get chromeHeight() {
     if (this.htmlFullscreen) return 0;
-    const active = this.tabs && this.tabs.active;
+    return TOP_CHROME + (this._agentBarShown() ? AGENT_BAR : 0);
+  }
+
+  /**
+   * True when the toolbar shows the agent bar, by its own rule
+   * (src/ui/chrome.js): the active tab is in agent:state's tabs, or a
+   * background tab has a question waiting, except in a private window, which
+   * never shows background tabs. Reading the same payload keeps the room
+   * made here and the bar shown there in step.
+   */
+  _agentBarShown() {
     const agents = this.appCtx.agents;
-    return TOP_CHROME + (active && agents && agents.accessOf(active, this) ? AGENT_BAR : 0);
+    if (!agents || typeof agents.statePayload !== 'function') return false;
+    const active = this.tabs && this.tabs.active;
+    try {
+      const p = agents.statePayload(this) || {};
+      if (active && p.tabs && p.tabs[active.id]) return true;
+      if (this.incognito) return false;
+      return Array.isArray(p.background) && p.background.some((b) => b && b.pending);
+    } catch {
+      return false;
+    }
   }
 
   /** True while the panel takes space: open, and no page is fullscreen. */
@@ -158,6 +179,9 @@ class AppWindow {
     });
     view.setBackgroundColor(this.appCtx.darkTheme() ? '#1b1d22' : '#ffffff');
     const wc = view.webContents;
+    // Same WebRTC policy as the tabs (Settings > Privacy), though the panel
+    // shows only biclutch://panel.
+    try { wc.setWebRTCIPHandlingPolicy(webrtcPolicy(this.appCtx.stores.settings.get())); } catch { /* closing */ }
     // The panel only ever shows biclutch://panel. Links in it open as tabs.
     const openAsTab = (url) => {
       if (/^https?:/i.test(url || '')) this.tabs.create(url);
@@ -203,6 +227,14 @@ class AppWindow {
     this.htmlFullscreen = on;
     this.overlayHeight = 0;
     this.layout();
+  }
+
+  /** Applies Settings > Privacy to this window's tabs and panel. */
+  applyPrivacy(settings = this.appCtx.stores.settings.get()) {
+    this.tabs.applyPrivacy(settings);
+    if (this.panelView) {
+      try { this.panelView.webContents.setWebRTCIPHandlingPolicy(webrtcPolicy(settings)); } catch { /* closing */ }
+    }
   }
 
   sendChrome(channel, payload) {
@@ -270,6 +302,12 @@ class WindowManager {
 
   broadcast(channel, payload) {
     for (const w of this.windows) w.sendChrome(channel, payload);
+  }
+
+  /** Applies Settings > Privacy to every open tab and panel. */
+  applyPrivacy() {
+    const settings = this.appCtx.stores.settings.get();
+    for (const w of this.windows) w.applyPrivacy(settings);
   }
 
   saveSession() {

@@ -8,9 +8,24 @@ const { app } = require('electron');
 
 const argv = process.argv.slice(app.isPackaged ? 1 : 2);
 const SMOKE = argv.includes('--smoke');
-const profileArg = argv.find((a) => a.startsWith('--profile-dir='));
-if (profileArg) {
-  app.setPath('userData', path.resolve(profileArg.split('=').slice(1).join('=')));
+// --profile-dir=<path> or --profile-dir <path>.
+function profileDirArg(args) {
+  const i = args.findIndex((a) => a === '--profile-dir' || a.startsWith('--profile-dir='));
+  if (i < 0) return null;
+  const value = args[i] === '--profile-dir' ? args[i + 1] : args[i].slice('--profile-dir='.length);
+  return value && !value.startsWith('--') ? value : '';
+}
+const profileDir = profileDirArg(argv);
+if (profileDir === '' || (SMOKE && !profileDir)) {
+  // The smoke run clears sites, cookies and history and skips the
+  // single-instance lock, so it must never touch the person's real profile.
+  process.stderr.write(SMOKE
+    ? 'biclutch: --smoke needs --profile-dir=<folder>; it never runs on your real profile.\n'
+    : 'biclutch: --profile-dir needs a folder.\n');
+  process.exit(2);
+}
+if (profileDir) {
+  app.setPath('userData', path.resolve(profileDir));
 }
 
 // Chromium's display-less platform (Linux). The bridge opens no window, so
@@ -102,7 +117,7 @@ function runMcpStdio() {
 function stdioCommand() {
   const args = app.isPackaged ? ['--mcp-stdio'] : [app.getAppPath(), '--mcp-stdio'];
   // The bridge has to read the same settings.json (port and token) as this profile.
-  if (profileArg) args.push(`--profile-dir=${app.getPath('userData')}`);
+  if (profileDir) args.push(`--profile-dir=${app.getPath('userData')}`);
   // The bridge starts Chromium too. Where its sandbox can't start (Linux
   // without a SUID chrome-sandbox and with user namespaces restricted, as on
   // Ubuntu 24.04), the browser has to run with --no-sandbox, and so does the
@@ -153,6 +168,15 @@ function stableCommand() {
 
 function boot() {
   const { session, nativeTheme } = require('electron');
+  const hardening = require('./hardening');
+  // "Block third-party cookies" (Settings > Privacy) strips Cookie and
+  // Set-Cookie from cross-site requests live, through webRequest. Cookies a
+  // third-party frame reads or writes with document.cookie never pass through
+  // webRequest; this Chromium switch makes the network service refuse those
+  // too, but only takes effect at launch, so it follows the setting saved
+  // when Biclutch starts. Read before the app is ready, as switches must be.
+  const cookiesAtLaunch = hardening.launchCookieMode(fs.readFileSync, path.join(app.getPath('userData'), 'settings.json'));
+  if (cookiesAtLaunch === 'block') app.commandLine.appendSwitch('test-third-party-cookie-phaseout');
   const pages = require('./pages');
   const doh = require('./doh');
   const reader = require('./reader');
@@ -169,6 +193,7 @@ function boot() {
   const ctx = {};
   ctx.stdioCommand = stdioCommand;
   ctx.runningInSnap = runningInSnap;
+  ctx.thirdPartyCookiesAtLaunch = cookiesAtLaunch;
 
   app.on('second-instance', (event, argv2) => {
     const w = ctx.wm && ctx.wm.focused();
@@ -211,7 +236,8 @@ function boot() {
     else console.warn('[adblock] engine not found at', enginePath, '- run: npm run build:engine');
     ctx.blocker = blocker;
 
-    const dl = new DownloadManager(stores.downloads, stores.settings);
+    // ctx gives the download manager the agent bridge and windows once they exist.
+    const dl = new DownloadManager(stores.downloads, stores.settings, ctx);
     ctx.dl = dl;
 
     ctx.product = product;
@@ -237,25 +263,49 @@ function boot() {
       }
     };
 
+    // Every browsing session (the default one and each private window's), so
+    // Settings > Privacy changes reach them all.
+    const sessions = new Set();
+    const savedPermission = (origin, permission) => {
+      const perms = ctx.stores.settings.get().sitePermissions || {};
+      return (origin && perms[origin] && perms[origin][permission]) || undefined;
+    };
+    const originOf = (url) => {
+      try { return new URL(url).origin; } catch { return ''; }
+    };
+
     ctx.prepareSession = (ses, { incognito = false } = {}) => {
+      sessions.add(ses);
       ses.setUserAgent(ua);
       pages.attach(ses);
       blocker.attach(ses);
       dl.attach(ses);
+      hardening.applyThirdPartyCookies(ses, hardening.privacyOf(stores.settings.get()).thirdPartyCookies);
+      // Removes navigator.getBattery in every frame, before page scripts run.
+      try {
+        ses.registerPreloadScript({ type: 'frame', id: 'biclutch-privacy', filePath: path.join(__dirname, 'privacy-preload.js') });
+      } catch (err) {
+        console.warn('[privacy] preload not registered:', err.message);
+      }
+
+      // Checks (navigator.permissions.query, and the checks Chromium makes
+      // before using sensors, local fonts, devices and the like). Without a
+      // handler Electron says "granted" to all of them.
+      ses.setPermissionCheckHandler((wc, permission, requestingOrigin) => hardening.permissionCheckDecision(permission, {
+        incognito,
+        saved: savedPermission(originOf(requestingOrigin), permission),
+      }));
+      // No site gets a USB, HID or serial device, and their choosers cancel.
+      ses.setDevicePermissionHandler(() => false);
+      ses.on('select-hid-device', (e, details, callback) => { e.preventDefault(); try { callback(); } catch { /* answered */ } });
+      ses.on('select-usb-device', (e, details, callback) => { e.preventDefault(); try { callback(); } catch { /* answered */ } });
+      ses.on('select-serial-port', (e, ports, wc, callback) => { e.preventDefault(); try { callback(''); } catch { /* answered */ } });
 
       ses.setPermissionRequestHandler((wc, permission, callback, details) => {
-        const autoAllow = new Set(['fullscreen', 'pointerLock', 'clipboard-sanitized-write', 'mediaKeySystem']);
-        if (autoAllow.has(permission)) return callback(true);
-        const promptable = new Set(['media', 'geolocation', 'notifications', 'midi', 'midiSysex']);
-        if (!promptable.has(permission)) return callback(false);
-        if (incognito && permission === 'notifications') return callback(false);
-
-        let origin = '';
-        try { origin = new URL(details.requestingUrl || wc.getURL()).origin; } catch { /* ignore */ }
-        const s = ctx.stores.settings.get();
-        const saved = origin && s.sitePermissions[origin] && s.sitePermissions[origin][permission];
-        if (saved === 'allow') return callback(true);
-        if (saved === 'deny') return callback(false);
+        const origin = originOf(details.requestingUrl || wc.getURL());
+        const decision = hardening.permissionRequestDecision(permission, { incognito, saved: savedPermission(origin, permission) });
+        if (decision === 'allow') return callback(true);
+        if (decision === 'deny') return callback(false);
 
         const { dialog } = require('electron');
         const w = ctx.wm && ctx.wm.focused();
@@ -279,6 +329,13 @@ function boot() {
       });
     };
 
+    /** Applies Settings > Privacy to every session and open page (after a change). */
+    ctx.applyPrivacy = () => {
+      const mode = hardening.privacyOf(stores.settings.get()).thirdPartyCookies;
+      for (const ses of sessions) hardening.applyThirdPartyCookies(ses, mode);
+      if (ctx.wm) ctx.wm.applyPrivacy();
+    };
+
     ctx.prepareSession(session.defaultSession, {});
     // Background tabs copy the site's sign-in from the default session (never
     // a private window's) and give the engine the same user agent.
@@ -296,6 +353,17 @@ function boot() {
 
     dl.onChange = (summary) => wm.broadcast('downloads:badge', summary);
 
+    // Opt-in update check (Settings > Privacy): does nothing while off.
+    ctx.updates = new hardening.UpdateChecker({
+      enabled: () => hardening.privacyOf(stores.settings.get()).updateCheck,
+      fetchJson: fetchReleaseJson,
+      store: stores.updates,
+      currentVersion: app.getVersion(),
+      productName: product.name,
+      onAvailable: (st) => wm.broadcast('toast', { text: `${st.text}. See Settings > Privacy.` }),
+    });
+    ctx.fetchReleaseJson = fetchReleaseJson;
+
     registerIpc(ctx);
 
     const initialUrls = extractUrls(argv);
@@ -305,6 +373,7 @@ function boot() {
         .then((code) => { flushAll(ctx); app.exit(code); })
         .catch((err) => { console.error('[smoke] fatal:', err); app.exit(2); });
     } else {
+      ctx.updates.start();
       ctx.agents.applyMode();
       if (stores.settings.get().mode == null) {
         // Not chosen yet: the person picks "Just browse" or "Browse with
@@ -330,11 +399,44 @@ function boot() {
   });
 
   app.on('before-quit', () => {
+    // Quitting from the menu, the shortcut, a log-out or a SIGTERM closes no
+    // window first (or closes them one by one), so the open tabs are saved
+    // once here, while every window is still open. After the last window
+    // was closed by hand there is none left, and its own save stands.
+    if (ctx.wm && !ctx.wm.quitting) {
+      ctx.wm.quitting = true;
+      if (ctx.wm.windows.some((w) => !w.incognito)) ctx.wm.saveSession();
+    }
     flushAll(ctx);
     // Background tabs close and the Obscura engine stops (a process exit
     // hook kills it anyway if Biclutch exits first).
     if (ctx.agents) ctx.agents.shutdownBackground('quit').catch(() => { });
   });
+}
+
+/**
+ * The update check's one request: GET `url` from an in-memory session that
+ * holds no cookies, cache or credentials, with only Accept, a bare
+ * User-Agent (GitHub's API requires one) and a fixed Accept-Language, plus
+ * the Accept-Encoding and Sec-Fetch-* headers Chromium always adds.
+ * Resolves the parsed JSON.
+ */
+async function fetchReleaseJson(url) {
+  const { session } = require('electron');
+  const ses = session.fromPartition('biclutch-update-check', { cache: false });
+  const res = await ses.fetch(url, {
+    method: 'GET',
+    credentials: 'omit',
+    cache: 'no-store',
+    referrerPolicy: 'no-referrer',
+    // A fixed Accept-Language, so not even the person's languages go along.
+    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Biclutch', 'Accept-Language': 'en' },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const text = await res.text();
+  if (text.length > 1024 * 1024) throw new Error('reply too large');
+  return JSON.parse(text);
 }
 
 function saveStats(ctx) {
@@ -353,6 +455,7 @@ function flushAll(ctx) {
     ctx.stores.history.flush();
     ctx.stores.bookmarks.flush();
     ctx.stores.session.flush();
+    ctx.stores.updates.flush();
     ctx.dl.flush();
   } catch { /* shutting down */ }
 }

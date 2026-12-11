@@ -1,6 +1,6 @@
 ---
 name: biclutch
-description: Work in the person's own signed-in browser tabs through Biclutch's tools (list_tabs, snapshot, click, type, read_page, open_tab and the rest). Use when the person asks you to do something on a website in their browser, mentions Biclutch or a tab they handed over, or the task needs a site they are signed in to. Covers how to find tabs, act by snapshot refs, use background tabs for reading, handle approval prompts, and why you never ask for passwords.
+description: Work in the person's own signed-in browser tabs through Biclutch's tools (list_tabs, snapshot, click, type, read_page, open_tab and the rest). Use when the person asks you to do something on a website in their browser, mentions Biclutch or a tab they handed over, or the task needs a site they are signed in to. Covers how to find tabs, act by snapshot refs, fill forms, upload files, answer page dialogs, use background tabs for reading, handle approval prompts, and why you never ask for passwords.
 ---
 
 # Working in Biclutch
@@ -74,6 +74,28 @@ Date and time fields take ISO values, for example `2026-12-24` or `14:30`.
 Calls on the same tab run one at a time, in order, so send them one after
 another rather than all at once.
 
+## Find and fill
+
+- On a long page, `find` with some text gives refs for the visible elements
+  that contain it, frames included. It is quicker than a whole snapshot.
+- `fill_form` fills several fields at once, by ref: text, ISO dates, a
+  dropdown's value or label, and true or false for checkboxes, switches and
+  radio buttons. It never submits: click the form's button afterwards (that
+  click may ask the person). One password, code or card field refuses the
+  whole form, and then nothing is filled.
+
+## By position: click_at, hover and drag
+
+- `click_at` clicks a point in the last `screenshot` of the tab: x and y are
+  pixels in that image. Take a screenshot first, and a new one after the page
+  scrolls or changes. Use it only for things a snapshot cannot name, such as
+  a canvas; prefer `click` with a ref.
+- `hover` moves the mouse over a ref or a screenshot point and leaves it
+  there, to open menus and tooltips. Take a snapshot afterwards to see what
+  appeared.
+- `drag` presses at one place and lets go at another. Each end is a ref or a
+  point in the last screenshot, and both must be on screen together.
+
 ## Reading: read_page and background tabs
 
 - To read rather than act, use `read_page`: the page's text with its title and
@@ -87,12 +109,41 @@ another rather than all at once.
   normal tab behind the person's current one is refused: use `snapshot` or
   `read_page`, or ask them to switch to it. Password, payment and code fields
   and frames from other sites are blacked out.
+- Uploads, dialogs, `click_at`, `hover` and `drag` do not work in background
+  tabs. `bring_to_front` moves a background tab into a visible tab with its
+  sign-in, under a new `tabId`; use that one from then on.
+
+## Show a tab to the person
+
+`bring_to_front` makes a visible tab the active tab in its window, so the
+person can watch, and screenshots work on it. Use it before asking them to
+look at something, or when a background tab needs a visible one. It changes
+what the person sees, so do not call it without a reason.
+
+## Files: upload_file and list_downloads
+
+- `upload_file` gives files from the person's computer to a file input, by
+  ref, with 1 to 10 full paths. Biclutch always asks the person first, even
+  when they turned other prompts off, and shows them each file and the site.
+  Upload only files the person asked you to. Keys, keychains, `.env` files,
+  browser profiles and files over 100 MB are refused. Nothing is submitted.
+- `list_downloads` lists the files downloaded from tabs you could use: name,
+  size, state and where each was saved. Each download asked the person first.
+
+## Page dialogs: handle_dialog
+
+While a page shows an alert, confirm or prompt, the other tools on that tab
+say so and do nothing. Answer it with `handle_dialog`: `accept: true` for OK,
+`accept: false` for Cancel, plus the answer text for a prompt. A prompt that
+asks for a password, code or card number is for the person: ask them to
+answer it, or dismiss it.
 
 ## Risky actions wait for the person
 
-Clicks, Enter presses and form submits that buy, pay, send, post, delete or
-agree to something make Biclutch ask the person in its window first. The call
-waits for their answer.
+Clicks, Enter presses, form submits, drops and dialog answers that buy, pay,
+send, post, delete or agree to something make Biclutch ask the person in its
+window first, and so does ticking an "I agree" box with `fill_form`. Every
+upload asks too. The call waits for their answer.
 
 - `The person said no to "..."`: stop. Do not try another way (another button,
   Enter instead of a click, a different page). Ask them in chat what they want.
@@ -103,7 +154,8 @@ waits for their answer.
 ## Passwords and secrets are for the person
 
 - Never ask the person for a password, one-time code, card number, CVC or any
-  other secret, and never type one. `type` refuses those fields with
+  other secret, and never type one. `type` and `fill_form` refuse those
+  fields with
   `Password and payment fields are for the person. Ask them to fill it in.`
 - When a page needs a sign-in, a code or a payment detail, tell the person what
   is needed and ask them to fill it in themselves in that tab. When they say

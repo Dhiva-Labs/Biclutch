@@ -12,6 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { TOOL_NAMES } = require('./smoke-agents');
 
 const SECRET = 'hunter2-assistant-pw';
 
@@ -571,7 +572,8 @@ module.exports = async function assistantSmoke(ctx, { t, w, settle, waitLoad, sh
       if (res.replies.length !== 2) throw new Error(`replies: ${JSON.stringify(res.replies).slice(0, 400)} stderr: ${res.stderr.slice(-600)}`);
       const [init, list] = res.replies;
       if (!init.result || init.result.serverInfo.name !== 'biclutch') throw new Error('initialize: ' + JSON.stringify(init).slice(0, 300));
-      if (!list.result || list.result.tools.length !== 13) throw new Error('tools/list: ' + JSON.stringify(list).slice(0, 300));
+      const names = list.result && Array.isArray(list.result.tools) ? list.result.tools.map((x) => x.name).join(',') : '';
+      if (names !== TOOL_NAMES.join(',')) throw new Error('tools/list: ' + (names || JSON.stringify(list).slice(0, 300)));
       if (res.rest.trim()) throw new Error('extra stdout: ' + res.rest.slice(0, 200));
       if (res.code !== 0) throw new Error(`exit code ${res.code} ${res.signal || ''} stderr: ${res.stderr.slice(-600)}`);
       // Chromium's own files go in the profile's mcp-stdio folder, not a shared temp folder.

@@ -11,6 +11,7 @@ const driver = require('../src/main/agent/page-driver');
 const TOOL_NAMES = [
   'list_tabs', 'open_tab', 'navigate', 'snapshot', 'click', 'type', 'press_key',
   'select_option', 'scroll', 'read_page', 'wait_for', 'screenshot', 'release_tab',
+  'fill_form', 'upload_file', 'click_at', 'hover', 'drag', 'find', 'handle_dialog', 'list_downloads', 'bring_to_front',
 ];
 const DOC_KEYS = [
   'Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft',
@@ -147,7 +148,7 @@ const textOf = (result) => {
 };
 
 describe('tool definitions', () => {
-  test('the 13 documented tools, in order, with descriptions and handlers', () => {
+  test('the 22 documented tools, in order, with descriptions and handlers', () => {
     const { tools } = setup();
     assert.deepStrictEqual(tools.map((t) => t.name), TOOL_NAMES);
     for (const t of tools) {
@@ -192,7 +193,10 @@ describe('tool definitions', () => {
 
   test('enums match the contract', () => {
     const { byName } = setup();
-    assert.deepStrictEqual(byName.press_key.inputSchema.properties.key.enum, DOC_KEYS);
+    // press_key takes combinations too, so its key is free text checked by the tool.
+    assert.equal(byName.press_key.inputSchema.properties.key.type, 'string');
+    assert.equal(byName.press_key.inputSchema.properties.key.maxLength, 40);
+    for (const name of DOC_KEYS) assert.ok(byName.press_key.description.includes(name), name);
     assert.deepStrictEqual(driver.KEY_NAMES, DOC_KEYS);
     assert.deepStrictEqual(byName.navigate.inputSchema.properties.action.enum, ['back', 'forward', 'reload']);
     assert.deepStrictEqual(byName.scroll.inputSchema.properties.direction.enum, ['up', 'down']);
@@ -203,7 +207,7 @@ describe('tool definitions', () => {
     const { tools } = setup();
     const readOnly = tools.filter((t) => t.annotations.readOnlyHint === true).map((t) => t.name);
     const openWorld = tools.filter((t) => t.annotations.openWorldHint === true).map((t) => t.name);
-    assert.deepStrictEqual(readOnly, ['list_tabs', 'snapshot', 'read_page', 'wait_for', 'screenshot']);
+    assert.deepStrictEqual(readOnly, ['list_tabs', 'snapshot', 'read_page', 'wait_for', 'screenshot', 'find', 'list_downloads']);
     assert.deepStrictEqual(openWorld, ['open_tab', 'navigate']);
   });
 
@@ -291,8 +295,9 @@ describe('argument validation', () => {
     ['snapshot', { tabId: 0 }, '"tabId" must be at least 1.'],
     ['snapshot', { tabId: null }, 'Missing required argument "tabId".'],
     ['click', { tabId: 7 }, 'Missing required argument "ref".'],
-    ['click', { tabId: 7, ref: 'button' }, '"ref" must be an element ref like "e12" from the latest snapshot.'],
-    ['click', { tabId: 7, ref: '[e12]' }, '"ref" must be an element ref like "e12" from the latest snapshot.'],
+    ['click', { tabId: 7, ref: 'button' }, '"ref" must be an element ref like "e12" (or "f2:e5" inside a frame) from the latest snapshot.'],
+    ['click', { tabId: 7, ref: '[e12]' }, '"ref" must be an element ref like "e12" (or "f2:e5" inside a frame) from the latest snapshot.'],
+    ['click', { tabId: 7, ref: 'f:e12' }, '"ref" must be an element ref like "e12" (or "f2:e5" inside a frame) from the latest snapshot.'],
     ['click', { tabId: 7, ref: 12 }, '"ref" must be a string.'],
     ['click', { tabId: 7, ref: 'e1', selector: '#go' }, 'Unknown argument "selector". This tool takes: tabId, ref.'],
     ['type', { tabId: 7, ref: 'e1' }, 'Missing required argument "text".'],
@@ -300,7 +305,10 @@ describe('argument validation', () => {
     ['type', { tabId: 7, ref: 'e1', text: 'x', submit: 'yes' }, '"submit" must be true or false.'],
     ['type', { tabId: 7, ref: 'e1', text: 'x', clear: 0 }, '"clear" must be true or false.'],
     ['type', { tabId: 7, ref: 'e1', text: 'x'.repeat(10001) }, '"text" is too long (at most 10000 characters).'],
-    ['press_key', { tabId: 7, key: 'F5' }, `"key" must be one of: ${DOC_KEYS.join(', ')}.`],
+    ['press_key', { tabId: 7, key: 'F5' }, 'F5 is a browser shortcut (reloads the page), which agents cannot press. Use navigate {action: "reload"} instead.'],
+    ['press_key', { tabId: 7, key: 'Control+T' }, 'Control+T is a browser shortcut (opens a new tab), which agents cannot press. Use open_tab instead.'],
+    ['press_key', { tabId: 7, key: 'Hyper+Q' }, 'Unknown key "Hyper+Q". Give a key name (Enter, Tab, Escape, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, PageUp, PageDown, Home, End, Space, or F1 to F12), or a combination such as "Control+A", "Shift+Tab" or "Meta+Enter".'],
+    ['press_key', { tabId: 7, key: 'a' }, 'A would type text. Use type to enter text; press_key takes letters, digits and symbols only with Control, Meta or Alt.'],
     ['press_key', { tabId: 7, key: 13 }, '"key" must be a string.'],
     ['select_option', { tabId: 7, ref: 'e5' }, 'Missing required argument "value".'],
     ['select_option', { tabId: 7, ref: 'e5', value: 3 }, '"value" must be a string.'],
@@ -1389,7 +1397,8 @@ describe('page-driver with a fake webContents', () => {
       { type: 'keyDown', keyCode: 'Up' }, { type: 'keyUp', keyCode: 'Up' },
       { type: 'keyDown', keyCode: 'Space' }, { type: 'char', keyCode: ' ' }, { type: 'keyUp', keyCode: 'Space' },
     ]);
-    await assert.rejects(driver.pressKey(wc, 'F5'), { message: `Unknown key "F5". Allowed keys: ${DOC_KEYS.join(', ')}.` });
+    await assert.rejects(driver.pressKey(wc, 'F5'), { message: /F5 is a browser shortcut \(reloads the page\)/ });
+    await assert.rejects(driver.pressKey(wc, 'Hyper+Q'), { message: /^Unknown key "Hyper\+Q"\. Give a key name \(Enter, Tab/ });
   });
 
   function selectPage(attrs = {}) {

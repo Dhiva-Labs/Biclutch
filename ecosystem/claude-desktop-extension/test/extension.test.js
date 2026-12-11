@@ -229,7 +229,9 @@ after(async () => {
 /**
  * A home of its own, and a writer for Biclutch's settings.json where a normal
  * install keeps it on this platform (found by the bundled locate.js, as the
- * bridge finds it).
+ * bridge finds it). Like a Biclutch whose MCP server is listening, it also
+ * writes agent-server.json next to it, naming a live process (this one) and
+ * the settings' port, unless `listening` is false.
  */
 function fakeHome(name) {
   const home = path.join(work, name);
@@ -239,11 +241,18 @@ function fakeHome(name) {
     APPDATA: path.join(home, 'AppData', 'Roaming'),
     XDG_CONFIG_HOME: path.join(home, '.config'),
   };
-  const writeSettings = (bundleDir, settings) => {
+  const writeSettings = (bundleDir, settings, { listening = true } = {}) => {
     const { defaultSettingsPath } = require(path.join(bundleDir, 'server', 'lib', 'locate.js'));
     const file = defaultSettingsPath({ env, homedir: home });
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(settings, null, 1), { mode: 0o600 });
+    const server = path.join(path.dirname(file), 'agent-server.json');
+    if (listening) {
+      const port = settings.agents && settings.agents.port;
+      fs.writeFileSync(server, JSON.stringify({ pid: process.pid, port, startedAt: Date.now() }), { mode: 0o600 });
+    } else {
+      fs.rmSync(server, { force: true });
+    }
     return file;
   };
   fs.mkdirSync(home, { recursive: true });
@@ -322,6 +331,21 @@ test('with Biclutch in Just browse mode, the server says how to turn agents on',
   const [reply] = replies(run.stdout);
   assert.strictEqual(reply.id, 1);
   assert.strictEqual(reply.error.message, NOT_RUNNING);
+});
+
+test('with settings left behind but no agent server listening, the token is never sent', async () => {
+  const bundleDir = path.join(work, 'not-listening');
+  build({ outDir: bundleDir });
+  const home = fakeHome('home-not-listening');
+  home.writeSettings(bundleDir, { mode: 'agents', agents: { port: standIn.port, token: standIn.token } }, { listening: false });
+  const { NOT_RUNNING } = require(path.join(bundleDir, 'server', 'lib', 'stdio-bridge.js'));
+  const callsBefore = standIn.calls.length;
+  // A tool call that reached the stand-in would show in its calls.
+  const run = await runServer(bundleDir, home, [SESSION[0], SESSION[3]]);
+  assert.strictEqual(run.code, 0);
+  assert.deepStrictEqual(replies(run.stdout).map((r) => [r.id, r.error && r.error.message]), [[1, NOT_RUNNING], [3, NOT_RUNNING]]);
+  assert.match(run.stderr, /No agent-server\.json next to the settings file/);
+  assert.strictEqual(standIn.calls.length, callsBefore);
 });
 
 test('the bundled bin reports the package version', async () => {

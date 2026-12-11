@@ -8,7 +8,8 @@ seeing your passwords or cookies, and you can take a tab back at any moment.
 It holds one plugin, `biclutch`, which gives Claude Code:
 
 - **Biclutch's browser tools** through a local MCP server: list the tabs you
-  handed over, read pages, click, type, fill forms, scroll, open tabs in the
+  handed over, read pages, click, type, fill forms, upload files (Biclutch
+  always asks you first), answer page dialogs, scroll, open tabs in the
   background, and give tabs back.
 - **A skill** that teaches Claude how to use them well: find tabs with
   `list_tabs` first, act on snapshot refs, use background tabs for reading,

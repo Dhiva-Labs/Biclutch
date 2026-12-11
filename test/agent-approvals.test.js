@@ -595,7 +595,11 @@ describe('activity log', () => {
         ['access', 'You handed this tab to your agent'],
       ]);
       for (const e of log) {
-        assert.deepStrictEqual(Object.keys(e).sort(), ['at', 'kind', 'tabId', 'text']);
+        // Lines about a question say what it was about (ask); the tab was taken back, so none can be taken over.
+        const asked = /Place order/.test(e.text);
+        assert.deepStrictEqual(Object.keys(e).sort(), asked ? ['ask', 'at', 'canTakeOver', 'kind', 'tabId', 'text'] : ['at', 'canTakeOver', 'kind', 'tabId', 'text']);
+        if (asked) assert.equal(e.ask, 'risky');
+        assert.equal(e.canTakeOver, false);
         assert.equal(e.tabId, tab.id);
         assert.ok(Number.isFinite(e.at));
       }
@@ -921,6 +925,7 @@ test('a bridge that cannot ask the person never takes the risky action', async (
     requireTab: () => ({ tab, win: {}, signal: ac.signal }),
     activity() { },
     openedFrom: () => [],
+    blockedHosts: () => [],
   };
   let clicked = false;
   const driver = {

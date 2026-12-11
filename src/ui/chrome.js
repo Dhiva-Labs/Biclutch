@@ -20,6 +20,11 @@ const agentText = $('agentbar-text');
 const allowBtn = $('agentbar-allow');
 const denyBtn = $('agentbar-deny');
 const takeBackBtn = $('agentbar-takeback');
+const takeOverBtn = $('agentbar-takeover');
+const askDetails = $('ask-details');
+const askDetailsText = $('ask-details-text');
+const bgMenu = $('bg-menu');
+const bgMenuList = $('bm-list');
 const assistantBtn = $('btn-assistant');
 const modeSwitch = $('mode-switch');
 const modeBtns = [$('mode-browse'), $('mode-agents')];
@@ -75,6 +80,8 @@ function syncOverlay() {
   if (!sugEl.hidden) h = Math.max(h, sugEl.offsetHeight + 12);
   if (!findbar.hidden) h = Math.max(h, findbar.offsetHeight + 12);
   if (!shieldPanel.hidden) h = Math.max(h, shieldPanel.offsetHeight + 14);
+  if (!askDetails.hidden) h = Math.max(h, askDetails.offsetHeight + 14);
+  if (!bgMenu.hidden) h = Math.max(h, bgMenu.offsetHeight + 14);
   if (!toastEl.hidden) h = Math.max(h, toastEl.offsetHeight + 16);
   biclutch.send('chrome:overlay', h);
 }
@@ -383,26 +390,76 @@ function renderActive(info) {
 }
 
 /* ---------- agent hand-off ---------- */
+/**
+ * Tab `id`'s entry in agent:state.tabs, or null. Besides the tabs the agent
+ * can use, it may be a tab the agent gave back that has a question waiting
+ * (access null): see heldTab.
+ */
 function agentTab(id) {
   const tabs = agentState.tabs;
   return id != null && Object.prototype.hasOwnProperty.call(tabs, id) ? tabs[id] : null;
 }
 
-/** The approval question waiting on tab `id`: { id, tabId, text } or null. */
+/** Tab `id`'s entry when the agent can use it (handed over or its own), else null. */
+function heldTab(id) {
+  const a = agentTab(id);
+  return a && (a.access === 'shared' || a.access === 'agent') ? a : null;
+}
+
+// What a question is about: a risky click or key, or an upload, a download
+// or an action in a frame from another site, whose full text shows under the bar.
+const ASK_KINDS = new Set(['risky', 'upload', 'download', 'frame']);
+
+function askKind(value) {
+  return ASK_KINDS.has(value) ? value : 'risky';
+}
+
+// Where an upload goes or a download comes from: an origin, nothing else.
+const ASK_SITE_RE = /^[a-z][a-z0-9+.-]*:\/\/[^\s"'/\\?#]+$/i;
+
+function askSite(value) {
+  return typeof value === 'string' && value.length <= 300 && ASK_SITE_RE.test(value) ? value : '';
+}
+
+/** The approval question waiting on tab `id`: { id, tabId, text, kind, site } or null. */
 function askOf(id) {
   const a = agentTab(id);
   const p = a && a.pending;
-  if (p && typeof p === 'object' && typeof p.id === 'string' && p.id) return { id: p.id, tabId: id, text: String(p.text || '') };
+  if (p && typeof p === 'object' && typeof p.id === 'string' && p.id) {
+    return {
+      id: p.id, tabId: id, text: String(p.text || ''), kind: askKind(p.kind), site: askSite(p.site), released: askReleased(p), opened: askOpened(p), kept: askKept(p),
+    };
+  }
   const top = agentState.pending;
   if (a && top && Number(top.tabId) === Number(id) && typeof top.id === 'string' && top.id) {
-    return { id: top.id, tabId: id, text: String(top.text || '') };
+    return {
+      id: top.id, tabId: id, text: String(top.text || ''), kind: askKind(top.kind), site: askSite(top.site), released: askReleased(top), opened: askOpened(top), kept: askKept(top),
+    };
   }
   return null;
 }
 
 /**
+ * A question about a download that started after the agent gave the tab
+ * back: the agent no longer holds the tab, so it is not said to be the agent's wish.
+ */
+function askReleased(p) {
+  return p.released === true && askKind(p.kind) === 'download';
+}
+
+/** Such a download in a tab a page the agent was using opened (the agent never held it). */
+function askOpened(p) {
+  return askReleased(p) && p.opened === true;
+}
+
+/** Such a download that started while the agent held the tab, asked about before it let go. */
+function askKept(p) {
+  return askReleased(p) && p.kept === true;
+}
+
+/**
  * agent:state.background, checked: [{ tabId, url, title, busy, last, pending }],
- * pending being { id, tabId, text, background: true, host } or null.
+ * pending being { id, tabId, text, kind, site, background: true, host } or null.
  */
 function cleanBackground(list) {
   if (!Array.isArray(list)) return [];
@@ -418,7 +475,9 @@ function cleanBackground(list) {
       busy: b.busy === true,
       last: typeof b.last === 'string' ? b.last : '',
       pending: p && typeof p === 'object' && typeof p.id === 'string' && p.id
-        ? { id: p.id, tabId: b.tabId, text: String(p.text || ''), background: true, host: hostOf(url) }
+        ? {
+          id: p.id, tabId: b.tabId, text: String(p.text || ''), kind: askKind(p.kind), site: askSite(p.site), background: true, host: hostOf(url),
+        }
         : null,
     });
   }
@@ -435,9 +494,74 @@ function backgroundAsks() {
   return backgroundTabs().filter((b) => b.pending).map((b) => b.pending);
 }
 
+function askWho(ask) {
+  return ask.background ? `Your agent (background: ${ask.host || 'a page'})` : 'Your agent';
+}
+
+/**
+ * A download that started after the agent gave the tab back: what happened,
+ * the site first. The agent no longer holds the tab, so it is not "Your agent wants to".
+ */
+function releasedText(ask) {
+  if (ask.kept) return `Your agent let go of this tab, but a download from ${ask.site || 'this page'} is still waiting`;
+  if (ask.opened) return `A download from ${ask.site || 'this page'} started in a tab opened by a page your agent was using`;
+  return `A download from ${ask.site || 'this page'} started just after your agent let go of this tab`;
+}
+
+/**
+ * "upload to <site>" / "download from <site>" for a question that names its
+ * site, else ''. The bar and the head of the full text lead with it, so the
+ * site is always in sight: the end of a long text is cut off in the one-line
+ * bar and scrolled out of view in the full text.
+ */
+function askLead(ask) {
+  if (!ask.site) return '';
+  if (ask.kind === 'upload') return `upload to ${ask.site}`;
+  if (ask.kind === 'download') return `download from ${ask.site}`;
+  return '';
+}
+
 function askText(ask) {
-  return ask.background ? `Your agent (background: ${ask.host || 'a page'}) wants to ${ask.text}`
-    : `Your agent wants to ${ask.text}`;
+  const lead = askLead(ask);
+  if (ask.released) return `${releasedText(ask)}. Save it? Details below`;
+  if (lead) return `${askWho(ask)} wants to ${lead}: ${ask.kind === 'upload' ? 'the files are' : 'details'} listed below`;
+  // One line in the bar; the full text shows under it.
+  const text = ask.text.replace(/\s+/g, ' ').trim();
+  return `${askWho(ask)} wants to ${text}`;
+}
+
+/** Uploads, downloads and frames show their whole text; a long risky one does too. */
+function askNeedsDetails(ask) {
+  return !!ask && (ask.kind !== 'risky' || ask.text.includes('\n') || ask.text.length > 110);
+}
+
+function renderAskDetails(ask) {
+  const show = askNeedsDetails(ask);
+  let changed = false;
+  if (show) {
+    // The site stays in the head, outside the part that scrolls.
+    const lead = askLead(ask);
+    const head = ask.released ? `${releasedText(ask)}:` : `${askWho(ask)} wants to${lead ? ` ${lead}` : ''}:`;
+    askDetails.setAttribute('aria-label', ask.released ? 'A download waiting for your answer' : 'What your agent wants to do');
+    const headEl = $('ask-details-head');
+    if (headEl.textContent !== head) {
+      headEl.textContent = head;
+      changed = true;
+    }
+    if (askDetailsText.textContent !== ask.text) {
+      askDetailsText.textContent = ask.text;
+      changed = true;
+    }
+  }
+  if (askDetails.hidden === !show) {
+    // Another question's text can be taller or shorter.
+    if (changed) syncOverlay();
+    return;
+  }
+  askDetails.hidden = !show;
+  // The two would cover each other.
+  if (show) closeBgMenu();
+  syncOverlay();
 }
 
 function renderBackgroundChip() {
@@ -445,12 +569,108 @@ function renderBackgroundChip() {
   agentBgBtn.hidden = !list.length;
   agentBgBtn.classList.toggle('busy', list.some((b) => b.busy));
   agentBgBtn.classList.toggle('ask', list.some((b) => b.pending));
-  if (!list.length) return;
+  if (!list.length) {
+    closeBgMenu();
+    return;
+  }
   // "N in background"; narrow windows hide the words and show only the count.
   agentBgCount.textContent = String(list.length);
   agentBgBtn.setAttribute('aria-label', `${list.length} in background`);
   const lines = list.map((b) => (hostOf(b.url) || 'a page') + (b.pending ? ' (waiting for your answer)' : ''));
-  agentBgBtn.title = `Your agent is working in the background on:\n${lines.join('\n')}\nClick to see or stop them in Agent activity`;
+  agentBgBtn.title = `Your agent is working in the background on:\n${lines.join('\n')}\nClick to take over or stop one`;
+  if (!bgMenu.hidden) renderBgMenu();
+}
+
+/* ---------- background tabs menu: Take over and Stop for each ---------- */
+// Rows are kept per tab and only their text changes, so an update never
+// moves keyboard focus off a button.
+const bgMenuRows = new Map(); // tabId -> { row, title, sub, takeOver, stop }
+
+function bgMenuRow(tabId) {
+  const row = document.createElement('div');
+  row.className = 'bm-row';
+  row.setAttribute('role', 'menuitem');
+  const dot = document.createElement('span');
+  dot.className = 'bm-dot';
+  const text = document.createElement('div');
+  text.className = 'bm-text';
+  const title = document.createElement('div');
+  title.className = 'bm-title';
+  const sub = document.createElement('div');
+  sub.className = 'bm-sub';
+  text.append(title, sub);
+  const takeOver = document.createElement('button');
+  takeOver.type = 'button';
+  takeOver.className = 'bm-takeover';
+  takeOver.textContent = 'Take over';
+  takeOver.addEventListener('click', () => {
+    takeOver.disabled = true;
+    closeBgMenu();
+    biclutch.send('agent:take-over', tabId);
+  });
+  const stop = document.createElement('button');
+  stop.type = 'button';
+  stop.className = 'bm-stop';
+  stop.textContent = 'Stop';
+  stop.addEventListener('click', () => {
+    stop.disabled = true;
+    biclutch.send('agent:background-stop', tabId);
+  });
+  row.append(dot, text, takeOver, stop);
+  const entry = { row, title, sub, takeOver, stop };
+  bgMenuRows.set(tabId, entry);
+  return entry;
+}
+
+function renderBgMenu() {
+  const list = backgroundTabs();
+  const seen = new Set();
+  let prev = null;
+  for (const b of list) {
+    seen.add(b.tabId);
+    const e = bgMenuRows.get(b.tabId) || bgMenuRow(b.tabId);
+    const host = hostOf(b.url);
+    e.title.textContent = b.title || host || 'Untitled';
+    e.sub.textContent = b.pending ? 'Waiting for your answer' : (b.last ? b.last : host || b.url);
+    e.row.title = [b.title, b.url].filter(Boolean).join('\n');
+    e.row.classList.toggle('busy', b.busy);
+    e.row.classList.toggle('ask', !!b.pending);
+    e.takeOver.title = `Open ${host || 'this page'} in a tab of your own, signed in as the agent was, and close the background tab`;
+    e.stop.title = `Close this background tab${host ? ` (${host})` : ''} and end the agent's access to it`;
+    const want = prev ? prev.nextSibling : bgMenuList.firstChild;
+    if (want !== e.row) bgMenuList.insertBefore(e.row, want);
+    prev = e.row;
+  }
+  for (const [id, e] of bgMenuRows) {
+    if (!seen.has(id)) { e.row.remove(); bgMenuRows.delete(id); }
+  }
+  syncOverlay();
+}
+
+function openBgMenu() {
+  if (!backgroundTabs().length) return;
+  closeShieldPanel();
+  closeSuggestions();
+  renderBgMenu();
+  // A Take over or Stop that did not go through can be tried again.
+  for (const e of bgMenuRows.values()) {
+    e.takeOver.disabled = false;
+    e.stop.disabled = false;
+  }
+  const r = agentBgBtn.getBoundingClientRect();
+  bgMenu.style.left = `${Math.max(8, Math.round(Math.min(r.right, window.innerWidth - 8) - 340))}px`;
+  bgMenu.hidden = false;
+  agentBgBtn.classList.add('open');
+  agentBgBtn.setAttribute('aria-expanded', 'true');
+  syncOverlay();
+}
+
+function closeBgMenu() {
+  if (bgMenu.hidden) return;
+  bgMenu.hidden = true;
+  agentBgBtn.classList.remove('open');
+  agentBgBtn.setAttribute('aria-expanded', 'false');
+  syncOverlay();
 }
 
 /** Shows biclutch://activity: the window's tab already showing it, or a new one. */
@@ -462,7 +682,7 @@ function openActivity() {
 
 function renderAgentBadges() {
   for (const [id, { el }] of tabEls) {
-    const a = agentTab(id);
+    const a = heldTab(id);
     const ask = askOf(id);
     el.classList.toggle('agent', !!a);
     el.classList.toggle('agent-busy', !!(a && a.busy));
@@ -470,7 +690,9 @@ function renderAgentBadges() {
     // A question on a tab the person is not looking at: tell them where.
     if (ask && !seenAsks.has(ask.id)) {
       seenAsks.add(ask.id);
-      if (id !== activeId) showToast('Your agent is waiting for your answer in another tab');
+      if (id !== activeId) {
+        showToast(ask.released ? 'A download is waiting for your answer in another tab' : 'Your agent is waiting for your answer in another tab');
+      }
     }
   }
 }
@@ -483,7 +705,10 @@ function answerAsk(allow) {
 }
 
 function renderAgent() {
-  const cur = agentTab(activeId);
+  // cur: the agent can use the active tab. entry: it is in agent:state, which
+  // may also be for a question about a tab the agent gave back.
+  const entry = agentTab(activeId);
+  const cur = heldTab(activeId);
   const agentsOn = agentState.mode === 'agents';
   // While the agent connection is down no outside agent can connect and no
   // tab can be handed over, from here or from the panel (bridge.share refuses).
@@ -503,11 +728,13 @@ function renderAgent() {
   // The active tab's question first, then the background tabs' ones in turn.
   // The bar shows for a background tab's question even when the active tab
   // was never handed over (the main process makes room for it the same way).
-  const ask = (cur ? askOf(activeId) : null) || backgroundAsks()[0] || null;
-  agentBar.hidden = !cur && !ask;
+  const ask = (entry ? askOf(activeId) : null) || backgroundAsks()[0] || null;
+  // Shown whenever the active tab is in agent:state, as windows.js makes room.
+  agentBar.hidden = !entry && !ask;
   agentBar.classList.toggle('busy', !!(cur && cur.busy));
   agentBar.classList.toggle('warn', down);
-  renderAsk(ask);
+  renderAsk(ask, cur);
+  renderAskDetails(ask);
   const detail = down ? downText : cur && cur.last;
   const text = ask ? askText(ask)
     : detail ? `Your agent can use this tab · ${detail}` : 'Your agent can use this tab';
@@ -518,20 +745,30 @@ function renderAgent() {
   renderModeSwitch();
 }
 
-/** Allow and Deny in place of Take back while the agent waits for an answer. */
-function renderAsk(ask) {
+/**
+ * Allow and Deny in place of Take back (or Take over) while the agent waits
+ * for an answer. A tab the agent opened itself offers Take over: it stays
+ * open as the person's tab; a tab the person handed over offers Take back.
+ */
+function renderAsk(ask, cur) {
   agentBar.classList.toggle('ask', !!ask);
   allowBtn.hidden = !ask;
   denyBtn.hidden = !ask;
-  takeBackBtn.hidden = !!ask;
+  const own = !!cur && cur.access === 'agent';
+  takeOverBtn.hidden = !!ask || !own;
+  takeBackBtn.hidden = !!ask || own;
   if (!ask) {
     shownAsk = null;
     clearTimeout(allowTimer);
     return;
   }
-  if (shownAsk && shownAsk.id === ask.id) return;
+  // The same question may turn into one about a tab the agent let go of:
+  // its wording changes, so it is shown (and Allow armed) afresh.
+  if (shownAsk && shownAsk.id === ask.id && shownAsk.released === ask.released && shownAsk.opened === ask.opened && shownAsk.kept === ask.kept) return;
   shownAsk = ask;
   seenAsks.add(ask.id);
+  allowBtn.title = ask.released ? 'Save this download' : 'Let your agent do this';
+  denyBtn.title = ask.released ? 'Don\'t save it (Esc)' : 'Don\'t let your agent do this (Esc)';
   denyBtn.disabled = false;
   allowBtn.disabled = true;
   clearTimeout(allowTimer);
@@ -584,7 +821,20 @@ modeSwitch.addEventListener('keydown', (e) => {
 });
 
 agentBtn.addEventListener('click', () => biclutch.send('agent:toggle-share'));
-agentBgBtn.addEventListener('click', openActivity);
+agentBgBtn.addEventListener('click', () => {
+  if (bgMenu.hidden) openBgMenu();
+  else closeBgMenu();
+});
+$('bm-activity').addEventListener('click', () => {
+  closeBgMenu();
+  openActivity();
+});
+document.addEventListener('mousedown', (e) => {
+  if (!bgMenu.hidden && !bgMenu.contains(e.target) && !agentBgBtn.contains(e.target)) closeBgMenu();
+});
+takeOverBtn.addEventListener('click', () => {
+  if (activeId != null) biclutch.send('agent:take-over', activeId);
+});
 assistantBtn.addEventListener('click', () => biclutch.send('panel:toggle'));
 takeBackBtn.addEventListener('click', () => {
   if (activeId != null) biclutch.send('agent:take-back', activeId);
@@ -748,6 +998,7 @@ $('find-close').addEventListener('click', closeFind);
 async function openShieldPanel() {
   const info = await biclutch.invoke('shield:info');
   closeSuggestions();
+  closeBgMenu();
   $('sp-host').textContent = info.host || 'Biclutch page';
   $('sp-count').textContent = String(info.count || 0);
   const toggle = $('sp-toggle');
@@ -846,7 +1097,7 @@ biclutch.on('chrome:settings', (s) => { if (s && s.tabWheel) tabWheel = s.tabWhe
 biclutch.on('tabs:update', renderTabs);
 biclutch.on('active:update', renderActive);
 biclutch.on('chrome:focus-omni', () => { omniEditing = true; omni.focus(); omni.select(); });
-biclutch.on('chrome:blur-omni', () => { omniEditing = false; closeSuggestions(); closeShieldPanel(); renderOmniDisplay(); });
+biclutch.on('chrome:blur-omni', () => { omniEditing = false; closeSuggestions(); closeShieldPanel(); closeBgMenu(); renderOmniDisplay(); });
 biclutch.on('chrome:find-open', openFind);
 biclutch.on('find:result', ({ matches, active }) => {
   $('find-count').textContent = matches ? `${active}/${matches}` : '0/0';
@@ -886,6 +1137,7 @@ window.addEventListener('keydown', (e) => {
   const own = e.defaultPrevented || e.target === omni || e.target === findInput;
   // Escape answers no to the agent's question, first when focus is on the bar.
   if (shownAsk && !own && agentBar.contains(document.activeElement)) answerAsk(false);
+  else if (!bgMenu.hidden) closeBgMenu();
   else if (!shieldPanel.hidden) closeShieldPanel();
   else if (findOpen) closeFind();
   else if (shownAsk && !own) answerAsk(false);

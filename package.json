@@ -9,7 +9,7 @@
   "license": "MIT",
   "scripts": {
     "start": "electron . --no-sandbox",
-    "smoke": "electron . --no-sandbox --smoke",
+    "smoke": "node -e \"require('fs').rmSync('.tmp/smoke-profile',{recursive:true,force:true})\" && electron . --no-sandbox --smoke --profile-dir=.tmp/smoke-profile",
     "test": "node --test",
     "build:engine": "node scripts/build-adblock.js",
     "build:icons": "node scripts/gen-icons.js",
@@ -22,6 +22,14 @@
     "artifactName": "${name}-${version}-${arch}.${ext}",
     "directories": {
       "output": "dist"
+    },
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableCookieEncryption": true,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true
     },
     "files": [
       "src/**/*",
@@ -90,6 +98,17 @@
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
       "artifactName": "${name}-${version}-${arch}.${ext}"
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.productivity",
+      "icon": "build/icons/1024x1024.png",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "notarize": false
     }
   },
   "devDependencies": {

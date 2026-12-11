@@ -763,3 +763,134 @@ describe('background mode on the real Obscura engine', () => {
     assert.ok(await until(() => !alive(pid), 5000), 'no orphaned engine');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Take over and the bot-block note, on the real engine
+// ---------------------------------------------------------------------------
+
+const BLOCK_PAGES = {
+  '/forbidden': [403, '<!doctype html><html><head><title>Just a moment...</title></head><body><div id="challenge-form">Verify you are human</div></body></html>'],
+  '/busy': [429, '<!doctype html><html><head><title>Too many requests</title></head><body><p>Slow down.</p></body></html>'],
+  '/challenge': [200, '<!doctype html><html><head><title>Just a moment...</title></head><body><p>Checking your browser before accessing the site.</p></body></html>'],
+  '/captcha': [200, '<!doctype html><html><head><title>Robot check</title></head><body><p>Please complete the security check.</p><div class="g-recaptcha" data-sitekey="x"></div></body></html>'],
+  '/blank': [200, '<!doctype html><html><head><title></title></head><body></body></html>'],
+  // Next to nothing: a lone line, a noscript stub (its script and noscript
+  // text is not page text), a spinner. A short page with a link is a page.
+  '/wait': [200, '<!doctype html><html><head><title></title></head><body><p>Please wait…</p></body></html>'],
+  '/stub': [200, `<!doctype html><html><head><title></title></head><body><script>var x = "${'filler '.repeat(20)}";</script><noscript>Enable JavaScript to continue to this site.</noscript></body></html>`],
+  '/spinner': [200, '<!doctype html><html><head><title>Loading</title></head><body><svg width="20" height="20"><circle r="8" cx="10" cy="10"/></svg><p>Loading…</p></body></html>'],
+  '/short': [200, '<!doctype html><html><head><title>Done</title></head><body><p>Saved.</p><a href="/fine">Back</a></body></html>'],
+  '/fine': [200, '<!doctype html><html><head><title>Shop</title></head><body><h1>Shop</h1><button>Place order</button></body></html>'],
+  // A real page that merely carries an invisible reCAPTCHA badge and talks about humans.
+  '/article': [200, `<!doctype html><html><head><title>News</title></head><body><h1>How sites verify you are human</h1><p>${'A long read about bot checks and the people who build them. '.repeat(60)}</p><iframe src="about:blank#/recaptcha/api2/anchor?size=invisible"></iframe></body></html>`],
+};
+
+function startBlockSite() {
+  const server = http.createServer((req, res) => {
+    const route = req.url.split('?')[0];
+    if (route === '/set') {
+      res.writeHead(302, { Location: '/fine', 'Set-Cookie': ['fresh=1; Path=/', 'wide=2; Path=/; Domain=127.0.0.1'] });
+      res.end();
+      return;
+    }
+    if (route === '/other') {
+      res.writeHead(200, { 'Content-Type': 'text/html', 'Set-Cookie': 'other=1; Path=/' });
+      res.end('<!doctype html><html><head><title>Other</title></head><body><p>Another site</p><a href="/fine">Shop</a></body></html>');
+      return;
+    }
+    const [status, body] = BLOCK_PAGES[route] || BLOCK_PAGES['/fine'];
+    res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(body);
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server)));
+}
+
+describe('take over and bot-block checks on the real Obscura engine', () => {
+  test('HTTP errors, challenge and CAPTCHA pages and (near-)empty pages get the note; ordinary pages do not', { timeout: 120000 }, async (t) => {
+    if (!HAVE_BINARY) {
+      t.skip(`Obscura binary not found at ${BINARY}`);
+      return;
+    }
+    const server = await startBlockSite();
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const obscura = new ObscuraProcess({ binaryPath: BINARY, allowPrivateNetwork: true });
+    const driver = bg.createBackgroundDriver({ obscura, getBlockedHosts: () => [] });
+    try {
+      const tab = await driver.openTab({ url: `${base}/forbidden` });
+      assert.deepStrictEqual(tab.botBlock, { reason: 'status', status: 403, markers: ['cloudflare', 'title', 'text'] });
+      const events = [];
+      tab.on('bot-block', (found) => events.push(found));
+      const cases = [
+        ['/busy', { reason: 'status', status: 429, markers: [] }],
+        ['/challenge', { reason: 'challenge', status: 200, markers: ['title', 'text'] }],
+        ['/captcha', { reason: 'challenge', status: 200, markers: ['text', 'captcha'] }],
+        ['/blank', { reason: 'empty', status: 200, markers: [] }],
+        ['/wait', { reason: 'empty', status: 200, markers: [] }],
+        ['/stub', { reason: 'empty', status: 200, markers: [] }],
+        ['/spinner', { reason: 'empty', status: 200, markers: [] }],
+        ['/short', null],
+        ['/fine', null],
+        ['/article', null],
+      ];
+      for (const [route, want] of cases) {
+        const res = await driver.navigate(tab, { url: `${base}${route}` });
+        assert.deepStrictEqual(res.botBlock, want, route);
+        assert.strictEqual(res.note, want ? bg.BOT_BLOCK_NOTE : undefined, route);
+        assert.deepStrictEqual(tab.botBlock, want, route);
+      }
+      assert.deepStrictEqual(events.map((e) => e.reason), ['status', 'challenge', 'challenge', 'empty', 'empty', 'empty', 'empty']);
+      // Reload and back look again: a stale status never gives a note.
+      assert.strictEqual((await driver.navigate(tab, { action: 'reload' })).botBlock, null);
+      const back = await driver.navigate(tab, { action: 'back' });
+      assert.strictEqual(back.url, `${base}/fine`);
+      assert.strictEqual(back.botBlock, null);
+      const short = await driver.navigate(tab, { action: 'back' });
+      assert.strictEqual(short.url, `${base}/short`);
+      assert.strictEqual(short.botBlock, null);
+      const spinner = await driver.navigate(tab, { action: 'back' });
+      assert.strictEqual(spinner.url, `${base}/spinner`);
+      assert.strictEqual(spinner.botBlock.reason, 'empty');
+      await driver.closeTab(tab);
+    } finally {
+      await driver.shutdown().catch(() => { });
+      server.close();
+    }
+  });
+
+  test('getCookies returns the tab\'s jar, and take-over keeps only that site\'s', { timeout: 120000 }, async (t) => {
+    if (!HAVE_BINARY) {
+      t.skip(`Obscura binary not found at ${BINARY}`);
+      return;
+    }
+    const st = require('../src/main/agent/background/session-transfer');
+    const server = await startBlockSite();
+    const port = server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+    const obscura = new ObscuraProcess({ binaryPath: BINARY, allowPrivateNetwork: true });
+    const driver = bg.createBackgroundDriver({ obscura, getBlockedHosts: () => [] });
+    try {
+      const tab = await driver.openTab({
+        url: `${base}/fine`,
+        collected: { cookies: [{ name: 'sid', value: 'abc', url: `${base}/`, path: '/', httpOnly: true, sameSite: 'Lax' }] },
+      });
+      // The page picks up a cookie from another site (another host on the same port) and two of its own.
+      await driver.navigate(tab, { url: `http://localhost:${port}/other` });
+      await driver.navigate(tab, { url: `${base}/set` });
+      assert.strictEqual(tab.getURL(), `${base}/fine`);
+      const jar = await driver.getCookies(tab);
+      assert.deepStrictEqual(jar.map((c) => `${c.name}@${c.domain}`).sort(), ['fresh@127.0.0.1', 'other@localhost', 'sid@127.0.0.1', 'wide@127.0.0.1']);
+      const back = st.electronCookiesFor(jar, tab.getURL());
+      assert.deepStrictEqual(back.map((c) => c.name).sort(), ['fresh', 'sid', 'wide']);
+      assert.ok(back.every((c) => c.url === 'http://127.0.0.1/' && c.domain === undefined), JSON.stringify(back));
+      // A second tab has its own jar.
+      const other = await driver.openTab({ url: `${base}/fine` });
+      assert.deepStrictEqual(await driver.getCookies(other), []);
+      await driver.closeTab(other);
+      await driver.closeTab(tab);
+      await assert.rejects(driver.getCookies(tab), /closed/);
+    } finally {
+      await driver.shutdown().catch(() => { });
+      server.close();
+    }
+  });
+});

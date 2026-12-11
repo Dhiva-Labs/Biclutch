@@ -2,36 +2,124 @@
 
 // Download manager: tracks Chromium-native downloads and Biclutch's own
 // multi-connection Turbo downloads in one records list.
+//
+// A download that starts in a tab the agent holds waits, paused, for the
+// person: "Your agent wants to download ..." in the tab's agent bar, asked
+// even when "Ask before risky actions" is off. The agent holds a tab from the
+// moment it is handed over or opened for it, before its first page commits
+// (open_tab straight to a file, a target=_blank link to one). Until the person
+// allows it the file is saved under a holding name (<name>.biclutch-pending)
+// and only takes its real name once allowed and complete; a refused one is
+// cancelled and its file deleted. No answer in time counts as no.
+// A download that starts in a tab the agent let go of in the last minute (it
+// gave the tab back, or the tab left the site, before the server answered
+// its click), or in a tab a page it was using opened at an address agents
+// may not use, may still be the agent's: the bridge says so
+// (agents.agentCaused). It waits the same way, asked in that tab's agent bar
+// as one that started after the agent let go (or in a tab such a page
+// opened). Its record says it may be the agent's (maybeAgent) but is not
+// listed as the agent's (byAgent: false): the agent no longer holds the tab,
+// and it may be the person's own. When the tab has closed, or in "Just
+// browse", there is nowhere to ask, and it is not saved. A question already
+// showing when the agent lets go stays (the bridge keeps it). Background
+// tabs live in the Obscura engine, not in a Chromium session, so their
+// downloads never reach this module.
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { app, shell } = require('electron');
 const { TurboDownload } = require('./turbo');
 
 const RECORD_CAP = 200;
+const PENDING_SUFFIX = '.biclutch-pending';
+// States that are not finished: kept by the cap and by "Clear finished".
+const ACTIVE_STATES = new Set(['running', 'progressing', 'paused', 'approval']);
+// How long markPersonDownload covers the next download from a tab.
+const PERSON_MARK_MS = 5000;
+
+// Files that run code when opened. The downloads page warns before opening
+// one; opening goes through 'open-anyway' only after that warning.
+const DANGEROUS_EXTENSIONS = new Set([
+  'exe', 'msi', 'msix', 'msp', 'appx', 'com', 'scr', 'bat', 'cmd', 'ps1', 'psm1', 'vbs', 'vbe', 'js', 'jse',
+  'wsf', 'hta', 'lnk', 'reg', 'jar', 'sh', 'command', 'run', 'appimage', 'deb', 'rpm', 'apk', 'dmg', 'pkg',
+  'desktop',
+]);
 
 function sanitizeFilename(name) {
   const clean = String(name || 'download').replace(/[/\\<>:"|?*\x00-\x1f]/g, '_').slice(0, 150);
   return clean || 'download';
 }
 
+/** A free path in `dir` for `name`: no file, Turbo part file or holding file has it. */
 function dedupePath(dir, name) {
+  const taken = (f) => fs.existsSync(f) || fs.existsSync(f + '.biclutchdl') || fs.existsSync(f + PENDING_SUFFIX);
   let file = path.join(dir, name);
-  if (!fs.existsSync(file) && !fs.existsSync(file + '.biclutchdl')) return file;
+  if (!taken(file)) return file;
   const ext = path.extname(name);
   const base = name.slice(0, name.length - ext.length);
   for (let i = 1; i < 1000; i++) {
     file = path.join(dir, `${base} (${i})${ext}`);
-    if (!fs.existsSync(file) && !fs.existsSync(file + '.biclutchdl')) return file;
+    if (!taken(file)) return file;
   }
   return path.join(dir, `${base}-${Date.now()}${ext}`);
 }
 
+/** True for a file name whose type runs code when opened (exe, sh, AppImage, ...). */
+function isDangerousFile(name) {
+  const ext = path.extname(String(name || '')).slice(1).toLowerCase();
+  return !!ext && DANGEROUS_EXTENSIONS.has(ext);
+}
+
+/** "1.2 MB", or "unknown size" when the server didn't say. */
+function formatSize(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return 'unknown size';
+  const units = ['bytes', 'KB', 'MB', 'GB', 'TB'];
+  let v = n;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return i === 0 ? `${n} bytes` : `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
+}
+
+/** Where a file comes from, for the question: the origin of its URL, else of the tab's page. */
+function sourceOrigin(url, pageUrl) {
+  for (const u of [url, pageUrl]) {
+    try {
+      const origin = new URL(u).origin;
+      if (origin && origin !== 'null') return origin;
+    } catch { /* not a URL */ }
+  }
+  return 'this page';
+}
+
+/** A URL fit for a Zone.Identifier line: no credentials, no line breaks. */
+function zoneUrl(url) {
+  try {
+    const u = new URL(url);
+    if (!/^(https?|ftp):$/.test(u.protocol)) return 'about:internet';
+    u.username = '';
+    u.password = '';
+    return u.href.replace(/[\r\n]/g, '');
+  } catch {
+    return 'about:internet';
+  }
+}
+
 class DownloadManager {
-  constructor(recordsStore, settingsStore) {
+  /**
+   * `ctx` gives the agent bridge (ctx.agents) and the windows (ctx.wm),
+   * looked up when a download starts since both are made later. Tests pass
+   * fakes. `platform` and `execFile` are for tests.
+   */
+  constructor(recordsStore, settingsStore, ctx = {}, { platform = process.platform, execFile = null } = {}) {
     this.records = recordsStore;
     this.settings = settingsStore;
-    this.live = new Map(); // id -> { item } | { turbo }
+    this.ctx = ctx || {};
+    this.platform = platform;
+    this._execFile = execFile;
+    this.live = new Map(); // id -> { item, gate? } | { turbo }
+    this._personUrls = new Map(); // webContents id -> { url, until }: see markPersonDownload
     this.onChange = null;
     this._notifyTimer = null;
     let maxId = 0;
@@ -40,6 +128,12 @@ class DownloadManager {
     // Anything still marked in-flight from a previous run is stale.
     for (const r of this.records.get().items) {
       if (r.state === 'running' || r.state === 'pending') r.state = r.kind === 'turbo' ? 'paused' : 'interrupted';
+      if (r.state === 'approval') {
+        // Biclutch closed before the person answered: the file was never allowed.
+        if (r.hold) { try { fs.unlinkSync(r.hold); } catch { /* gone */ } }
+        r.state = 'cancelled';
+        r.error = 'Biclutch closed before you allowed it';
+      }
     }
   }
 
@@ -60,19 +154,22 @@ class DownloadManager {
 
   summary() {
     const items = this.records.get().items;
-    const active = items.filter((r) => r.state === 'running' || r.state === 'progressing').length;
+    const active = items.filter((r) => r.state === 'running' || r.state === 'progressing' || r.state === 'approval').length;
     return { active };
   }
 
+  /** Newest first. `dangerous` marks files that run code when opened. */
   list() {
-    return [...this.records.get().items].sort((a, b) => b.ts - a.ts);
+    return [...this.records.get().items]
+      .sort((a, b) => b.ts - a.ts)
+      .map((r) => ({ ...r, dangerous: isDangerousFile(r.filename) }));
   }
 
   _addRecord(rec) {
     const items = this.records.get().items;
     items.push(rec);
     if (items.length > RECORD_CAP) {
-      const removable = items.filter((r) => !['running', 'progressing', 'paused'].includes(r.state));
+      const removable = items.filter((r) => !ACTIVE_STATES.has(r.state));
       for (const r of removable.slice(0, items.length - RECORD_CAP)) {
         items.splice(items.indexOf(r), 1);
       }
@@ -85,45 +182,299 @@ class DownloadManager {
     return this.records.get().items.find((r) => String(r.id) === String(id));
   }
 
+  /**
+   * Who caused a download from `wc` (tab id `tabId`): null for the person, or
+   * { win, tab, held } for the agent. held: true while the agent holds the
+   * tab, so the person can be asked in its agent bar; false when the agent
+   * let go of the tab moments ago, or a page it was using opened the tab
+   * (agents.agentCaused); null when it could not be told (an error), which
+   * counts as the agent's.
+   * The agent's grant decides, not accessOf alone: before a tab's first page
+   * commits its URL is '' and accessOf says null, and a navigation that turns
+   * into a download never commits.
+   */
+  _agentTab(wc, tabId) {
+    const { wm, agents } = this.ctx;
+    if (!wc || !wm || !agents) return null;
+    const canCause = typeof agents.agentCaused === 'function';
+    if (typeof agents.accessOf !== 'function' && !canCause) return null;
+    let found = null;
+    try {
+      found = wm.byTabWebContents(wc) || null;
+      const id = found ? found.tab.id : tabId;
+      const held = (found && typeof agents.accessOf === 'function' && !!agents.accessOf(found.tab, found.win))
+        || (id != null && agents.access instanceof Map && agents.access.has(id));
+      if (held) return { win: found ? found.win : null, tab: found ? found.tab : null, held: true };
+      if (id != null && canCause && agents.agentCaused(id) === true) {
+        return { win: found ? found.win : null, tab: found ? found.tab : null, held: false };
+      }
+      return null;
+    } catch {
+      // Fails closed: asked about (and answered no by a bridge that can't ask).
+      return { win: found ? found.win : null, tab: found ? found.tab : null, held: null };
+    }
+  }
+
   attach(ses) {
-    ses.on('will-download', (event, item) => {
-      const id = this._nextId++;
-      const file = dedupePath(this.dir(), sanitizeFilename(item.getFilename()));
-      item.setSavePath(file);
-      const rec = this._addRecord({
-        id,
-        kind: 'native',
-        url: item.getURL(),
-        filename: path.basename(file),
-        path: file,
-        size: item.getTotalBytes(),
-        received: 0,
-        state: 'running',
-        speed: 0,
-        ts: Date.now(),
-      });
-      this.live.set(String(id), { item });
-      let lastBytes = 0;
-      let lastTime = Date.now();
-      item.on('updated', (e, state) => {
-        rec.received = item.getReceivedBytes();
-        rec.size = item.getTotalBytes() || rec.size;
-        const now = Date.now();
-        if (now - lastTime > 500) {
-          rec.speed = Math.round(((rec.received - lastBytes) / (now - lastTime)) * 1000);
-          lastBytes = rec.received; lastTime = now;
-        }
-        rec.state = state === 'interrupted' ? 'interrupted' : (item.isPaused() ? 'paused' : 'running');
-        this._notify();
-      });
-      item.on('done', (e, state) => {
-        rec.received = item.getReceivedBytes();
-        rec.state = state === 'completed' ? 'done' : state; // cancelled | interrupted
-        rec.speed = 0;
-        this.live.delete(String(id));
-        this._notify();
-      });
+    ses.on('will-download', (event, item, wc) => this._start(item, wc));
+  }
+
+  /**
+   * The person asked for this download themselves (a context-menu "Save
+   * Image" calling wc.downloadURL), so it is not asked about even in a tab
+   * an agent can use. Covers only the next download from `wc`, only when it
+   * is of exactly `url`, and only within PERSON_MARK_MS: any other download
+   * from that tab uses the mark up and is judged as usual, so an agent's
+   * download cannot ride on it.
+   */
+  markPersonDownload(wc, url) {
+    try { this._personUrls.set(wc.id, { url: String(url), until: Date.now() + PERSON_MARK_MS }); } catch { /* gone */ }
+  }
+
+  _isPersonDownload(wc, item) {
+    let id;
+    try { id = wc && wc.id; } catch { return false; }
+    const mark = id != null && this._personUrls.get(id);
+    if (!mark) return false;
+    this._personUrls.delete(id);
+    if (!mark.url || !(mark.until >= Date.now())) return false;
+    // The URL asked for: the first of its chain (getURL gives the last, after redirects).
+    let urls = [];
+    try {
+      const chain = typeof item.getURLChain === 'function' ? item.getURLChain() : null;
+      urls = [Array.isArray(chain) && chain.length ? chain[0] : '', item.getURL()];
+    } catch { return false; }
+    return urls.includes(mark.url);
+  }
+
+  _start(item, wc) {
+    const id = this._nextId++;
+    const name = sanitizeFilename(item.getFilename());
+    const file = dedupePath(this.dir(), name);
+    let tabId = null;
+    // A closed tab's id still names it, for agents.agentCaused.
+    try { if (wc && Number.isInteger(wc.id)) tabId = wc.id; } catch { /* gone */ }
+    const agentTab = this._isPersonDownload(wc, item) ? null : this._agentTab(wc, tabId);
+    const hold = agentTab ? file + PENDING_SUFFIX : null;
+    item.setSavePath(hold || file);
+    // Paused before any data is read; it stays paused until the person allows it.
+    if (agentTab) { try { item.pause(); } catch { /* finished already */ } }
+    const rec = this._addRecord({
+      id,
+      kind: 'native',
+      url: item.getURL(),
+      filename: path.basename(file),
+      path: file,
+      size: item.getTotalBytes(),
+      received: 0,
+      state: agentTab ? 'approval' : 'running',
+      speed: 0,
+      ts: Date.now(),
+      tabId,
+      // The agent's (list_downloads shows it to the agent) only while the
+      // agent holds the tab, or when that can't be told.
+      byAgent: !!agentTab && agentTab.held !== false,
+      // Started in the minute after the agent let go of the tab, or in a tab
+      // a page it was using opened: perhaps its click, perhaps the person's
+      // own. Asked about, but never listed to the agent.
+      ...(agentTab && agentTab.held === false ? { maybeAgent: true } : {}),
+      ...(hold ? { hold } : {}),
     });
+    // gate: the person's answer for an agent's download. `asking` takes the
+    // question out of the agent bar once there is nothing left to answer;
+    // `finished` is how the download ended (interrupted, cancelled) before
+    // the answer.
+    const gate = agentTab
+      ? { decided: false, allowed: false, completed: false, cancelled: false, finished: '', asking: new AbortController() }
+      : null;
+    this.live.set(String(id), { item, gate });
+    let lastBytes = 0;
+    let lastTime = Date.now();
+    item.on('updated', (e, state) => {
+      rec.received = item.getReceivedBytes();
+      rec.size = item.getTotalBytes() || rec.size;
+      const now = Date.now();
+      if (now - lastTime > 500) {
+        rec.speed = Math.round(((rec.received - lastBytes) / (now - lastTime)) * 1000);
+        lastBytes = rec.received; lastTime = now;
+      }
+      if (gate && !gate.decided) rec.state = 'approval';
+      else rec.state = state === 'interrupted' ? 'interrupted' : (item.isPaused() ? 'paused' : 'running');
+      this._notify();
+    });
+    item.on('done', (e, state) => {
+      rec.received = item.getReceivedBytes();
+      rec.speed = 0;
+      if (gate && state === 'completed' && !gate.cancelled) {
+        gate.completed = true;
+        // Finished before the person answered: it keeps its holding name.
+        if (!gate.decided) {
+          rec.state = 'approval';
+          this._notify();
+          return;
+        }
+        if (gate.allowed) this._finishAllowed(rec);
+        else this._discard(rec);
+      } else if (gate && state === 'completed') {
+        this._discard(rec);
+      } else if (gate && !gate.decided) {
+        // Ended before the person answered (a failed connection, or cancelled
+        // on the downloads page): nothing is left to allow, and its partial
+        // file was never allowed.
+        gate.finished = state;
+        rec.state = state;
+        if (state === 'interrupted' && !rec.error) rec.error = 'It failed before you answered';
+        this._removeHold(rec);
+        delete rec.hold;
+        gate.asking.abort();
+      } else {
+        rec.state = state === 'completed' ? 'done' : state; // cancelled | interrupted
+        if (rec.state === 'done') this._quarantine(rec, { native: true });
+      }
+      this.live.delete(String(id));
+      this._notify();
+    });
+    if (agentTab) this._ask(rec, item, gate, agentTab);
+    return rec;
+  }
+
+  /**
+   * The person's answer: { allow, reason } from agents.approval, or from the
+   * older requestApproval (true or false). Anything but allow === true is no.
+   */
+  async _approval(tabId, text, opts) {
+    const agents = this.ctx.agents;
+    try {
+      if (typeof agents.approval === 'function') {
+        const out = await agents.approval(tabId, text, opts);
+        return { allow: !!out && out.allow === true, reason: (out && out.reason) || '' };
+      }
+      const yes = (await agents.requestApproval(tabId, text, opts)) === true;
+      return { allow: yes, reason: yes ? 'allowed' : 'denied' };
+    } catch {
+      return { allow: false, reason: 'error' };
+    }
+  }
+
+  /** Why a download the person was (or couldn't be) asked about was not saved. */
+  _notSaved(reason, released) {
+    if (reason === 'denied') return 'You didn’t allow this download';
+    if (reason === 'timeout') return 'Not saved: no answer in time';
+    if (reason === 'too-long') return 'Not saved: its name is too long to show in a question';
+    if (released) {
+      const why = (this.settings.get() || {}).mode !== 'agents' ? 'agent mode is off' : 'its tab closed';
+      return `Not saved: it may have come from your agent, and ${why}, so you couldn’t be asked. Start it again if you want it.`;
+    }
+    if (reason === 'stopped') return 'Not saved: it was cancelled before you answered. Start it again if you want it.';
+    return 'Not saved: you couldn’t be asked about it. Start it again if you want it.';
+  }
+
+  /**
+   * Asks the person about an agent's download, then resumes or cancels it.
+   * One that started in a tab the agent let go of moments ago, or one a
+   * page it was using opened (held: false), is asked about in that tab's
+   * agent bar as such (released: true); when the tab has closed there is
+   * nowhere to ask, and it is cancelled without asking: saving it unasked
+   * would skip the person's say.
+   */
+  async _ask(rec, item, gate, { tab, held }) {
+    let allow = false;
+    let reason = 'stopped';
+    const released = held === false;
+    if (!released || tab) {
+      let pageUrl = '';
+      try { pageUrl = tab ? tab.currentUrl() : ''; } catch { /* closing */ }
+      let finalUrl = rec.url;
+      try {
+        const chain = item.getURLChain();
+        if (Array.isArray(chain) && chain.length) finalUrl = chain[chain.length - 1];
+      } catch { /* not available */ }
+      const text = `download "${rec.filename}" (${formatSize(item.getTotalBytes())}) from ${sourceOrigin(finalUrl, pageUrl)}`;
+      ({ allow, reason } = await this._approval(rec.tabId, text, {
+        always: true, kind: 'download', signal: gate.asking.signal, ...(released ? { released: true } : {}),
+      }));
+    }
+    gate.decided = true;
+    gate.allowed = allow && !gate.cancelled && !gate.finished;
+    if (gate.cancelled) return; // the person cancelled it on the downloads page
+    if (gate.finished) {
+      // It ended (failed) while the question showed: it keeps that state,
+      // and an Allow has nothing left to resume.
+      this._notify();
+      return;
+    }
+    if (gate.allowed) {
+      if (gate.completed) {
+        this._finishAllowed(rec);
+        this.live.delete(String(rec.id));
+      } else {
+        rec.state = 'running';
+        try { item.resume(); } catch { /* gone */ }
+      }
+    } else {
+      rec.error = this._notSaved(reason, released);
+      if (gate.completed) {
+        this._discard(rec);
+        this.live.delete(String(rec.id));
+      } else {
+        rec.state = 'cancelled';
+        try { item.cancel(); } catch { /* gone */ }
+        this._removeHold(rec);
+      }
+    }
+    this._notify();
+  }
+
+  _removeHold(rec) {
+    if (rec.hold) { try { fs.unlinkSync(rec.hold); } catch { /* gone */ } }
+  }
+
+  /** An allowed, complete agent download takes its real name. */
+  _finishAllowed(rec) {
+    try {
+      // The name picked at the start is still this download's unless another
+      // file took it meanwhile (its own holding file doesn't count).
+      const own = rec.path;
+      const free = !fs.existsSync(own) && !fs.existsSync(own + '.biclutchdl')
+        && (rec.hold === own + PENDING_SUFFIX || !fs.existsSync(own + PENDING_SUFFIX));
+      const final = free ? own : dedupePath(path.dirname(own), rec.filename);
+      fs.renameSync(rec.hold, final);
+      rec.path = final;
+      rec.filename = path.basename(final);
+      delete rec.hold;
+      rec.state = 'done';
+      this._quarantine(rec, { native: true });
+    } catch (err) {
+      rec.state = 'interrupted';
+      rec.error = `Couldn't save the file: ${err.message}`;
+    }
+  }
+
+  /** A refused or cancelled agent download: its file is deleted. */
+  _discard(rec) {
+    this._removeHold(rec);
+    delete rec.hold;
+    rec.state = 'cancelled';
+  }
+
+  /**
+   * Marks a finished download as coming from the internet, as browsers do.
+   * Windows: Chromium itself writes the Zone.Identifier stream for native
+   * downloads (no quarantine service is wired up in Electron, so it falls
+   * back to writing it directly); Turbo downloads bypass Chromium, so it is
+   * written here. macOS: Electron sets no quarantine attribute on either
+   * kind, so com.apple.quarantine is added here for both. Best effort.
+   */
+  _quarantine(rec, { native = false } = {}) {
+    try {
+      if (this.platform === 'win32' && !native) {
+        fs.writeFileSync(`${rec.path}:Zone.Identifier`, `[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=${zoneUrl(rec.url)}\r\n`);
+      } else if (this.platform === 'darwin') {
+        const run = this._execFile || require('child_process').execFile;
+        const value = `0081;${Math.floor(Date.now() / 1000).toString(16)};Biclutch;${crypto.randomUUID().toUpperCase()}`;
+        run('/usr/bin/xattr', ['-w', 'com.apple.quarantine', value, rec.path], () => { });
+      }
+    } catch { /* not NTFS, or xattr missing: the file is kept as it is */ }
   }
 
   async startTurbo(url, ses) {
@@ -140,9 +491,11 @@ class DownloadManager {
     const file = dedupePath(this.dir(), sanitizeFilename(nameFromUrl));
 
     const id = this._nextId++;
+    // Turbo downloads start only from the person's own context menu.
     const rec = this._addRecord({
       id, kind: 'turbo', url, filename: path.basename(file), path: file,
       size: 0, received: 0, state: 'running', speed: 0, ts: Date.now(), segments: 0,
+      tabId: null, byAgent: false,
     });
     this._runTurbo(rec, cookieHeader, ses);
     return rec;
@@ -161,7 +514,11 @@ class DownloadManager {
       rec.segments = turbo.segments.length;
       this._notify();
     });
-    turbo.on('done', () => { rec.state = 'done'; rec.speed = 0; this.live.delete(String(rec.id)); this._notify(); });
+    turbo.on('done', () => {
+      rec.state = 'done'; rec.speed = 0; this.live.delete(String(rec.id));
+      this._quarantine(rec, { native: false });
+      this._notify();
+    });
     turbo.on('paused', () => { rec.state = 'paused'; rec.speed = 0; this._notify(); });
     turbo.on('cancelled', () => { rec.state = 'cancelled'; rec.speed = 0; this.live.delete(String(rec.id)); this._notify(); });
     turbo.on('error', (err) => { rec.state = 'interrupted'; rec.error = err.message; rec.speed = 0; this._notify(); });
@@ -171,10 +528,19 @@ class DownloadManager {
     return turbo;
   }
 
+  /**
+   * An action from the downloads page. 'open' on a file that runs code
+   * resolves 'confirm' without opening it; the page warns and then sends
+   * 'open-anyway'. A download waiting for the person's answer can only be
+   * cancelled.
+   */
   async action(id, act) {
     const rec = this._get(id);
     if (!rec) return false;
     const live = this.live.get(String(id));
+    const gate = live && live.gate;
+    const waiting = rec.state === 'approval' || !!(gate && !gate.decided);
+    if (waiting && act !== 'cancel' && act !== 'show') return false;
     switch (act) {
       case 'pause':
         if (live?.item) live.item.pause();
@@ -188,7 +554,18 @@ class DownloadManager {
         }
         return true;
       case 'cancel':
-        if (live?.item) live.item.cancel();
+        if (gate && !gate.decided) {
+          gate.cancelled = true;
+          rec.state = 'cancelled';
+          gate.asking.abort(); // the question leaves the agent bar
+          if (gate.completed) {
+            this._discard(rec);
+            this.live.delete(String(id));
+          } else {
+            try { live.item.cancel(); } catch { /* gone */ }
+            this._removeHold(rec);
+          }
+        } else if (live?.item) live.item.cancel();
         else if (live?.turbo) await live.turbo.cancel();
         else if (rec.state === 'paused') {
           try { fs.unlinkSync(rec.path); } catch { /* gone */ }
@@ -198,10 +575,15 @@ class DownloadManager {
         this._notify();
         return true;
       case 'open':
+        if (rec.state !== 'done') return true;
+        if (isDangerousFile(rec.filename)) return 'confirm';
+        shell.openPath(rec.path);
+        return true;
+      case 'open-anyway':
         if (rec.state === 'done') shell.openPath(rec.path);
         return true;
       case 'show':
-        shell.showItemInFolder(rec.path);
+        shell.showItemInFolder(rec.state === 'approval' && rec.hold ? rec.hold : rec.path);
         return true;
       case 'remove': {
         const items = this.records.get().items;
@@ -214,10 +596,16 @@ class DownloadManager {
     }
   }
 
+  /** Agent-caused downloads, newest first, for the list_downloads tool. */
+  agentList(tabId) {
+    const id = tabId == null ? null : Number(tabId);
+    return this.list().filter((r) => r.byAgent && (id == null || r.tabId === id));
+  }
+
   clearFinished() {
     const items = this.records.get().items;
     for (let i = items.length - 1; i >= 0; i--) {
-      if (!['running', 'progressing', 'paused'].includes(items[i].state)) items.splice(i, 1);
+      if (!ACTIVE_STATES.has(items[i].state)) items.splice(i, 1);
     }
     this._notify();
   }
@@ -225,4 +613,7 @@ class DownloadManager {
   flush() { this.records.flush(); }
 }
 
-module.exports = { DownloadManager, sanitizeFilename, dedupePath };
+module.exports = {
+  DownloadManager, sanitizeFilename, dedupePath, isDangerousFile, formatSize, sourceOrigin, zoneUrl,
+  DANGEROUS_EXTENSIONS, PENDING_SUFFIX, PERSON_MARK_MS,
+};

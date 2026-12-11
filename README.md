@@ -26,13 +26,15 @@ takes back every tab you handed over and turns the agent connection off.
 
 1. Sign in to a site yourself, the usual way.
 2. Click the two-rings button in the toolbar. The tab turns violet: your agent can use it.
-3. Your agent reads the page and clicks, types and scrolls in it with real input.
-   A violet bar shows its latest action.
+3. Your agent reads the page and clicks, types, scrolls and fills in forms in
+   it with real input. A violet bar shows its latest action.
 4. Click **Take back** in the bar, or the two-rings button again, whenever you want.
 
 Agents can only use tabs you handed over, or tabs they opened themselves. They
 can never use private windows, Biclutch's own pages, or sites on your blocked
-list, and they never type into password or payment fields.
+list, and they never type into password or payment fields. A step that would
+buy, pay, send, post, delete or agree to something asks you first (you can
+turn this off in **Settings > Agents**), and a file upload always asks you.
 
 ## Connect an agent
 
@@ -95,6 +97,28 @@ run on your computer and need no API key. Keys are stored encrypted with your
 system's keychain where available, and are never shown to web pages. Details
 are in [docs/assistant.md](docs/assistant.md).
 
+## Privacy and security
+
+- **Ad and tracker blocking** and **secure DNS** are on from the start.
+- **WebRTC can't reveal your local network address**: video calls work, but
+  sites don't see this computer's LAN or VPN addresses.
+- **Block third-party cookies** with one switch in **Settings > Privacy** (off
+  by default, so signing in through another site keeps working).
+- **No silent access** to motion sensors, idle detection, your installed
+  fonts, other screens, the clipboard, battery status, or USB, HID, serial and
+  Bluetooth devices. Camera, microphone, location and notifications ask first.
+- **Downloads your agent starts wait for you** to allow them, and downloaded
+  programs show a warning before they open.
+- **Hardened app**: the installed app can't be run as a plain Node.js runtime
+  or debugged through `NODE_OPTIONS` and `--inspect`, and loads its code only
+  from its own archive, which the macOS and Windows builds also check for
+  changes (Electron can't check it on Linux yet). Cookies on disk are
+  encrypted with your system's key store where there is one; on Linux without
+  a keyring they are only obscured. See [docs/packaging.md](docs/packaging.md).
+- **Nothing phones home.** No telemetry and no accounts. The update check is
+  off unless you turn it on, and then only asks GitHub for the latest version
+  once a day. See [PRIVACY.md](PRIVACY.md).
+
 ## Build from source
 
 ```bash
@@ -107,7 +131,9 @@ npm start
 Tests: `npm test` (unit) and `npm run smoke` (in-app checks, including the
 agent connection end to end).
 
-Installers: `npm run dist` builds packages for the machine you run it on.
+Installers: `npm run dist` builds packages for the machine you run it on
+(Linux, Windows, or an unsigned macOS build). See
+[docs/packaging.md](docs/packaging.md).
 
 ## Architecture
 

@@ -8,6 +8,7 @@
 // "stdio bridge" section of docs/assistant.md.
 
 const fs = require('fs');
+const path = require('path');
 const { StringDecoder } = require('string_decoder');
 
 // The MCP server refuses bodies over 1 MiB; bigger messages are answered here.
@@ -16,6 +17,9 @@ const MAX_MESSAGE_BYTES = 1024 * 1024;
 const MAX_LINE_CHARS = 16 * 1024 * 1024;
 // The server ends a tool call after 60 s; this only catches a hung connection.
 const REQUEST_TIMEOUT_MS = 120 * 1000;
+// Biclutch writes this file next to settings.json while its MCP server is
+// listening ({ pid, port, startedAt }) and removes it when the server stops.
+const SERVER_FILE = 'agent-server.json';
 
 const PARSE_ERROR = -32700;
 const INVALID_REQUEST = -32600;
@@ -152,7 +156,10 @@ function createWriter(output, log) {
   };
 }
 
-/** Port and token of the running Biclutch, read fresh from its settings. */
+/**
+ * Port and token of the running Biclutch, read fresh from its settings, once
+ * agent-server.json next to them shows it listening on that port.
+ */
 async function readTarget(settingsFile) {
   let raw;
   try {
@@ -187,7 +194,52 @@ async function readTarget(settingsFile) {
   if (!/^[\x21-\x7e]+$/.test(token)) {
     throw new BridgeError(TOKEN_REJECTED, 'The agents token in the settings file has characters a header cannot carry.');
   }
+  // The token goes only to a port Biclutch itself says it is listening on.
+  await checkServerFile(path.join(path.dirname(settingsFile), SERVER_FILE), port);
   return { port, token };
+}
+
+/** True when a process with this pid exists and this user may signal it. */
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    // ESRCH: no such process. EPERM: another user's process, which is not
+    // the Biclutch this user runs, so it counts as gone too.
+    return false;
+  }
+}
+
+/**
+ * Throws NOT_RUNNING unless `file` (agent-server.json) says a live Biclutch
+ * process is listening on `port`. Settings alone are not enough: they keep
+ * the port after Biclutch quits or crashes, and another program could be
+ * waiting on it for the token.
+ */
+async function checkServerFile(file, port) {
+  let raw;
+  try {
+    raw = await fs.promises.readFile(file, 'utf8');
+  } catch (err) {
+    throw new BridgeError(NOT_RUNNING, err.code === 'ENOENT'
+      ? `No ${SERVER_FILE} next to the settings file: Biclutch's agent server is not listening.`
+      : `Could not read ${SERVER_FILE}: ${err.message}`);
+  }
+  let info;
+  try {
+    info = JSON.parse(raw);
+  } catch {
+    throw new BridgeError(NOT_RUNNING, `${SERVER_FILE} is not valid JSON.`);
+  }
+  const pid = isPlainObject(info) ? Number(info.pid) : NaN;
+  if (!Number.isInteger(pid) || pid <= 0) throw new BridgeError(NOT_RUNNING, `${SERVER_FILE} has no valid pid.`);
+  if (!processAlive(pid)) {
+    throw new BridgeError(NOT_RUNNING, `The Biclutch process in ${SERVER_FILE} (pid ${pid}) is not running.`);
+  }
+  if (Number(info.port) !== port) {
+    throw new BridgeError(NOT_RUNNING, `${SERVER_FILE} names port ${JSON.stringify(info.port)}, but the settings file says ${port}.`);
+  }
 }
 
 /** Every `code` on an error, its causes and aggregated errors. */
@@ -386,6 +438,7 @@ async function runStdioBridge({
 
 module.exports = {
   runStdioBridge,
+  SERVER_FILE,
   NOT_RUNNING,
   TOKEN_REJECTED,
   NO_REPLY,

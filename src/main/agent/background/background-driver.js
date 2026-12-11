@@ -46,6 +46,13 @@ const DEFAULT_VIEWPORT = { width: 1280, height: 800 };
 // Background tab ids sit far above webContents ids, so the two never collide.
 const TAB_ID_BASE = 1000000;
 
+// Added to an open_tab or navigate result when the page looks like a site
+// turning away automated browsers. Background mode never tries to get past
+// one (no stealth, no fingerprint changes, no CAPTCHA solving).
+const BOT_BLOCK_NOTE = 'This site seems to block automated browsers in background mode. '
+  + 'Open it in a normal tab (open_tab without background) or ask the person.';
+// A page with nothing on it gets this long to draw something before it counts as empty.
+const EMPTY_RECHECK_MS = 1200;
 const NOT_RESPONDING = 'The page did not respond in time. It may be busy or showing a dialog.';
 const UNSAFE_SHOT = 'The screenshot could not be checked for password and payment fields, so none was taken. Use snapshot instead.';
 const ENGINE_GONE = 'The background engine stopped, so this background tab is gone.';
@@ -88,6 +95,68 @@ function pressStateOp() {
 
 function locationOp() {
   return { url: location.href, title: document.title || '' };
+}
+
+// What a page that turns away automated browsers looks like: a challenge or
+// CAPTCHA page (Cloudflare, Turnstile, reCAPTCHA, hCaptcha, DataDome, HUMAN,
+// Arkose, Akamai, Imperva), or a page with (next to) nothing on it: under
+// NEAR_EMPTY_CHARS characters of text and nothing to use (a link, a field, a
+// button, a frame, a video or canvas), such as a lone "Please wait…" or a
+// noscript stub. Images and SVGs (spinners, logos) do not count. Read-only.
+function botCheckOp() {
+  const NEAR_EMPTY_CHARS = 30;
+  const has = (sel) => {
+    try { return !!document.querySelector(sel); } catch (err) { return false; }
+  };
+  const body = document.body;
+  let text = '';
+  try {
+    // innerText leaves out scripts, styles, noscript and hidden elements;
+    // textContent, only where there is no innerText, would count their source.
+    const raw = body ? (typeof body.innerText === 'string' ? body.innerText : body.textContent) : '';
+    text = String(raw || '').replace(/\s+/g, ' ').trim();
+  } catch (err) { text = ''; }
+  const title = String(document.title || '').trim();
+  const lowerTitle = title.toLowerCase();
+  const lower = text.slice(0, 5000).toLowerCase();
+  const markers = [];
+  // Challenge pages that never show on a page a person could use.
+  const strong = [
+    ['#challenge-form', 'cloudflare'], ['#challenge-running', 'cloudflare'], ['#cf-challenge-running', 'cloudflare'],
+    ['.cf-browser-verification', 'cloudflare'], ['#cf-please-wait', 'cloudflare'], ['#challenge-stage', 'cloudflare'],
+    ['script[src*="/cdn-cgi/challenge-platform/"]', 'cloudflare'], ['iframe[src*="captcha-delivery.com"]', 'datadome'],
+    ['#px-captcha', 'human'], ['#sec-if-cpt-container', 'akamai'], ['iframe[src*="/_Incapsula_Resource"]', 'imperva'],
+  ];
+  for (const [sel, name] of strong) if (has(sel)) markers.push(name);
+  const titles = [
+    'just a moment...', 'just a moment', 'attention required! | cloudflare', 'access denied', 'are you a robot?',
+    'are you a human?', 'pardon our interruption', 'security check', 'human verification', 'verifying you are human',
+    'one more step', 'please verify you are a human', 'access to this page has been denied',
+  ];
+  if (titles.includes(lowerTitle)) markers.push('title');
+  // Phrases and CAPTCHA widgets count on a short page only: an article can
+  // quote "verify you are human", and a sign-up form can carry a CAPTCHA.
+  if (text.length < 3000) {
+    const phrases = [
+      'verify you are human', 'verify you\'re human', 'verifying you are human', 'checking your browser',
+      'checking if the site connection is secure', 'are you a robot', 'press & hold', 'press and hold',
+      'enable javascript and cookies to continue', 'unusual traffic from your computer network',
+      'request unsuccessful. incapsula', 'access to this page has been denied', 'sorry, you have been blocked',
+      'you have been blocked', 'please complete the security check', 'complete the captcha',
+    ];
+    for (const phrase of phrases) if (lower.includes(phrase)) { markers.push('text'); break; }
+    const widgets = [
+      'iframe[src*="challenges.cloudflare.com"]', '.cf-turnstile', 'iframe[src*="hcaptcha.com"]:not([src*="size=invisible"])',
+      '.h-captcha', 'iframe[src*="/recaptcha/"]:not([src*="size=invisible"])', '.g-recaptcha:not([data-size="invisible"])',
+      'iframe[src*="arkoselabs"]', '#FunCaptcha', 'iframe[title*="captcha" i]',
+    ];
+    for (const sel of widgets) if (has(sel)) { markers.push('captcha'); break; }
+  }
+  let things = 0;
+  try {
+    things = document.querySelectorAll('a[href], button, input:not([type="hidden"]), select, textarea, video, canvas, iframe, frame, object, embed, [role="button"], [role="link"], [contenteditable]:not([contenteditable="false"])').length;
+  } catch (err) { things = 0; }
+  return { markers, empty: text.length < NEAR_EMPTY_CHARS && things === 0 };
 }
 
 // tools.js's submitContextOp (the field a ref names, or the focused element,
@@ -559,6 +628,11 @@ class BackgroundTab extends EventEmitter {
     this.storageScriptId = null;
     this.storageOrigin = null;
     this.navigations = 0;
+    // The HTTP status of the main document, from Network.responseReceived (0: not known yet).
+    this.documentStatus = 0;
+    // After open_tab and navigate: null, or { reason: 'status' | 'challenge' | 'empty', status, markers }
+    // when the page looks like a site turning away automated browsers.
+    this.botBlock = null;
   }
 
   getURL() { return this.url; }
@@ -703,6 +777,13 @@ try {
       if (!hit) return;
       if (params.name === 'init') hit.tab.loading = true;
       else if (params.name === 'load') hit.tab.loading = false;
+    });
+    // The main document's HTTP status. Obscura sends this without Network.enable.
+    c.on('Network.responseReceived', (params, sessionId) => {
+      if (!params || params.type !== 'Document' || !params.frameId) return;
+      const hit = tabForFrame(sessionId, params.frameId);
+      const status = Number(params.response && params.response.status);
+      if (hit && Number.isInteger(status)) hit.tab.documentStatus = status;
     });
     c.on('Page.frameStartedLoading', (params, sessionId) => {
       const hit = params && params.frameId ? tabForFrame(sessionId, params.frameId) : null;
@@ -1097,6 +1178,7 @@ try {
 
   /** Page.navigate, with the engine's errors put in words for the agent. */
   async function load(tab, url, signal) {
+    tab.documentStatus = 0;
     try {
       return await send(tab, 'Page.navigate', { url }, { signal, timeoutMs: NAV_TIMEOUT_MS });
     } catch (err) {
@@ -1123,8 +1205,48 @@ try {
   }
 
   /**
+   * Whether the page the tab just loaded looks like a site turning away
+   * automated browsers: an HTTP error status (403, 429, 503, any >= 400), a
+   * challenge or CAPTCHA page, or a page with next to nothing on it (looked
+   * at once more after EMPTY_RECHECK_MS; see botCheckOp). Sets and returns tab.botBlock (null when
+   * not), and emits 'bot-block' with it. Never tries to get past one.
+   */
+  async function checkBotBlock(tab, signal) {
+    tab.botBlock = null;
+    const status = tab.documentStatus;
+    const look = async () => {
+      const v = await run(tab, botCheckOp, {}, { signal }).catch(() => null);
+      if (!v || typeof v !== 'object') return null;
+      return { markers: Array.isArray(v.markers) ? v.markers.filter((m) => typeof m === 'string') : [], empty: v.empty === true };
+    };
+    let seen = await look();
+    if (seen && !seen.markers.length && seen.empty && !(status >= 400)) {
+      await sleep(EMPTY_RECHECK_MS, signal);
+      seen = await look();
+    }
+    throwIfAborted(signal);
+    const markers = seen ? [...new Set(seen.markers)] : [];
+    let found = null;
+    if (status >= 400) found = { reason: 'status', status, markers };
+    else if (markers.length) found = { reason: 'challenge', status, markers };
+    else if (seen && seen.empty) found = { reason: 'empty', status, markers };
+    tab.botBlock = found;
+    if (found) tab.emit('bot-block', found);
+    return found;
+  }
+
+  /** finishNavigation, then the bot check: { url, title, botBlock, note? }. */
+  async function finishAndCheck(tab, res, signal) {
+    const where = await finishNavigation(tab, res, signal);
+    const botBlock = await checkBotBlock(tab, signal);
+    return botBlock ? { ...where, botBlock, note: BOT_BLOCK_NOTE } : { ...where, botBlock: null };
+  }
+
+  /**
    * Loads `url` in the tab, or goes 'back' / 'forward' / 'reload'. Not in
-   * page-driver (tools.js navigates webContents itself); background tabs need it.
+   * page-driver (tools.js navigates webContents itself); background tabs need
+   * it. Resolves { url, title, botBlock, note? }: `note` (BOT_BLOCK_NOTE) is
+   * there when the page looks like a site turning away automated browsers.
    */
   async function navigate(tab, { url, action, signal } = {}) {
     checkTab(tab);
@@ -1133,11 +1255,12 @@ try {
       const check = policy.checkAgentUrl(url, blockedHosts());
       if (!check.ok) throw new Error(check.reason);
       const res = await load(tab, check.url, signal);
-      return finishNavigation(tab, res, signal);
+      return finishAndCheck(tab, res, signal);
     }
     if (action === 'reload') {
+      tab.documentStatus = 0;
       await send(tab, 'Page.reload', {}, { signal, timeoutMs: NAV_TIMEOUT_MS });
-      return finishNavigation(tab, null, signal);
+      return finishAndCheck(tab, null, signal);
     }
     if (action === 'back' || action === 'forward') {
       const history = await send(tab, 'Page.getNavigationHistory', {}, { signal });
@@ -1149,8 +1272,9 @@ try {
       }
       const check = policy.checkAgentUrl(entry.url, blockedHosts());
       if (!check.ok) throw new Error(`The ${action === 'back' ? 'previous' : 'next'} page is one agents cannot use. ${check.reason}`);
+      tab.documentStatus = 0;
       await send(tab, 'Page.navigateToHistoryEntry', { entryId: entry.id }, { signal, timeoutMs: NAV_TIMEOUT_MS });
-      return finishNavigation(tab, null, signal);
+      return finishAndCheck(tab, null, signal);
     }
     throw new Error('Give a url, or an action: back, forward or reload.');
   }
@@ -1237,6 +1361,8 @@ try {
       tab.storageOrigin = applied.storageOrigin;
       const res = await load(tab, check.url, signal);
       await finishNavigation(tab, res, signal);
+      // tab.botBlock says whether the site seems to turn automated browsers away.
+      await checkBotBlock(tab, signal);
       return tab;
     } catch (err) {
       if (tab) await closeTab(tab).catch(() => { });
@@ -1249,6 +1375,16 @@ try {
       opening--;
       if (!tab || tab.closed) maybeStop().catch(() => { });
     }
+  }
+
+  /**
+   * The cookies in the tab's own browser context (CDP Network.Cookie
+   * objects), for take-over. The engine's jar holds every site's cookies the
+   * page picked up; the caller keeps only the site's own (copyCookiesBack).
+   */
+  async function getCookies(tab, { signal } = {}) {
+    const res = await send(tab, 'Network.getCookies', {}, { signal });
+    return res && Array.isArray(res.cookies) ? res.cookies : [];
   }
 
   /** Closes the tab and drops its browser context: its cookies and storage are gone. */
@@ -1284,6 +1420,7 @@ try {
     openTab,
     closeTab,
     navigate,
+    getCookies,
     shutdown,
     tabs: () => [...tabs.values()],
     snapshot,
@@ -1305,6 +1442,7 @@ try {
 module.exports = {
   createBackgroundDriver,
   BackgroundTab,
+  BOT_BLOCK_NOTE,
   // Exported for tests.
   decodePng,
   encodeJpeg,

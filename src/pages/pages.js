@@ -208,6 +208,15 @@ if (page === 'panel') {
       case 'wait_for': return typeof a.text === 'string' && a.text ? `Waiting for "${a.text}"` : 'Waiting';
       case 'screenshot': return 'Taking a screenshot';
       case 'release_tab': return 'Giving the tab back';
+      case 'fill_form': return 'Filling in a form';
+      case 'upload_file': return 'Uploading files';
+      case 'click_at': return 'Clicking';
+      case 'hover': return 'Moving the mouse';
+      case 'drag': return 'Dragging';
+      case 'find': return typeof a.text === 'string' && a.text ? `Looking for "${a.text}"` : 'Looking for something';
+      case 'handle_dialog': return a.accept === true ? 'Answering OK to a dialog' : 'Dismissing a dialog';
+      case 'list_downloads': return 'Checking downloads';
+      case 'bring_to_front': return 'Bringing the tab to the front';
       default: return String(name || 'Working');
     }
   }
@@ -630,6 +639,63 @@ if (page === 'settings') {
     $('downloadDir').textContent = b.downloadDir;
     $('turboSegments').value = String(s.turboSegments);
     renderAllowlist(s.adblockAllowlist || []);
+    renderPrivacy(s, b.privacyRuntime);
+  });
+
+  /* Settings > Privacy */
+  function renderPrivacy(s, runtime) {
+    const p = (s && s.privacy) || {};
+    const cookies = p.thirdPartyCookies === 'block' ? 'block' : 'allow';
+    $('thirdPartyCookies').checked = cookies === 'block';
+    $('webrtcProtect').checked = p.webrtc !== 'default';
+    $('updateCheck').checked = p.updateCheck === true;
+    const rt = runtime || {};
+    // Third-party frames' own scripts follow the mode Biclutch started with.
+    const atLaunch = rt.thirdPartyCookiesAtLaunch === 'block' ? 'block' : 'allow';
+    const restart = $('thirdPartyCookiesRestart');
+    restart.hidden = atLaunch === cookies;
+    // Started with 'block', Chromium itself keeps refusing them until a restart.
+    restart.textContent = cookies === 'block'
+      ? 'Blocked for new requests now. Restart Biclutch to block them in embedded sites\u2019 scripts too.'
+      : 'Still blocked until you restart Biclutch.';
+    renderUpdate(rt.update);
+  }
+
+  function renderUpdate(u) {
+    const status = $('updateStatus');
+    const link = $('updateLink');
+    link.hidden = true;
+    link.removeAttribute('href');
+    if (!u || !u.enabled) { status.hidden = true; return; }
+    status.hidden = false;
+    status.classList.toggle('ok', !!u.available);
+    if (u.available && /^https:\/\/github\.com\//.test(u.url || '')) {
+      status.textContent = u.text;
+      link.href = u.url;
+      link.hidden = false;
+    } else if (u.error) {
+      status.textContent = u.error;
+    } else if (u.checkedAt) {
+      status.textContent = `You have the latest version (${u.current}). Last checked ${fmtDate(u.checkedAt)}.`;
+    } else {
+      status.textContent = 'Checking soon.';
+    }
+  }
+
+  async function savePrivacy(patch, input) {
+    input.disabled = true;
+    try {
+      const res = await save({ privacy: patch });
+      if (res && res.privacy) renderPrivacy(res, res.privacyRuntime);
+    } finally {
+      input.disabled = false;
+    }
+  }
+  $('thirdPartyCookies').addEventListener('change', (e) => savePrivacy({ thirdPartyCookies: e.target.checked ? 'block' : 'allow' }, e.target));
+  $('webrtcProtect').addEventListener('change', (e) => savePrivacy({ webrtc: e.target.checked ? 'protect' : 'default' }, e.target));
+  $('updateCheck').addEventListener('change', (e) => {
+    if (e.target.checked) { $('updateStatus').hidden = false; $('updateStatus').textContent = 'Checking\u2026'; }
+    savePrivacy({ updateCheck: e.target.checked }, e.target);
   });
 
   $('searchEngine').addEventListener('change', () => save({ searchEngine: $('searchEngine').value }));
@@ -794,7 +860,7 @@ if (page === 'settings') {
     // Why it can't be added here (for example from inside a Snap), when the main process says.
     const whyNot = st && !supported ? [st.reason, st.error].find((v) => typeof v === 'string' && v.trim()) || '' : '';
     const bad = errorText || configError;
-    status.classList.toggle('ok', !bad && supported && !!st.installed);
+    status.classList.toggle('ok', !bad && supported && !!st.installed && !st.stale);
     status.classList.toggle('bad', !!bad);
     if (errorText) status.textContent = errorText;
     else if (!st) status.textContent = 'Checking';
@@ -802,10 +868,11 @@ if (page === 'settings') {
     else if (!supported && whyNot) status.textContent = whyNot.trim().replace(/\.?$/, '.');
     else if (!supported) status.textContent = 'Claude Desktop isn\'t available for this system. Other MCP clients can use the JSON below.';
     else if (configError) status.textContent = st.path ? `${configError} Config: ${st.path}` : configError;
+    else if (st.installed && st.stale) status.textContent = `Added, but for another copy of Biclutch. Add it again to update it. Config: ${st.path}`;
     else if (st.installed) status.textContent = `Added. Restart Claude Desktop to connect. Config: ${st.path}`;
     else if (st.exists) status.textContent = `Not added yet. Config: ${st.path}`;
     else status.textContent = `Claude Desktop's config file wasn't found. Adding Biclutch creates ${st.path}`;
-    $('desktopInstall').hidden = !supported || !!configError || !!st.installed;
+    $('desktopInstall').hidden = !supported || !!configError || (!!st.installed && !st.stale);
     $('desktopRemove').hidden = !supported || !!configError || !st.installed;
   }
 
@@ -1215,8 +1282,11 @@ if (page === 'downloads') {
   const STATE_LABEL = {
     running: 'Downloading', paused: 'Paused', done: 'Completed',
     cancelled: 'Cancelled', interrupted: 'Failed',
+    approval: 'Waiting for you to allow it in the tab',
   };
   let timer;
+  // The download whose "this file can run programs" warning is showing.
+  let warnFor = null;
   const render = async () => {
     const items = await call('pages:downloads');
     const list = $('list');
@@ -1227,7 +1297,10 @@ if (page === 'downloads') {
       const row = el('div', 'row');
       const grow = el('div', 'grow');
       const name = el('div', 'label', it.filename + (it.kind === 'turbo' ? '  ⚡' : ''));
+      if (it.dangerous) name.appendChild(el('span', 'dl-flag', 'Program'));
       grow.appendChild(name);
+      if (it.byAgent) grow.appendChild(el('div', 'sub agent-dl', 'Started by your agent'));
+      else if (it.maybeAgent) grow.appendChild(el('div', 'sub agent-dl', 'May have come from your agent'));
       const bits = [STATE_LABEL[it.state] || it.state];
       if (it.state === 'running') {
         bits.push(`${fmtBytes(it.received)}${it.size ? ' / ' + fmtBytes(it.size) : ''}`);
@@ -1246,14 +1319,31 @@ if (page === 'downloads') {
         bar.appendChild(fill);
         grow.appendChild(bar);
       }
+      if (warnFor === it.id && it.state === 'done') {
+        // Opening a program runs it: say so first, then open only on "Open anyway".
+        const box = el('div', 'dl-warning', `${it.filename} is a program or script. Opening it runs it on your computer with your permissions. Open it only if you trust where it came from.`);
+        const wa = el('div', 'actions');
+        const yes = el('button', 'small danger', 'Open anyway');
+        yes.addEventListener('click', async () => { warnFor = null; await call('pages:download-action', { id: it.id, action: 'open-anyway' }); render(); });
+        const no = el('button', 'small', 'Don\u2019t open');
+        no.addEventListener('click', () => { warnFor = null; render(); });
+        wa.append(yes, no);
+        box.appendChild(wa);
+        grow.appendChild(box);
+      }
       row.appendChild(grow);
       const actions = el('div', 'actions');
       const btn = (label, act, cls) => {
         const b = el('button', 'small' + (cls ? ' ' + cls : ''), label);
-        b.addEventListener('click', async () => { await call('pages:download-action', { id: it.id, action: act }); render(); });
+        b.addEventListener('click', async () => {
+          const res = await call('pages:download-action', { id: it.id, action: act });
+          if (res === 'confirm') warnFor = it.id;
+          render();
+        });
         actions.appendChild(b);
       };
-      if (it.state === 'running') { btn('Pause', 'pause'); btn('Cancel', 'cancel', 'danger'); }
+      if (it.state === 'approval') { btn('Cancel', 'cancel', 'danger'); }
+      else if (it.state === 'running') { btn('Pause', 'pause'); btn('Cancel', 'cancel', 'danger'); }
       else if (it.state === 'paused') { btn('Resume', 'resume', 'primary'); btn('Cancel', 'cancel', 'danger'); }
       else if (it.state === 'interrupted' && it.kind === 'turbo') { btn('Retry', 'resume', 'primary'); btn('Remove', 'remove'); }
       else if (it.state === 'done') { btn('Open', 'open', 'primary'); btn('Folder', 'show'); btn('Remove', 'remove'); }

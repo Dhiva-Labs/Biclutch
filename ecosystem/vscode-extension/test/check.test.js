@@ -44,6 +44,11 @@ function fake(mode, extra = {}) {
   });
 }
 
+// Long enough that a stderr detail the check does not know (one left out of
+// DETAIL_ANY in lib/check.js) shows: the check would wait all of it, since the
+// bridge stays up until stdin closes.
+const LONG_DETAIL_WAIT_MS = 30000;
+
 describe('check against a fake bridge', () => {
   test('connected: reports the server, protocol and tool count, and sends initialized', async () => {
     const logFile = path.join(dir, 'received.jsonl');
@@ -86,14 +91,26 @@ describe('check against a fake bridge', () => {
     ['bad-settings', 'settings-unreadable', /settings file could not be read/],
     ['unreadable-settings', 'settings-unreadable', /settings file could not be read/],
     ['refused', 'not-running', /^Biclutch is not running\. Open Biclutch in Browse with agents mode/],
+    ['no-server-file', 'not-running', /^Biclutch is not running\. Open Biclutch in Browse with agents mode/],
+    ['server-gone', 'not-running', /^Biclutch is not running\. It may have closed or crashed\./],
+    ['server-port', 'not-running', /on a different port than its settings say\. Restart Biclutch/],
+    ['server-bad-json', 'not-running', /record of its agent connection could not be read\. Restart Biclutch/],
+    ['server-no-pid', 'not-running', /record of its agent connection could not be read\. Restart Biclutch/],
+    ['server-unreadable', 'not-running', /record of its agent connection could not be read\. Restart Biclutch/],
   ];
   for (const [mode, kind, message] of notRunning) {
     test(`not running, ${mode}: told apart by the bridge's stderr line, even when it comes after the reply`, async () => {
-      const result = await fake(mode);
+      const started = Date.now();
+      const result = await fake(mode, { detailWaitMs: LONG_DETAIL_WAIT_MS });
       assert.strictEqual(result.ok, false);
       assert.strictEqual(result.kind, kind);
       assert.match(result.message, message);
       assert.strictEqual(result.error.code, -32000);
+      // The message is a fixed sentence: no file, pid or port from the stderr line.
+      assert.doesNotMatch(result.message, /nowhere|agent-server|settings\.json|\b\d{4,5}\b/);
+      // The check knows this detail, so it stopped waiting when the line came.
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed < LONG_DETAIL_WAIT_MS / 3, `waited ${elapsed} ms for a detail it should know`);
     });
   }
 
@@ -263,19 +280,39 @@ describe('check against the app\'s real stdio bridge', { skip: HAS_APP ? false :
   const TOKEN = 'c'.repeat(64);
   let server;
   let port;
+  // Requests that reached the server's token check, so carried a token.
+  let tokenChecks = 0;
 
-  function writeSettings(settings) {
-    fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
-    fs.writeFileSync(settingsFile, JSON.stringify(settings));
+  /**
+   * Writes agent-server.json next to `file` the way a Biclutch whose MCP
+   * server is listening does: a live process (this one) and the settings'
+   * port, mode 0600. `info` replaces the contents (a string is written as
+   * is); null removes the file.
+   */
+  function writeServerFile(file, port, info) {
+    const server = path.join(path.dirname(file), 'agent-server.json');
+    if (info === null) {
+      fs.rmSync(server, { force: true });
+      return;
+    }
+    const body = info === undefined ? { pid: process.pid, port, startedAt: Date.now() } : info;
+    fs.writeFileSync(server, typeof body === 'string' ? body : JSON.stringify(body), { mode: 0o600 });
   }
 
-  function real(file = settingsFile) {
+  function writeSettings(settings, serverInfo) {
+    fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+    fs.writeFileSync(settingsFile, JSON.stringify(settings), { mode: 0o600 });
+    writeServerFile(settingsFile, settings.agents && settings.agents.port, serverInfo);
+  }
+
+  function real(file = settingsFile, extra = {}) {
     return checkConnection({
       command: process.execPath,
       args: [REAL_BRIDGE],
       env: { BICLUTCH_SETTINGS: file },
       cwd: dir,
       timeoutMs: 15000,
+      ...extra,
     });
   }
 
@@ -283,7 +320,10 @@ describe('check against the app\'s real stdio bridge', { skip: HAS_APP ? false :
     const { McpServer } = require(APP_SERVER);
     server = new McpServer({
       port: 0,
-      getToken: () => TOKEN,
+      getToken: () => {
+        tokenChecks += 1;
+        return TOKEN;
+      },
       serverInfo: { name: 'biclutch', title: 'Biclutch', version: '0.1.0-test' },
       tools: [
         { name: 'list_tabs', description: 'List tabs', inputSchema: { type: 'object', properties: {} }, handler: async () => ({ content: [] }) },
@@ -343,7 +383,8 @@ describe('check against the app\'s real stdio bridge', { skip: HAS_APP ? false :
     const home = path.join(dir, 'electron-home');
     fs.mkdirSync(profile, { recursive: true });
     fs.mkdirSync(home, { recursive: true });
-    fs.writeFileSync(path.join(profile, 'settings.json'), JSON.stringify({ mode: 'agents', agents: { port, token: TOKEN } }));
+    fs.writeFileSync(path.join(profile, 'settings.json'), JSON.stringify({ mode: 'agents', agents: { port, token: TOKEN } }), { mode: 0o600 });
+    writeServerFile(path.join(profile, 'settings.json'), port);
     const result = await checkConnection({
       command: ELECTRON,
       args: [REPO, '--mcp-stdio', `--profile-dir=${profile}`, '--no-sandbox'],
@@ -362,11 +403,54 @@ describe('check against the app\'s real stdio bridge', { skip: HAS_APP ? false :
         probe.close(() => resolve(free));
       });
     });
+    // agent-server.json names a live process and that port, so the bridge
+    // gets as far as connecting.
     writeSettings({ mode: 'agents', agents: { port: closed, token: TOKEN } });
     const result = await real();
     assert.strictEqual(result.kind, 'not-running');
     assert.match(result.message, /^Biclutch is not running\./);
+    assert.ok(result.stderr.some((l) => /Connection refused on/.test(l)), result.stderr.join('\n'));
   });
+
+  /** A pid that no process has: a child that has already exited. */
+  function deadPid() {
+    const { spawnSync } = require('node:child_process');
+    const child = spawnSync(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    assert.ok(child.pid > 0);
+    return child.pid;
+  }
+
+  const serverFileCases = [
+    ['no agent-server.json (Biclutch closed, settings left in agents mode)', () => null,
+      /No agent-server\.json next to the settings file/, /^Biclutch is not running\. Open Biclutch/],
+    ['agent-server.json names a process that is gone', () => ({ pid: deadPid(), port, startedAt: Date.now() }),
+      /The Biclutch process in agent-server\.json \(pid \d+\) is not running/, /^Biclutch is not running\. It may have closed or crashed\./],
+    ['agent-server.json names another port', () => ({ pid: process.pid, port: port === 65535 ? port - 1 : port + 1, startedAt: Date.now() }),
+      /agent-server\.json names port \d+, but the settings file says \d+/, /on a different port than its settings say/],
+    ['agent-server.json is not JSON', () => '{ nope',
+      /agent-server\.json is not valid JSON/, /record of its agent connection could not be read/],
+    ['agent-server.json has no pid', () => ({ port, startedAt: Date.now() }),
+      /agent-server\.json has no valid pid/, /record of its agent connection could not be read/],
+  ];
+  for (const [name, info, detail, message] of serverFileCases) {
+    test(`${name}: not running, the token is not sent, and the message names no file or token`, async () => {
+      // The bridge must not reach the server, which would mean sending the token.
+      const before = tokenChecks;
+      writeSettings({ mode: 'agents', agents: { port, token: TOKEN } }, info());
+      const started = Date.now();
+      const result = await real(settingsFile, { detailWaitMs: LONG_DETAIL_WAIT_MS });
+      const elapsed = Date.now() - started;
+      assert.strictEqual(result.kind, 'not-running', `${result.message}\n${result.stderr.join('\n')}`);
+      assert.match(result.message, message);
+      assert.ok(result.stderr.some((l) => detail.test(l)), result.stderr.join('\n'));
+      // The check knows the real bridge's line, so it did not wait for more.
+      assert.ok(elapsed < LONG_DETAIL_WAIT_MS / 3, `waited ${elapsed} ms for a detail it should know`);
+      assert.ok(!result.message.includes(dir) && !result.message.includes('agent-server'), result.message);
+      const everything = JSON.stringify(result) + describeResult(result).join('\n');
+      assert.ok(!everything.includes(TOKEN));
+      assert.strictEqual(tokenChecks, before);
+    });
+  }
 
   test('no settings file: not found', async () => {
     fs.rmSync(settingsFile, { force: true });

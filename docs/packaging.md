@@ -8,6 +8,8 @@ notes for the app stores.
 | Linux x64 | .deb, AppImage, .tar.gz | `biclutch-0.1.0-amd64.deb`, `biclutch-0.1.0-x86_64.AppImage`, `biclutch-0.1.0-x64.tar.gz` |
 | Linux arm64 | .deb, AppImage, .tar.gz | `biclutch-0.1.0-arm64.deb`, `biclutch-0.1.0-arm64.AppImage`, `biclutch-0.1.0-arm64.tar.gz` |
 | Windows x64 | NSIS installer | `biclutch-0.1.0-x64.exe` |
+| macOS arm64 | .dmg, .zip (unsigned, no background mode) | `biclutch-0.1.0-arm64.dmg`, `biclutch-0.1.0-arm64.zip` |
+| macOS x64 | .dmg, .zip (unsigned, no background mode) | `biclutch-0.1.0-x64.dmg`, `biclutch-0.1.0-x64.zip` |
 | Linux (Snap Store) | snap, amd64 and arm64 | `biclutch_0.1.0_amd64.snap`, `biclutch_0.1.0_arm64.snap` |
 
 Identity (name `biclutch`, app ID `com.dhivalabs.biclutch`, executable
@@ -29,7 +31,8 @@ npm run dist
 skip it to build without the engine.
 
 `npm run dist` (`scripts/dist.js`) builds for the machine it runs on, into
-`dist/`: .deb, AppImage and .tar.gz on Linux, the NSIS installer on Windows.
+`dist/`: .deb, AppImage and .tar.gz on Linux, the NSIS installer on Windows,
+a .dmg and a .zip on macOS.
 electron-builder packages for the CPU it runs on, so arm64 packages are built
 on an arm64 machine. The Windows installer is not code-signed, so SmartScreen
 warns the first time it runs.
@@ -55,6 +58,174 @@ restricts unprivileged user namespaces
 aborts at startup with "The SUID sandbox helper binary was found, but is not
 configured correctly". The stdio bridge the suite starts as a second process
 inherits the switch through the app's stdio command.
+
+### Electron fuses
+
+Fuses are switches compiled into the Electron binary; electron-builder flips
+them in every packaged app right before signing, from `package.json` >
+`build.electronFuses` (electron-builder 26 passes that object to
+`@electron/fuses`, which it already depends on). `npx electron .` runs the
+unmodified Electron from `node_modules`, so the smoke suite runs without them.
+
+| Fuse | Packaged Biclutch | Why |
+|---|---|---|
+| `RunAsNode` | off | `ELECTRON_RUN_AS_NODE=1 biclutch script.js` can't turn the browser into a general Node.js runtime. Biclutch never needs it: `biclutch --mcp-stdio` is the app itself (`src/main/main.js`), and the connect hub already removes the variable from programs it starts. |
+| `EnableNodeOptionsEnvironmentVariable` | off | `NODE_OPTIONS` (and `NODE_EXTRA_CA_CERTS`) can't inject code or flags into the main process. |
+| `EnableNodeCliInspectArguments` | off | `--inspect` / `--inspect-brk` and `SIGUSR1` can't open a debugger on the main process, which holds the agent token and API keys. |
+| `EnableCookieEncryption` | on | Cookies on disk are encrypted with an OS key, as Chrome does (see below). |
+| `EnableEmbeddedAsarIntegrityValidation` | on | The app checks `app.asar` against the hash electron-builder embeds (in `Info.plist` on macOS, an `INTEGRITY` resource in the .exe on Windows). Electron supports this on macOS (since 16) and Windows (since 30) only; on Linux the fuse is set but has no effect yet. |
+| `OnlyLoadAppFromAsar` | on | Electron loads the app only from `app.asar`, never from a planted `resources/app/` folder or `default_app.asar`. |
+| `GrantFileProtocolExtraPrivileges` | left on | The toolbar (`src/ui/chrome.html`) is loaded from `file://`. |
+
+Check a build with the fuses reader (CI does this for every package):
+
+```bash
+npx --no-install @electron/fuses read --app dist/linux-unpacked/biclutch
+npx --no-install @electron/fuses read --app dist/mac-arm64/Biclutch.app
+npx --no-install @electron/fuses read --app dist/win-unpacked/Biclutch.exe
+```
+
+Electron 43 has a ninth fuse that `@electron/fuses` 1.8 doesn't know by name;
+the reader prints it as `undefined is Enabled` and it is left as it is.
+
+**Cookie encryption is a one-way change.** Electron's documentation: when the
+fuse is turned on, existing plain-text cookies are encrypted as they are next
+written, but turning it off again leaves a cookie store the app can no longer
+read. Never ship a build with this fuse off after one with it on: everyone
+would be signed out of every site. The key comes from the OS: the Keychain on
+macOS, DPAPI on Windows, and on Linux the Secret Service (GNOME Keyring,
+KWallet); where Linux has no keyring Chromium falls back to a fixed key, which
+only obscures the values. A profile copied to another computer or user
+account can't decrypt its cookies there. Development runs (`npx electron .`)
+keep plain-text cookies, so don't point one at a packaged build's profile.
+To run a packaged build without touching the real keyring (tests), pass
+`--password-store=basic` and a `--profile-dir` of its own.
+
+### Downloads: marks and warnings
+
+- **Windows Mark of the Web.** Chromium marks every finished download with a
+  `Zone.Identifier` stream (`ZoneId=3`), so SmartScreen and Office treat it as
+  coming from the internet. Electron wires up no quarantine service, and
+  Chromium's download code (`components/download/internal/common/base_file.cc`,
+  `AnnotateWithSourceInformation`) then falls back to writing the stream
+  directly on Windows. Turbo downloads bypass Chromium, so
+  `src/main/downloads.js` writes the same stream for them.
+- **macOS quarantine.** The same fallback does nothing on macOS, so Electron
+  sets no `com.apple.quarantine` attribute. Biclutch adds it to every finished
+  download with `/usr/bin/xattr`, so Gatekeeper checks downloaded apps.
+- **Programs.** The downloads page marks files that run code when opened
+  (exe, msi, bat, cmd, scr, ps1, vbs, js, jar, sh, AppImage, deb, rpm, apk,
+  dmg, pkg and a few more, `DANGEROUS_EXTENSIONS` in `downloads.js`) and
+  warns before opening one.
+- **Agent downloads.** A download from a tab an agent holds waits, paused,
+  for the person to allow it in the tab's agent bar (asked even with "Ask
+  before risky actions" off), under a `.biclutch-pending` name until allowed;
+  a refused or unanswered one (45 s) is cancelled and deleted. That covers a
+  tab whose first navigation is the download (`open_tab` straight to a file,
+  a `target=_blank` link to one): the agent's grant counts, not the tab's
+  URL, which is still empty, and the agent bar shows for that tab though
+  the agent can't use it. A download that starts in the minute after the
+  agent let go of a tab (it released the tab, or the tab left the site; a
+  server can answer the agent's click late) waits and is asked about the
+  same way, in that tab's agent bar, worded as one that started after the
+  agent let go. So does one in a tab a page opened while the agent was
+  acting on it, at an address agents may not use (a blocked site, a user
+  name in the URL): the agent gets nothing from that tab, and the question
+  says a page the agent was using opened it. If the tab has closed, or
+  Biclutch is in Just browse, such a download is cancelled, as there is
+  nowhere to ask. The bridge's `agentCaused(tabId)` says which downloads
+  those are; it is off when the person ended the agent's access (took the
+  tab back or over, or turned agent mode off while the agent held it).
+  Their records carry `maybeAgent: true` and `byAgent: false`, so
+  `list_downloads` never shows them to the agent. A download question
+  showing when the agent releases the tab, or the tab leaves the site,
+  stays with its time left (no answer is still a no), now saying the agent
+  let go of the tab; the tab closing, the person taking it back or over, or
+  Just browse cancel it. A
+  page opening a tab on its own more than 5 s after the agent's last action
+  is not covered yet (`tabs.js` would have to call `popupOpened`). "Save
+  Image" in the page's menu is the person's own download: it marks that one
+  URL from that tab for 5 s (`markPersonDownload`), and that download is
+  not asked about.
+
+Both marks are written by code that can't be tested on Linux; check them on
+a Windows and a macOS machine before a release (`Get-Item <file> -Stream
+Zone.Identifier`, `xattr -l <file>`).
+
+### Privacy defaults
+
+What Settings > Privacy and the session setup in `src/main/main.js` do, and
+how each was checked (`scripts/smoke-hardening.js` runs them in the app):
+
+- **WebRTC** (`privacy.webrtc`, default `protect`): every tab and the panel
+  get `setWebRTCIPHandlingPolicy('default_public_interface_only')`. Without it
+  Electron put every local address (LAN, VPN, container bridges, IPv6 ULA) in
+  ICE host candidates, readable by any page with no permission; with it a
+  page sees no host candidates, only a STUN server's view of the public
+  address when it uses one. Changing the setting applies to the next
+  RTCPeerConnection in open tabs.
+- **Permissions**: a permission check handler answers "denied" for sensors
+  (motion, orientation), idle detection, window management, local fonts,
+  clipboard reads and USB, HID, serial, Bluetooth and NFC. Without one,
+  Electron answers "granted" to every check, and `queryLocalFonts()` listed
+  every installed font that way. Requests for those were already refused; the
+  device choosers cancel and Web Bluetooth (which picks the first device
+  unless told not to) is refused. Camera, microphone, location, notifications
+  and MIDI still ask, as before.
+- **Battery**: no permission gates `navigator.getBattery()` and no response
+  header (`Permissions-Policy: battery=()` was tried) turns it off, so a
+  session preload (`src/main/privacy-preload.js`) deletes it in every frame
+  that loads a page, before page scripts run. Preloads don't run in an
+  iframe a script creates without loading a page (about:blank), so such a
+  frame still has it; patching the iframe getters would put a detectable
+  non-native getter on every page and `window.frames[i]` would still reach
+  the frame, so that gap is left.
+- **Third-party cookies** (`privacy.thirdPartyCookies`, default `allow`, so
+  single sign-on and embedded sign-in keep working): `block` removes `Cookie`
+  from cross-site subresource, frame, fetch and WebSocket requests and
+  `Set-Cookie` from their responses, through the session's
+  `onBeforeSendHeaders` / `onHeadersReceived` hooks, from the next request
+  (top-level navigations keep their cookies). A third-party frame's own
+  `document.cookie` never passes through webRequest, so when Biclutch starts
+  with `block` saved it also starts Chromium with
+  `--test-third-party-cookie-phaseout`, which makes the network service
+  refuse third-party cookies everywhere, scripts included (checked on
+  Electron 43: with it the frame's `document.cookie` was empty). Chromium
+  only reads that switch at launch, so after a change Settings says a
+  restart is needed: turned on, requests are stripped at once and frames'
+  scripts follow after a restart; turned off after a launch with `block`,
+  third-party cookies stay blocked everywhere until Biclutch restarts. The
+  switch is meant for testing and may disappear from a later Chromium; the
+  webRequest stripping keeps working without it. Electron's
+  `ForceThirdPartyCookieBlocking` feature flag had no effect.
+- **Update check** (`privacy.updateCheck`, default off): see PRIVACY.md.
+  `src/main/hardening.js` `UpdateChecker` does nothing while it is off, not
+  even from its timers; when on it sends one GET to
+  `api.github.com/repos/Dhiva-Labs/Biclutch/releases/latest` at most once a
+  day, from an in-memory session with no cookies or cache, with only
+  `Accept`, `User-Agent: Biclutch` and a fixed `Accept-Language: en` (plus
+  the headers Chromium's network stack always adds: `Accept-Encoding` and
+  `Sec-Fetch-*`), and builds the release link from the checked tag. While the repository is
+  private GitHub answers 404 and Settings shows "Couldn't check for updates";
+  it tries again a day later.
+
+### macOS
+
+`npm run dist` on a Mac builds a .dmg and a .zip for that Mac's CPU. There
+is no Apple Developer ID yet: `package.json` > `build.mac` sets
+`identity: "-"`, so electron-builder signs the app ad hoc (which also
+re-signs it after the fuses change the binary; Apple silicon refuses to run
+an unsigned or wrongly signed binary), with `hardenedRuntime: false` and
+`notarize: false`. Gatekeeper blocks the first launch of a downloaded copy:
+open it once from System Settings > Privacy & Security > Open Anyway. To
+ship properly, get a Developer ID certificate, remove `identity`, turn
+`hardenedRuntime` back on with the entitlements Electron needs, and notarize.
+
+The Obscura engine has no pinned macOS build (`scripts/fetch-obscura.js`), so
+macOS packages are built without it and background mode reports the engine
+is not installed; everything else works. The CI job builds on `macos-15`
+(arm64) and `macos-15-intel` (x64) runners. None of the macOS steps can be
+checked on Linux: try the first CI run's packages on a Mac.
 
 ### Snap
 
@@ -293,8 +464,14 @@ Jobs:
 |---|---|---|
 | Linux x64 | `ubuntu-24.04` | `npm ci`, `npm test`, the in-app smoke run under Xvfb, `npm run build:obscura`, `npm run dist`, check every native binary is x64 and the unpacked app, .deb and .tar.gz each have an executable Obscura and `THIRD_PARTY_NOTICES.md`, upload the packages |
 | Linux arm64 | `ubuntu-24.04-arm` | the same, for arm64 |
-| Windows x64 | `windows-latest` | `core.autocrlf false` (LF checkout), `npm ci`, `npm test`, `npm run build:obscura`, `npm run dist`, check the app is x64 and has Obscura and `THIRD_PARTY_NOTICES.md`, upload the installer |
+| Windows x64 | `windows-latest` | `core.autocrlf false` (LF checkout), `npm ci`, `npm test`, `npm run build:obscura`, `npm run dist`, check the app is x64 and has Obscura and `THIRD_PARTY_NOTICES.md`, check the fuses, upload the installer |
+| macOS arm64 | `macos-15` | `npm ci`, `npm test`, `npm run dist` (no Obscura), check the .dmg and .zip exist, the app is arm64, its ad-hoc signature verifies and the fuses are set, upload the packages |
+| macOS x64 | `macos-15-intel` | the same, for x64 |
 | Draft GitHub release | `ubuntu-24.04` | tags only: collects all packages, adds `SHA256SUMS` and creates a **draft** release |
+
+The Linux jobs also check the fuses of the unpacked app and run the packaged
+`biclutch --mcp-stdio` once (with `--password-store=basic` and a profile of
+its own), which must answer `initialize` with a JSON-RPC line.
 
 Details:
 
@@ -308,15 +485,15 @@ Details:
   native binary in the unpacked app, the .deb and the .tar.gz, so an arm64
   package can never ship an x64 Electron.
 - Packages are kept for 14 days as the `biclutch-linux-x64`,
-  `biclutch-linux-arm64` and `biclutch-windows-x64` artifacts. A manual run
-  stops there.
+  `biclutch-linux-arm64`, `biclutch-windows-x64`, `biclutch-macos-arm64` and
+  `biclutch-macos-x64` artifacts. A manual run stops there.
 - The release job is the only one with write access to the repository. It
   creates the release as a draft, so nothing is public until a person
   publishes it. Run again on the same tag, it replaces the files of a draft
   and refuses to touch a release that is already published.
 - CI does not build the snap or upload to any store.
-- In a private repository, Windows and Linux arm64 runners use minutes at
-  their own rates. If `ubuntu-24.04-arm` is not available on the account's
+- In a private repository, Windows, macOS and Linux arm64 runners use
+  minutes at their own rates (macOS ones cost the most). If `ubuntu-24.04-arm` is not available on the account's
   plan, the arm64 job waits for a runner: change its label or remove it from
   the matrix.
 

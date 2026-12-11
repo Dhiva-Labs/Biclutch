@@ -356,6 +356,12 @@ svg { display: block; }
   font-size: 12px; font-weight: 600; background: var(--agent); color: var(--agent-on);
 }
 #agentbar-takeback:hover { filter: brightness(1.08); }
+/* Take over: on a tab the agent opened, in place of Take back. */
+#agentbar-takeover {
+  flex: none; height: 22px; padding: 0 12px; border-radius: 11px;
+  font-size: 12px; font-weight: 600; background: var(--agent); color: var(--agent-on);
+}
+#agentbar-takeover:hover { filter: brightness(1.08); }
 /* The agent is waiting for the person's yes or no before a risky action.
    Deny takes the Take back button's place, so a reflex click lands on no. */
 #agentbar.ask {
@@ -443,6 +449,52 @@ svg { display: block; }
 .switch input:checked + .knob { background: var(--accent); }
 .switch input:checked + .knob::after { transform: translateX(16px); }
 .switch input:focus-visible + .knob { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* The full text of a question about an upload, a download or a frame from
+   another site, under the agent bar while it waits for Allow or Deny. It
+   stacks above toasts, so a toast (one the agent caused, say) never covers
+   the site in its head. */
+#ask-details {
+  position: absolute; top: 2px; left: 12px; width: min(640px, calc(100vw - 24px)); z-index: 1;
+  background: var(--pop-bg); border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border)); border-radius: 12px;
+  box-shadow: var(--pop-shadow); padding: 10px 14px; font-size: 12.5px;
+}
+/* The head names the site an upload goes to: it wraps, never scrolls or ellipsizes. */
+.ad-head { font-weight: 600; margin-bottom: 6px; color: var(--warn); overflow-wrap: anywhere; }
+.ad-text {
+  white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; max-height: 220px; overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.45;
+}
+.ad-foot { margin-top: 8px; font-size: 11.5px; color: var(--fg-dim); }
+
+/* The background tabs menu, under the "N in background" chip. */
+#bg-menu {
+  position: absolute; top: 2px; width: 340px;
+  background: var(--pop-bg); border: 1px solid var(--border); border-radius: 14px;
+  box-shadow: var(--pop-shadow); padding: 10px 10px 8px;
+}
+.bm-head { font-weight: 600; font-size: 12.5px; padding: 2px 6px 8px; }
+.bm-row { display: flex; align-items: center; gap: 8px; padding: 6px; border-radius: 9px; }
+.bm-row:hover { background: var(--tab-hover); }
+.bm-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; border: 2px solid var(--agent); }
+.bm-row.busy .bm-dot { background: var(--agent); }
+.bm-row.ask .bm-dot { background: var(--warn); border-color: var(--warn); }
+.bm-text { flex: 1; min-width: 0; }
+.bm-title, .bm-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bm-title { font-size: 12.5px; font-weight: 500; }
+.bm-sub { font-size: 11.5px; color: var(--fg-dim); }
+.bm-row.ask .bm-sub { color: var(--warn); font-weight: 600; }
+.bm-row button {
+  flex: none; height: 22px; padding: 0 10px; border-radius: 11px; font-size: 11.5px; font-weight: 600;
+}
+.bm-takeover { background: var(--agent); color: var(--agent-on); }
+.bm-takeover:hover:not(:disabled) { filter: brightness(1.08); }
+.bm-stop { border: 1px solid var(--border); color: var(--fg); }
+.bm-stop:hover:not(:disabled) { background: var(--tab-hover); }
+.bm-foot { display: flex; justify-content: flex-end; padding-top: 6px; }
+.bm-foot button { color: var(--accent); font-weight: 600; font-size: 12px; padding: 4px 8px; border-radius: 6px; }
+.bm-foot button:hover { background: var(--accent-soft); }
+#toolbar > #btn-agent-bg.open { box-shadow: inset 0 0 0 1px var(--agent); }
 
 #toast {
   position: absolute; top: 8px; left: 50%; transform: translateX(-50%);

@@ -23,6 +23,12 @@ const NOT_RUNNING_DETAILS = {
   'bad-settings': 'The settings file is not valid JSON.',
   'unreadable-settings': 'Could not read the settings file: EISDIR: illegal operation on a directory, read',
   refused: 'Connection refused on 127.0.0.1:23456.',
+  'no-server-file': 'No agent-server.json next to the settings file: Biclutch\'s agent server is not listening.',
+  'server-gone': 'The Biclutch process in agent-server.json (pid 4242) is not running.',
+  'server-port': 'agent-server.json names port 23457, but the settings file says 23456.',
+  'server-bad-json': 'agent-server.json is not valid JSON.',
+  'server-no-pid': 'agent-server.json has no valid pid.',
+  'server-unreadable': 'Could not read agent-server.json: EACCES: permission denied, open \'/nowhere/Biclutch/agent-server.json\'',
   'not-running-plain': null,
 };
 

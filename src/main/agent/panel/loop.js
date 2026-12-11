@@ -24,8 +24,6 @@ const GENERIC_ERROR = 'Something went wrong.';
 const MAX_ARG_CHARS = 200;
 const MAX_SUMMARY_CHARS = 300;
 const MAX_NAME_CHARS = 100;
-const MAX_TITLE_CHARS = 120;
-const MAX_URL_CHARS = 300;
 const MAX_ERROR_CHARS = 500;
 const MAX_ARG_DEPTH = 6;
 const MIN_REDACT_KEY = 8;
@@ -41,10 +39,6 @@ function clip(text, max) {
   const code = s.charCodeAt(end - 1);
   if (code >= 0xd800 && code <= 0xdbff) end -= 1; // do not split a surrogate pair
   return s.slice(0, end) + '…';
-}
-
-function oneLine(value) {
-  return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
 }
 
 /** A copy of tool arguments for the panel, with every string cut at MAX_ARG_CHARS. */
@@ -63,39 +57,20 @@ function clipArgs(value, depth = 0) {
   return out;
 }
 
-/** The URL as shown to the model: user name and password are removed. */
-function displayUrl(url) {
-  const raw = oneLine(url);
-  if (!raw) return '';
-  try {
-    const u = new URL(raw);
-    if (!u.username && !u.password) return raw;
-    u.username = '';
-    u.password = '';
-    return u.href;
-  } catch {
-    return raw;
-  }
-}
-
 /**
  * The short line added before the person's message, such as
- * `[Current tab 12: "Inbox" https://mail.example.com: handed over]`. The title
- * and address are left out for a tab the assistant cannot use: they would only
- * tell the provider about a page the person has not handed over.
+ * `[Current tab 12: handed over]`. It holds only what Biclutch itself knows
+ * (the tab id and the assistant's access), never the tab's title or address:
+ * the page sets those, and in the person's turn they would read as the
+ * person's own words. The model gets them as tool results instead (list_tabs,
+ * snapshot), where page text belongs.
  */
 function tabPreamble(tabContext) {
   if (!tabContext || typeof tabContext !== 'object') return '';
   const { tabId } = tabContext;
   if (!Number.isInteger(tabId) || tabId < 1) return '';
-  const access = ACCESS_LABELS.get(tabContext.access);
-  if (!access) return `[Current tab ${tabId}: not handed over]`;
-  const parts = [`Current tab ${tabId}:`];
-  const title = oneLine(tabContext.title);
-  if (title) parts.push(JSON.stringify(clip(title, MAX_TITLE_CHARS)));
-  const url = displayUrl(tabContext.url);
-  if (url) parts.push(clip(url, MAX_URL_CHARS));
-  return `[${parts.join(' ')}: ${access}]`;
+  const access = ACCESS_LABELS.get(tabContext.access) || 'not handed over';
+  return `[Current tab ${tabId}: ${access}]`;
 }
 
 function errorText(err, fallback) {

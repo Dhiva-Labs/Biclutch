@@ -56,13 +56,16 @@ use the Extensions page in Claude Desktop's settings.
 3. Ask Claude, for example: "In Biclutch, check my open orders on the tab I
    handed you."
 
-Claude gets 13 tools: `list_tabs`, `open_tab`, `navigate`, `snapshot`,
+Claude gets 22 tools: `list_tabs`, `open_tab`, `navigate`, `snapshot`,
 `click`, `type`, `press_key`, `select_option`, `scroll`, `read_page`,
-`wait_for`, `screenshot` and `release_tab`. A click or key press that would
-buy, pay, send, post, delete or agree to something asks you in Biclutch
-first, unless you turned off **Ask before risky actions** in Biclutch's
-**Settings > Agents**. Claude never types into password, one-time-code or
-payment card fields and does not see their values.
+`wait_for`, `screenshot`, `release_tab`, `fill_form`, `upload_file`,
+`click_at`, `hover`, `drag`, `find`, `handle_dialog`, `list_downloads` and
+`bring_to_front`. A click, key press, drop or dialog answer that would buy,
+pay, send, post, delete or agree to something asks you in Biclutch first,
+unless you turned off **Ask before risky actions** in Biclutch's **Settings >
+Agents**. Uploading a file always asks you, whatever that setting says, and
+`fill_form` never submits a form. Claude never types into password,
+one-time-code or payment card fields and does not see their values.
 
 Start Biclutch in Browse with agents mode before Claude Desktop. Claude
 Desktop connects to the extension when it starts. If Biclutch was closed or in
@@ -88,6 +91,10 @@ Desktop on that page.
 - Claude Desktop's logs are in `~/Library/Logs/Claude` on macOS and
   `%LOCALAPPDATA%\Claude\logs` on Windows. The bridge writes its messages,
   prefixed `[biclutch-mcp]`, to the server's `mcp-server-*.log`.
+- If Biclutch is open in Browse with agents mode and the log still says
+  `agent-server.json` is missing, names a process that is not running, or
+  names another port, restart Biclutch. The bridge sends the token only to a
+  Biclutch that this file shows is running.
 
 ## For maintainers
 

@@ -92,6 +92,10 @@ async function main() {
   const settingsFile = path.join(runDir, 'biclutch-profile', 'settings.json');
   fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
   fs.writeFileSync(settingsFile, JSON.stringify({ mode: 'agents', agents: { port, token } }), { mode: 0o600 });
+  // As a Biclutch whose MCP server is listening writes it: the bridge sends
+  // the token only when this names a live process (this one) and the port.
+  fs.writeFileSync(path.join(path.dirname(settingsFile), 'agent-server.json'),
+    JSON.stringify({ pid: process.pid, port, startedAt: Date.now() }), { mode: 0o600 });
 
   fs.writeFileSync(path.join(userData, 'User', 'settings.json'), JSON.stringify({
     'biclutch.command': process.execPath,

@@ -250,6 +250,10 @@ test('Claude Code installs the plugin and connects to its server', { skip: e2eSk
   t.after(() => server.stop());
   const settingsFile = path.join(dir, 'settings.json');
   fs.writeFileSync(settingsFile, JSON.stringify({ mode: 'agents', agents: { port, token } }), { mode: 0o600 });
+  // Like a Biclutch whose MCP server is listening: agent-server.json next to
+  // the settings names a live process (this one) and the settings' port. The
+  // bridge sends the token only then.
+  fs.writeFileSync(path.join(dir, 'agent-server.json'), JSON.stringify({ pid: process.pid, port, startedAt: Date.now() }), { mode: 0o600 });
 
   const runner = path.join(dir, 'bridge.js');
   fs.writeFileSync(runner, [

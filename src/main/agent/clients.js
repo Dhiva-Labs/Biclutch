@@ -560,7 +560,10 @@ function readToml(file, label) {
   try {
     raw = fs.readFileSync(file);
   } catch (err) {
-    if (err.code === 'ENOENT') return { exists: false, raw: null, text: '', parsed: parseToml('') };
+    if (err.code === 'ENOENT') {
+      config.refuseBrokenLink(file, label);
+      return { exists: false, raw: null, text: '', parsed: parseToml('') };
+    }
     throw err;
   }
   const text = raw.toString('utf8');
@@ -787,6 +790,8 @@ const APPS = [
       if (place.platform === 'win32') {
         const local = envDir(place, 'LOCALAPPDATA') || place.p.join(place.home, 'AppData', 'Local');
         out.push(place.p.join(local, 'AnthropicClaude'));
+        // The Microsoft Store build: %LOCALAPPDATA%\Packages\Claude_<publisher id>.
+        out.push(...config.claudePackageDirs(local));
       }
       return out;
     },
