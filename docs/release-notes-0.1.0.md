@@ -26,7 +26,9 @@ ever getting your passwords or cookies.
 - **No DRM**, so Netflix, Spotify and similar services do not play.
 - **Background tabs** work well on about 9 of 22 sites tested; the agent can
   fall back to a normal tab.
-- Installers are not code-signed, so Windows and macOS warn on first launch.
+- **Linux only for now** (x64 and arm64: .deb, AppImage and .tar.gz). Windows
+  and macOS installers are not included, because the test suite does not pass
+  on those systems yet.
 
 A version on a real browser engine that removes the first three limits is
 planned as a separate project: see `docs/next-engine-plan.md`.

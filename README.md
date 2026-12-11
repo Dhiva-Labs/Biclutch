@@ -153,6 +153,8 @@ Biclutch is built on Electron, which some services do not accept:
 - Google refuses sign-in, so sign in to Google in another browser.
 - Some YouTube videos stop mid-play with "Something went wrong".
 - There is no DRM, so Netflix, Spotify and similar services do not play.
+- Release 0.1.0 has Linux installers only; Windows and macOS builds are not
+  ready yet.
 
 See `docs/release-notes-0.1.0.md`. A version on a real browser engine that
 removes these limits is planned as a separate project
