@@ -108,8 +108,10 @@ test('formatTabs lists tabId, access, title and url', () => {
     { tabId: 15, title: 'Say "hi"', url: 'https://hi.example/', access: 'agent' },
     { tabId: 16, title: '', url: '', access: 'agent' },
   ]);
+  // The bridge does not record which agent opened a tab: another agent's
+  // tabs (the built-in assistant's too) are listed the same way.
   assert.equal(text, [
-    'Tabs you can use (shared = handed to you by the person, agent = opened by you):',
+    'Tabs you can use (shared = handed to you by the person, agent = opened by an agent, you or another):',
     '- tabId 12 (shared) "Example Domain" https://example.com/',
     '- tabId 15 (agent) "Say \\"hi\\"" https://hi.example/',
     '- tabId 16 (agent) "(untitled)"',
@@ -188,7 +190,7 @@ test('formatBytes, formatMatches and formatDownloads', () => {
   assert.equal(formatMatches('Sign in', { matches: [] }), 'No visible element contains "Sign in".');
   assert.equal(formatMatches('Sign in', { matches: [{ ref: 'e3', role: 'button', name: 'Sign in' }], more: true }),
     'Found 1 element containing "Sign in":\n[e3] button "Sign in"\n--- more matches were left out: give longer text, or take a snapshot ---');
-  assert.equal(formatDownloads([]), 'No downloads were caused by tabs you could use.');
+  assert.equal(formatDownloads([]), 'No downloads by agents in this run of Biclutch.');
   assert.equal(formatDownloads([{ filename: 'a "b".txt', size: 0, state: 'interrupted', path: '' }]),
-    'Downloads caused by tabs you could use (newest first):\n- "a \\"b\\".txt" (unknown size, failed) saved to (not saved)');
+    'Downloads by agents in this run of Biclutch (newest first):\n- "a \\"b\\".txt" (unknown size, failed) not saved');
 });

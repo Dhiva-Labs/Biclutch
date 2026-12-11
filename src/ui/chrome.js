@@ -12,6 +12,7 @@ const findbar = $('findbar');
 const findInput = $('find-input');
 const shieldPanel = $('shield-panel');
 const toastEl = $('toast');
+const focusPark = $('focus-park');
 const agentBtn = $('btn-agent');
 const agentBgBtn = $('btn-agent-bg');
 const agentBgCount = $('agent-bg-count');
@@ -1099,6 +1100,15 @@ biclutch.on('active:update', renderActive);
 biclutch.on('chrome:focus-omni', () => { omniEditing = true; omni.focus(); omni.select(); });
 biclutch.on('chrome:blur-omni', () => { omniEditing = false; closeSuggestions(); closeShieldPanel(); closeBgMenu(); renderOmniDisplay(); });
 biclutch.on('chrome:find-open', openFind);
+// The agent brought a tab forward: keyboard focus waits on an element that
+// acts on no key, never the address bar (Enter there would load what the
+// person typed in the agent's tab) or an agent bar button, until the person
+// clicks where they want to type.
+biclutch.on('chrome:park-focus', () => {
+  const was = document.activeElement;
+  if (was && was !== document.body && was !== focusPark && typeof was.blur === 'function') was.blur();
+  focusPark.focus({ preventScroll: true });
+});
 biclutch.on('find:result', ({ matches, active }) => {
   $('find-count').textContent = matches ? `${active}/${matches}` : '0/0';
 });

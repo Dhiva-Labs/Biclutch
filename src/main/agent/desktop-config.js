@@ -10,7 +10,9 @@
 // Every edit changes one member of one top-level object (mcpServers,
 // servers, context_servers) and leaves every other byte of the file as it
 // was. An existing file is copied to `<file>.bak` first and replaced
-// atomically. A file that does not parse is never written.
+// atomically. A file that does not parse is never written. The backup leaves
+// out a `biclutch` entry that holds a credential (an HTTP entry's token), and
+// a symlinked config's backup goes next to the file the link points to.
 
 const fs = require('fs');
 const os = require('os');
@@ -25,6 +27,12 @@ const DESKTOP_LABEL = 'Claude Desktop';
 // Other servers' entries often carry API keys in `env`, so new files are private.
 const NEW_FILE_MODE = 0o600;
 const NEW_DIR_MODE = 0o700;
+// What makes an MCP server entry hold a credential: a key that carries HTTP
+// headers or a token, or a bearer value in any string (a wrapper command's
+// `--header "Authorization: Bearer ..."` argument, say).
+const CREDENTIAL_KEY = /^(headers|http_headers|bearer_token|authorization|token)$/i;
+const BEARER_VALUE = /\bbearer\s+\S/i;
+const MAX_ENTRY_DEPTH = 16;
 
 function invalidJsonMessage(label) {
   return `${label}'s config file isn't valid JSON; fix it first.`;
@@ -326,6 +334,52 @@ function desktopStatus({ configPath, command, args } = {}) {
   return status;
 }
 
+/**
+ * Whether an MCP server entry holds a credential: headers, a token, or a
+ * bearer value anywhere in it. Nesting too deep to check counts as yes.
+ */
+function holdsCredential(value, depth = 0) {
+  if (depth > MAX_ENTRY_DEPTH) return true;
+  if (typeof value === 'string') return BEARER_VALUE.test(value);
+  if (Array.isArray(value)) return value.some((v) => holdsCredential(v, depth + 1));
+  if (isPlainObject(value)) {
+    return Object.keys(value).some((k) => CREDENTIAL_KEY.test(k) || holdsCredential(value[k], depth + 1));
+  }
+  return false;
+}
+
+/**
+ * The text a backup of the JSON config `text` gets instead of a byte for
+ * byte copy, or null when the copy is fine: the file without its
+ * `<container>.<name>` entry when that entry holds a credential, so a token
+ * Connect or Disconnect takes out of the file is not kept in `<file>.bak`.
+ * Every other byte stays when the entry can be cut out in place; otherwise
+ * the backup is the parsed data without the entry, never the original.
+ * Throws the "isn't valid JSON" message for text that does not parse.
+ */
+function jsonBackupText(text, opts) {
+  const o = optionsOf(opts);
+  const data = parseConfig(text, o);
+  const servers = data[o.container];
+  if (!isPlainObject(servers) || !hasOwn(servers, o.name) || !holdsCredential(servers[o.name])) return null;
+  delete servers[o.name];
+  return textWithoutEntry(text, data, o) ?? `${JSON.stringify(data, null, 2)}\n`;
+}
+
+/**
+ * Where the backup of `file` goes: `<file>.bak`, or, when `file` is a
+ * symbolic link, `<target>.bak` beside the file it points to. The copy keeps
+ * the target's permission bits, so it must sit behind the same folder: a
+ * private dotfiles folder protects the target, not the link's folder.
+ */
+function backupPath(file, target) {
+  let link = false;
+  try {
+    link = fs.lstatSync(file).isSymbolicLink();
+  } catch { /* gone since it was read: the usual name */ }
+  return link ? `${target}.bak` : `${file}.bak`;
+}
+
 /** Writes through a tmp file in the same folder and renames it into place. */
 function writeFileAtomic(file, data, mode) {
   const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
@@ -349,11 +403,13 @@ function writeFileAtomic(file, data, mode) {
 }
 
 /**
- * Copies `file` byte for byte to `<file>.bak`, with the same permission bits,
- * before something else (Biclutch or another app's command) changes it.
- * Returns the backup path, or '' when there is no file.
+ * Copies `file` byte for byte to its backup (see backupPath()), with the same
+ * permission bits, before something else (Biclutch or another app's command)
+ * changes it. `scrub(text)`, when given, returns the text to keep instead
+ * (jsonBackupText(), say), or null for the plain copy; when it throws,
+ * nothing is written. Returns the backup path, or '' when there is no file.
  */
-function backupFile(file) {
+function backupFile(file, scrub) {
   let raw;
   let target;
   try {
@@ -363,16 +419,18 @@ function backupFile(file) {
     if (err.code === 'ENOENT') return '';
     throw err;
   }
-  const backup = `${file}.bak`;
-  writeFileAtomic(backup, raw, fs.statSync(target).mode & 0o777);
+  const kept = typeof scrub === 'function' ? scrub(raw.toString('utf8')) : null;
+  const backup = backupPath(file, target);
+  writeFileAtomic(backup, kept === null || kept === undefined ? raw : kept, fs.statSync(target).mode & 0o777);
   return backup;
 }
 
 /**
- * Replaces the config with `text`. An existing file is first copied byte for
- * byte to `<configPath>.bak`, and keeps its permission bits. A symlinked
- * config is written through to its target so the link survives. Returns the
- * backup path, or '' for a new file.
+ * Replaces the config with `text`. An existing file is first copied to its
+ * backup (see backupPath()) with the same permission bits: byte for byte, or
+ * `cfg.backup` when given (the original with a credential left out). A
+ * symlinked config is written through to its target so the link survives.
+ * Returns the backup path, or '' for a new file.
  */
 function writeConfig(configPath, cfg, text) {
   if (!cfg.exists) {
@@ -382,8 +440,9 @@ function writeConfig(configPath, cfg, text) {
   }
   const target = fs.realpathSync(configPath);
   const mode = fs.statSync(target).mode & 0o777;
-  const backup = `${configPath}.bak`;
-  writeFileAtomic(backup, cfg.raw, mode);
+  const backup = backupPath(configPath, target);
+  const kept = cfg.backup === null || cfg.backup === undefined ? cfg.raw : cfg.backup;
+  writeFileAtomic(backup, kept, mode);
   writeFileAtomic(target, text, mode);
   return backup;
 }
@@ -405,6 +464,7 @@ function setJsonEntry({ configPath, entry, ...rest } = {}) {
   if (cfg.exists && util.isDeepStrictEqual(data[o.container][o.name], value)) {
     return { ...jsonEntryStatus({ configPath, ...o }), backup: '', changed: false };
   }
+  if (cfg.exists) cfg.backup = jsonBackupText(cfg.text, o);
   data[o.container][o.name] = value;
   const serialized = `${JSON.stringify(data, null, 2)}\n`;
   let text = serialized;
@@ -429,6 +489,7 @@ function removeJsonEntry({ configPath, ...rest } = {}) {
   if (!cfg.exists || !isPlainObject(servers) || !hasOwn(servers, o.name)) {
     return { ...jsonEntryStatus({ configPath, ...o }), backup: '', changed: false };
   }
+  cfg.backup = jsonBackupText(cfg.text, o);
   delete servers[o.name];
   let text = textWithoutEntry(cfg.text, cfg.data, o);
   if (text === null) {
@@ -842,6 +903,9 @@ module.exports = {
   writeFileAtomic,
   writeConfig,
   backupFile,
+  backupPath,
+  holdsCredential,
+  jsonBackupText,
   envValue,
   invalidJsonMessage,
   notObjectMessage,

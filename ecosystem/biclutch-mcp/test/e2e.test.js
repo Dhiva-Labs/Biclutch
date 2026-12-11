@@ -12,7 +12,9 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
-const { NOT_RUNNING, TOKEN_REJECTED } = require('../lib/stdio-bridge');
+const {
+  NOT_RUNNING, TOKEN_REJECTED, NOT_VERIFIED, HELLO_PATH, HELLO_LABEL,
+} = require('../lib/stdio-bridge');
 const { version } = require('../package.json');
 
 const BIN = path.join(__dirname, '..', 'bin', 'biclutch-mcp.js');
@@ -123,7 +125,16 @@ const FAKE_TOOLS = [{
 }];
 
 // A stand-in for Biclutch's HTTP MCP endpoint, with the same front-door rules.
-const fake = { server: null, port: 0, token: '', requests: [] };
+// It answers the bridge's server check (POST /mcp-hello) with a proof made
+// from its token, or from `helloToken` when a test sets one; checks are
+// recorded in `hellos`, everything else in `requests`.
+const fake = { server: null, port: 0, token: '', helloToken: null, requests: [], hellos: [] };
+
+function proofFor(token, nonceHex) {
+  return crypto.createHmac('sha256', Buffer.from(token, 'utf8'))
+    .update(Buffer.concat([Buffer.from(nonceHex, 'hex'), Buffer.from(HELLO_LABEL, 'utf8')]))
+    .digest('hex');
+}
 
 before(async () => {
   fake.server = http.createServer((req, res) => {
@@ -133,13 +144,19 @@ before(async () => {
       const body = Buffer.concat(chunks).toString('utf8');
       let msg = null;
       try { msg = JSON.parse(body); } catch { /* recorded as null */ }
-      fake.requests.push({ method: req.method, url: req.url, headers: req.headers, msg });
       const send = (status, data, headers = {}) => {
         const text = data === undefined ? '' : JSON.stringify(data);
         res.writeHead(status, { 'Content-Length': Buffer.byteLength(text), ...(data === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers });
         res.end(text);
       };
       const fail = (status, message) => send(status, { jsonrpc: '2.0', id: null, error: { code: -32000, message } });
+      if (req.method === 'POST' && req.url === HELLO_PATH && req.headers.host === `127.0.0.1:${fake.port}` && req.headers.origin === undefined) {
+        fake.hellos.push({ headers: req.headers, msg });
+        const nonce = msg && typeof msg.nonce === 'string' && /^[0-9a-f]{64}$/.test(msg.nonce) ? msg.nonce : null;
+        if (!nonce) return fail(400, 'Bad request.');
+        return send(200, { proof: proofFor(fake.helloToken || fake.token, nonce) });
+      }
+      fake.requests.push({ method: req.method, url: req.url, headers: req.headers, msg });
       if (req.method !== 'POST' || req.url !== '/mcp') return fail(404, 'Not found.');
       if (req.headers.host !== `127.0.0.1:${fake.port}`) return fail(403, 'Bad Host.');
       if (req.headers.origin !== undefined) return fail(403, 'Origin not allowed.');
@@ -261,16 +278,38 @@ test('without agent-server.json from a live Biclutch on that port, the token is 
   }
 });
 
-test('a rejected token is reported, and the token is not logged', async () => {
+test('a token the server cannot prove it knows is never sent, and it is not logged', async () => {
   fake.token = newToken();
   fake.requests = [];
+  fake.hellos = [];
   const stale = newToken();
   const settingsFile = writeSettings(agentsSettings(fake.port, stale));
   const run = await runBin({ env: { BICLUTCH_SETTINGS: settingsFile }, messages: [initialize(1)] });
   assert.strictEqual(run.code, 0, run.stderr);
-  assert.deepStrictEqual(jsonLines(run.stdout), [{ jsonrpc: '2.0', id: 1, error: { code: -32000, message: TOKEN_REJECTED } }]);
-  assert.strictEqual(fake.requests.length, 1);
+  assert.deepStrictEqual(jsonLines(run.stdout), [{ jsonrpc: '2.0', id: 1, error: { code: -32000, message: NOT_VERIFIED } }]);
+  assert.strictEqual(fake.requests.length, 0, 'the token went nowhere');
+  assert.ok(fake.hellos.length >= 1);
+  for (const h of fake.hellos) assert.strictEqual(h.headers.authorization, undefined);
   assert.ok(!run.stdout.includes(stale) && !run.stderr.includes(stale));
+});
+
+test('a rejected token is reported, and the token is not logged', async () => {
+  // The server proved it knows the settings' token, then turned it down (it
+  // changed in between).
+  fake.token = newToken();
+  const stale = newToken();
+  fake.helloToken = stale;
+  fake.requests = [];
+  try {
+    const settingsFile = writeSettings(agentsSettings(fake.port, stale));
+    const run = await runBin({ env: { BICLUTCH_SETTINGS: settingsFile }, messages: [initialize(1)] });
+    assert.strictEqual(run.code, 0, run.stderr);
+    assert.deepStrictEqual(jsonLines(run.stdout), [{ jsonrpc: '2.0', id: 1, error: { code: -32000, message: TOKEN_REJECTED } }]);
+    assert.strictEqual(fake.requests.length, 1);
+    assert.ok(!run.stdout.includes(stale) && !run.stderr.includes(stale));
+  } finally {
+    fake.helloToken = null;
+  }
 });
 
 test('a line that is not JSON gets a parse error and the next message still works', async () => {

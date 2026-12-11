@@ -398,11 +398,15 @@ test('install writes through a symlinked config and keeps the link', { skip: !PO
   writeConfig(real, JSON.stringify(OTHER), 0o600);
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   fs.symlinkSync(real, configPath);
-  installDesktopEntry({ configPath, command: COMMAND, args: ARGS });
+  const result = installDesktopEntry({ configPath, command: COMMAND, args: ARGS });
   assert.ok(fs.lstatSync(configPath).isSymbolicLink());
   assert.ok(JSON.parse(fs.readFileSync(real, 'utf8')).mcpServers.biclutch);
-  assert.deepStrictEqual(JSON.parse(fs.readFileSync(`${configPath}.bak`, 'utf8')), OTHER);
+  // The backup sits next to the file the link points to, behind the same folder.
+  assert.strictEqual(result.backup, `${real}.bak`);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(`${real}.bak`, 'utf8')), OTHER);
+  assert.ok(!fs.existsSync(`${configPath}.bak`));
   assert.strictEqual(modeOf(real), 0o600);
+  assert.strictEqual(modeOf(`${real}.bak`), 0o600);
 });
 
 test('a config file that is a link to a missing file is never replaced', { skip: !POSIX }, () => {

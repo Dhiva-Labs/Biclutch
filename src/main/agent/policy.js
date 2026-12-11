@@ -68,6 +68,8 @@ function checkAgentUrl(url, blockedHosts) {
  * - name, id, label, placeholder: the name attribute (or accessible name),
  *   id, label text and placeholder, matched against words such as CVC,
  *   card number, expiry, OTP, verification code, password and PIN;
+ * - role and editable: the ARIA role and whether it is a rich-text box
+ *   (contenteditable), for fields that are not inputs;
  * - textSecurity: the computed -webkit-text-security (CSS-masked inputs);
  * - maxLength, and group: the same description of the other inputs in the
  *   field's container, for segmented codes typed one character per box.
@@ -87,11 +89,17 @@ function isSensitiveField(field) {
   // Shown as dots with CSS instead of type=password.
   const masked = String(textSecurity || '').trim().toLowerCase();
   if (masked && masked !== 'none') return true;
-  // The hints below only count on fields that hold typed text.
+  // The hints below only count on fields that hold typed text: text inputs,
+  // text areas and lists, and rich-text boxes and ARIA text fields (a
+  // contenteditable or role=textbox element labelled "Card number").
+  const f = field || {};
+  const role = String(f.role || '').toLowerCase();
   const textEntry = tagName === 'textarea' || tagName === 'select'
-    || (tagName === 'input' && ['', 'text', 'search', 'tel', 'number', 'password', 'month'].includes(inputType));
+    || (tagName === 'input' && ['', 'text', 'search', 'tel', 'number', 'password', 'month'].includes(inputType))
+    || (tagName !== 'input' && tagName !== 'button'
+      && (f.editable === true || ['textbox', 'searchbox', 'spinbutton', 'combobox'].includes(role)));
   if (!textEntry) return false;
-  const words = ' ' + [field.name, field.id, field.label, field.placeholder]
+  const words = ' ' + [f.name, f.id, f.label, f.placeholder]
     .map((s) => String(s == null ? '' : s)).join(' ')
     .replace(/([a-z])([A-Z])/g, '$1 $2')
     .replace(/([a-zA-Z])(\d)/g, '$1 $2')
@@ -151,7 +159,96 @@ const SECRET_HOME_PATHS = [
   ['AppData/Roaming/Microsoft/Protect', 'Windows credential keys'],
   ['AppData/Roaming/Microsoft/Vault', 'Windows credentials'],
   ['AppData/Local/Microsoft/Vault', 'Windows credentials'],
+  ['AppData/Roaming/gnupg', 'GnuPG keys'],
+  ['AppData/Roaming/gcloud', 'Google Cloud credentials'],
+  ['.oci', 'Oracle Cloud credentials'],
+  ['.s3cfg', 'S3 credentials'],
+  ['.boto', 'cloud credentials'],
+  ['.vault-token', 'a Vault token'],
+  ['.terraform.d', 'Terraform credentials'],
+  ['.terraformrc', 'Terraform credentials'],
+  ['.config/rclone', 'cloud storage passwords'],
+  ['AppData/Roaming/rclone', 'cloud storage passwords'],
+  ['.config/doctl', 'DigitalOcean credentials'],
+  // Package registries and developer tools.
+  ['.npmrc', 'npm tokens'],
+  ['.yarnrc.yml', 'Yarn tokens'],
+  ['.pypirc', 'PyPI tokens'],
+  ['.gem/credentials', 'RubyGems tokens'],
+  ['.cargo/credentials', 'Cargo tokens'],
+  ['.cargo/credentials.toml', 'Cargo tokens'],
+  ['.m2/settings.xml', 'Maven passwords'],
+  ['.m2/settings-security.xml', 'Maven passwords'],
+  ['.gradle/gradle.properties', 'Gradle tokens'],
+  ['.composer/auth.json', 'Composer tokens'],
+  ['.config/composer/auth.json', 'Composer tokens'],
+  ['.config/gh', 'GitHub CLI tokens'],
+  ['AppData/Roaming/GitHub CLI', 'GitHub CLI tokens'],
+  ['.config/hub', 'GitHub tokens'],
+  ['.config/glab-cli', 'GitLab tokens'],
+  ['.config/github-copilot', 'GitHub Copilot tokens'],
+  ['AppData/Local/github-copilot', 'GitHub Copilot tokens'],
+  // AI agents and their apps: sign-in tokens, API keys, MCP settings.
+  ['.claude', 'Claude Code\'s sign-in'],
+  ['.claude.json', 'Claude Code\'s settings'],
+  ['.claude.json.backup', 'Claude Code\'s settings'],
+  ['.config/Claude', 'Claude\'s settings'],
+  ['Library/Application Support/Claude', 'Claude\'s settings'],
+  ['AppData/Roaming/Claude', 'Claude\'s settings'],
+  ['.codex', 'Codex\'s sign-in'],
+  ['.gemini', 'Gemini\'s sign-in'],
+  ['.cursor', 'Cursor\'s settings'],
+  ['.config/Cursor', 'Cursor\'s settings'],
+  ['Library/Application Support/Cursor', 'Cursor\'s settings'],
+  ['AppData/Roaming/Cursor', 'Cursor\'s settings'],
+  ['.codeium', 'Windsurf\'s sign-in'],
+  ['.continue', 'Continue\'s settings'],
+  ['.ollama', 'Ollama\'s key'],
+  ['.local/share/opencode', 'opencode\'s sign-in'],
+  ['.config/opencode', 'opencode\'s settings'],
+  // Editors whose settings agents and their MCP servers keep API keys in
+  // (Biclutch's own Connect page writes these files).
+  ['.config/Code/User', 'VS Code\'s settings, which may hold API keys'],
+  ['Library/Application Support/Code/User', 'VS Code\'s settings, which may hold API keys'],
+  ['AppData/Roaming/Code/User', 'VS Code\'s settings, which may hold API keys'],
+  ['.config/Code - Insiders/User', 'VS Code\'s settings, which may hold API keys'],
+  ['Library/Application Support/Code - Insiders/User', 'VS Code\'s settings, which may hold API keys'],
+  ['AppData/Roaming/Code - Insiders/User', 'VS Code\'s settings, which may hold API keys'],
+  ['.config/VSCodium/User', 'VSCodium\'s settings, which may hold API keys'],
+  ['Library/Application Support/VSCodium/User', 'VSCodium\'s settings, which may hold API keys'],
+  ['AppData/Roaming/VSCodium/User', 'VSCodium\'s settings, which may hold API keys'],
+  ['.config/zed', 'Zed\'s settings, which may hold API keys'],
+  ['.var/app/dev.zed.Zed', 'Zed\'s settings, which may hold API keys'],
+  ['AppData/Roaming/Zed', 'Zed\'s settings, which may hold API keys'],
+  // Password managers' command-line tools.
+  ['.config/op', '1Password\'s settings'],
+  ['.op', '1Password\'s settings'],
+  ['.config/Bitwarden CLI', 'Bitwarden\'s vault'],
+  ['Library/Application Support/Bitwarden CLI', 'Bitwarden\'s vault'],
+  ['AppData/Roaming/Bitwarden CLI', 'Bitwarden\'s vault'],
+  // Wallets.
+  ['.bitcoin', 'a wallet'],
+  ['.electrum', 'a wallet'],
+  ['.ethereum', 'a wallet'],
+  ['.monero', 'a wallet'],
+  ['.config/Exodus', 'a wallet'],
+  ['Library/Application Support/Bitcoin', 'a wallet'],
+  ['Library/Application Support/Electrum', 'a wallet'],
+  ['Library/Application Support/Exodus', 'a wallet'],
+  ['Library/Ethereum', 'a wallet'],
+  ['AppData/Roaming/Bitcoin', 'a wallet'],
+  ['AppData/Roaming/Electrum', 'a wallet'],
+  ['AppData/Roaming/Exodus', 'a wallet'],
+  ['AppData/Roaming/Ethereum', 'a wallet'],
 ];
+
+// Files that hold keys or passwords wherever they are: password databases,
+// wallets, and private SSH keys and credential files copied out of their folder.
+const SECRET_FILE_NAMES = new Set([
+  'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', 'id_ecdsa_sk', 'id_ed25519_sk', '.netrc', '_netrc', '.pgpass',
+  '.git-credentials', '.npmrc', '.pypirc', '.vault-token', 'wallet.dat',
+]);
+const SECRET_FILE_EXTENSIONS = new Set(['.kdbx', '.kdb', '.keychain', '.keychain-db', '.agilekeychain', '.opvault', '.psafe3']);
 
 // Other browsers' profiles (their cookies, saved passwords and history), on
 // Linux (also snap and Flatpak), macOS and Windows.
@@ -176,6 +273,14 @@ const BROWSER_HOME_PATHS = [
   'AppData/Local/Microsoft/Edge SxS',
   'AppData/Roaming/Mozilla', 'AppData/Local/Mozilla', 'AppData/Local/Vivaldi', 'AppData/Roaming/Opera Software',
   'AppData/Local/Opera Software',
+  '.config/yandex-browser', 'AppData/Local/Yandex', 'Library/Application Support/Yandex', 'Library/Application Support/Arc',
+  'AppData/Local/Packages/TheBrowserCompany.Arc_ttt1ap7aakyb4', '.floorp', '.zen', '.config/thorium', '.var/app/io.github.zen_browser.zen',
+];
+
+// Mail apps' profiles: Thunderbird keeps the same saved-password files as Firefox.
+const MAIL_HOME_PATHS = [
+  '.thunderbird', 'snap/thunderbird', '.var/app/org.mozilla.Thunderbird', 'Library/Thunderbird', 'AppData/Roaming/Thunderbird',
+  'AppData/Local/Thunderbird',
 ];
 
 // Outside the home folder.
@@ -259,6 +364,7 @@ function checkUploadPath(realPath, options = {}) {
   if (isEnvFile(base) || isEnvFile(name)) {
     return { ok: false, reason: `Biclutch never uploads .env files (they hold passwords and keys): ${shown}` };
   }
+
   if (profileDir && inside(profileDir)) {
     return { ok: false, reason: `Biclutch never uploads files from its own profile folder: ${shown}` };
   }
@@ -273,9 +379,22 @@ function checkUploadPath(realPath, options = {}) {
         return { ok: false, reason: `Biclutch never uploads files from another browser's profile (~/${rel}): ${shown}` };
       }
     }
+    for (const rel of MAIL_HOME_PATHS) {
+      if (inside(api.join(home, ...rel.split('/')))) {
+        return { ok: false, reason: `Biclutch never uploads files from a mail app's profile (~/${rel}): ${shown}` };
+      }
+    }
   }
   for (const [dir, what] of SECRET_SYSTEM_PATHS[platform] || []) {
     if (inside(dir)) return { ok: false, reason: `Biclutch never uploads files from ${dir} (${what}): ${shown}` };
+  }
+  // By name, wherever the file is (by its real name or the name given).
+  const secretName = (n) => {
+    const lower = String(n || '').toLowerCase();
+    return !!lower && (SECRET_FILE_NAMES.has(lower) || SECRET_FILE_EXTENSIONS.has(api.extname(lower)));
+  };
+  if (secretName(base) || secretName(name)) {
+    return { ok: false, reason: `Biclutch never uploads key, password or token files such as this one: ${shown}` };
   }
   if (stat) {
     const regular = typeof stat.isFile === 'function' ? stat.isFile() : stat.isFile === true;

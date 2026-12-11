@@ -84,7 +84,7 @@ function formatHidden(hidden) {
 function formatTabs(list) {
   const tabs = Array.isArray(list) ? list : [];
   if (!tabs.length) return NO_TABS_HINT;
-  const lines = ['Tabs you can use (shared = handed to you by the person, agent = opened by you):'];
+  const lines = ['Tabs you can use (shared = handed to you by the person, agent = opened by an agent, you or another):'];
   for (const t of tabs) {
     lines.push(`- tabId ${t.tabId} (${t.access}) ${quote(t.title || '(untitled)')} ${t.url || ''}`.trimEnd());
   }
@@ -134,14 +134,16 @@ const DOWNLOAD_STATES = { running: 'downloading', progressing: 'downloading', pa
 function formatDownloads(items, { tabId, more = false } = {}) {
   const list = Array.isArray(items) ? items : [];
   const where = tabId !== undefined ? ` from tab ${tabId}` : '';
-  if (!list.length) return `No downloads${where} were caused by tabs you could use.`;
-  const lines = [`Downloads${where} caused by tabs you could use (newest first):`];
+  if (!list.length) return `No downloads${where} by agents in this run of Biclutch.`;
+  const lines = [`Downloads${where} by agents in this run of Biclutch (newest first):`];
   for (const r of list) {
     const state = DOWNLOAD_STATES[r.state] || String(r.state || 'unknown');
     const size = Number(r.size) > 0 ? formatBytes(r.size) : 'unknown size';
     const progress = state === 'downloading' && Number(r.size) > 0 ? `, ${Math.floor((Number(r.received) / Number(r.size)) * 100)}%` : '';
     const from = r.tabId !== undefined && r.tabId !== null && tabId === undefined ? `, from tab ${r.tabId}` : '';
-    lines.push(`- ${quote(r.filename || '(no name)')} (${size}, ${state}${progress}${from}) saved to ${r.path || '(not saved)'}`);
+    // A cancelled or failed download keeps the path it would have had, but nothing is there.
+    const kept = r.path && !['cancelled', 'interrupted'].includes(r.state);
+    lines.push(`- ${quote(r.filename || '(no name)')} (${size}, ${state}${progress}${from}) ${kept ? `saved to ${r.path}` : 'not saved'}`);
   }
   if (more) lines.push('--- older downloads were left out ---');
   return lines.join('\n');

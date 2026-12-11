@@ -2,6 +2,7 @@
 
 const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
@@ -9,9 +10,11 @@ const { EventEmitter, once } = require('node:events');
 const { PassThrough } = require('node:stream');
 const { spawnSync } = require('node:child_process');
 const {
-  runStdioBridge, NOT_RUNNING, TOKEN_REJECTED, NO_REPLY, SERVER_FILE,
+  runStdioBridge, NOT_RUNNING, TOKEN_REJECTED, NO_REPLY, SERVER_FILE, NEEDS_UPDATE, NOT_VERIFIED, HELLO_PATH, HELLO_LABEL,
 } = require('../src/main/agent/stdio-bridge');
-const { McpServer } = require('../src/main/agent/mcp-server');
+const server = require('../src/main/agent/mcp-server');
+
+const { McpServer } = server;
 
 const TMP_ROOT = path.join(__dirname, '..', '.tmp');
 fs.mkdirSync(TMP_ROOT, { recursive: true });
@@ -67,15 +70,28 @@ function readFileToken() {
 // A stand-in for the HTTP MCP endpoint. Like the real server it reads the
 // expected token from the settings file on every request, unless a test sets
 // `mimic.expectToken`. `mimic.behavior(msg, req, res)` can take over a reply.
+// It answers the bridge's server check (POST /mcp-hello) with a proof made
+// from the settings file's token, or from `mimic.helloToken`; with
+// `mimic.hello = false` it has no /mcp-hello, like a Biclutch from before the
+// check. Checks are recorded in `mimic.hellos`, everything else in `requests`.
 const mimic = {
   server: null,
   port: 0,
   requests: [],
+  hellos: [],
   inFlight: 0,
   maxInFlight: 0,
   expectToken: null,
+  helloToken: null,
+  hello: true,
   behavior: null,
 };
+
+function proofFor(token, nonceHex) {
+  return crypto.createHmac('sha256', Buffer.from(token, 'utf8'))
+    .update(Buffer.concat([Buffer.from(nonceHex, 'hex'), Buffer.from(HELLO_LABEL, 'utf8')]))
+    .digest('hex');
+}
 
 function startMimic() {
   const server = http.createServer((req, res) => {
@@ -85,7 +101,15 @@ function startMimic() {
       const body = Buffer.concat(chunks).toString('utf8');
       let msg = null;
       try { msg = JSON.parse(body); } catch { /* checked by the tests */ }
-      mimic.requests.push({ method: req.method, url: req.url, headers: req.headers, body, msg });
+      if (req.url === HELLO_PATH && mimic.hello) {
+        mimic.hellos.push({ method: req.method, headers: req.headers, body, remote: req.socket.remotePort });
+        const token = mimic.helloToken === null ? readFileToken() : mimic.helloToken;
+        const text = JSON.stringify({ proof: proofFor(token, (msg && msg.nonce) || '') });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) });
+        res.end(text);
+        return;
+      }
+      mimic.requests.push({ method: req.method, url: req.url, headers: req.headers, body, msg, remote: req.socket.remotePort });
       mimic.inFlight++;
       mimic.maxInFlight = Math.max(mimic.maxInFlight, mimic.inFlight);
       const reply = (status, data, headers = {}) => {
@@ -142,9 +166,12 @@ after(async () => {
 
 beforeEach(() => {
   mimic.requests = [];
+  mimic.hellos = [];
   mimic.inFlight = 0;
   mimic.maxInFlight = 0;
   mimic.expectToken = null;
+  mimic.helloToken = null;
+  mimic.hello = true;
   mimic.behavior = null;
   writeSettings(agentsSettings(mimic.port));
 });
@@ -184,7 +211,6 @@ function startBridge(options = {}) {
     settingsFile,
     input,
     output,
-    fetchImpl: fetch,
     errorLog: (text) => logs.push(text),
     ...options,
   });
@@ -377,6 +403,8 @@ test('agents mode off, a missing settings file and a refused connection all say 
 });
 
 test('a 401 says the connection token was rejected', { timeout: 10000 }, async () => {
+  // The server proved it knows the settings' token, then turned it down (it
+  // changed in between).
   mimic.expectToken = 'f'.repeat(64);
   const b = startBridge();
   send(b.input, req(1, 'initialize'));
@@ -508,7 +536,6 @@ test('uses the injected fetchImpl with exactly the documented request', { timeou
       status: 200, headers: { 'Content-Type': 'application/json' },
     });
   };
-  writeSettings(agentsSettings(51234));
   const b = startBridge({ fetchImpl });
   send(b.input, req(1, 'ping'));
   send(b.input, note('notifications/initialized'));
@@ -516,8 +543,10 @@ test('uses the injected fetchImpl with exactly the documented request', { timeou
   await b.done;
   assert.deepStrictEqual(b.out.json(), [{ jsonrpc: '2.0', id: 1, result: {} }]);
   assert.strictEqual(calls.length, 2);
+  // The server check never goes through the injected fetch.
+  assert.strictEqual(mimic.hellos.length, 1);
   for (const { url, init } of calls) {
-    assert.strictEqual(url, 'http://127.0.0.1:51234/mcp');
+    assert.strictEqual(url, `http://127.0.0.1:${mimic.port}/mcp`);
     assert.strictEqual(init.method, 'POST');
     assert.deepStrictEqual(init.headers, {
       Authorization: `Bearer ${TOKEN_A}`,
@@ -558,11 +587,12 @@ test('a port that is missing, zero or invalid in the settings means not running,
   assert.ok(!b.logs.some((line) => line.includes(TOKEN_A)), 'the token is never logged');
 
   // Once Biclutch has picked its port, the same bridge reaches it.
-  writeSettings(agentsSettings(31234));
+  writeSettings(agentsSettings(mimic.port));
   send(b.input, req(++id, 'ping'));
   b.input.end();
   await b.done;
-  assert.deepStrictEqual(urls, ['http://127.0.0.1:31234/mcp']);
+  assert.deepStrictEqual(urls, [`http://127.0.0.1:${mimic.port}/mcp`]);
+  assert.strictEqual(mimic.hellos.length, 1, 'the server was checked only once it could be reached');
   assert.strictEqual(b.out.lines.length, id);
 });
 
@@ -592,6 +622,7 @@ test('the token goes only to a port that agent-server.json shows a live Biclutch
   await refused(() => writeServerFile([process.pid, mimic.port]), 'an array');
   // Nothing was ever sent to the port, so a program squatting on it learned nothing.
   assert.strictEqual(mimic.requests.length, 0, 'no request reached the port');
+  assert.strictEqual(mimic.hellos.length, 0, 'not even the server check');
 
   // Biclutch starts listening again: the same bridge connects.
   writeServerFile({ pid: process.pid, port: mimic.port, startedAt: Date.now() });
@@ -704,4 +735,68 @@ test('rejects bad arguments up front', async () => {
   await assert.rejects(runStdioBridge({ settingsFile, output: new PassThrough() }), TypeError);
   await assert.rejects(runStdioBridge({ settingsFile, input: new PassThrough() }), TypeError);
   await assert.rejects(runStdioBridge({ settingsFile, ...io(), fetchImpl: 'nope' }), TypeError);
+});
+
+test('the server proves it knows the token before the token is sent, and quick messages share one checked connection', { timeout: 10000 }, async () => {
+  const b = startBridge();
+  send(b.input, req(1, 'initialize'));
+  send(b.input, note('notifications/initialized'));
+  send(b.input, req(2, 'tools/list'));
+  assert.strictEqual((await b.out.next(2)).result.method, 'tools/list');
+  assert.strictEqual(mimic.hellos.length, 1, 'one check for messages that follow each other closely');
+  const [hello] = mimic.hellos;
+  assert.strictEqual(hello.method, 'POST');
+  assert.strictEqual(hello.headers.authorization, undefined, 'the check carries no token');
+  assert.strictEqual(hello.headers.origin, undefined);
+  assert.match(JSON.parse(hello.body).nonce, /^[0-9a-f]{64}$/);
+  // Every message went over the connection the check was answered on.
+  for (const r of mimic.requests) assert.strictEqual(r.remote, hello.remote);
+
+  // A new token means a new check, with a new nonce.
+  writeSettings(agentsSettings(mimic.port, TOKEN_B));
+  send(b.input, req(3, 'ping'));
+  assert.strictEqual((await b.out.next(3)).result.method, 'ping');
+  assert.strictEqual(mimic.hellos.length, 2);
+  assert.notStrictEqual(JSON.parse(mimic.hellos[1].body).nonce, JSON.parse(hello.body).nonce);
+  assert.strictEqual(mimic.requests[3].headers.authorization, `Bearer ${TOKEN_B}`);
+  b.input.end();
+  await b.done;
+  assertOnlyJsonLines(b.out);
+});
+
+test('a server that cannot prove it knows the token never gets it, and a Biclutch without the check is told to update', { timeout: 10000 }, async () => {
+  const b = startBridge();
+  // Something that does not know the settings' token answers on the port.
+  mimic.helloToken = 'e'.repeat(64);
+  send(b.input, req(1, 'initialize'));
+  assert.deepStrictEqual(await b.out.next(1), { jsonrpc: '2.0', id: 1, error: { code: -32000, message: NOT_VERIFIED } });
+  // Tried once more with the settings read again (the token may have just changed).
+  assert.strictEqual(mimic.hellos.length, 2);
+  // A Biclutch from before the server check (no /mcp-hello).
+  mimic.helloToken = null;
+  mimic.hello = false;
+  send(b.input, req(2, 'initialize'));
+  assert.deepStrictEqual(await b.out.next(2), { jsonrpc: '2.0', id: 2, error: { code: -32000, message: NEEDS_UPDATE } });
+  assert.strictEqual(mimic.requests.filter((r) => r.url === '/mcp').length, 0, 'the token was never sent');
+  // It works again once the server proves itself.
+  mimic.hello = true;
+  send(b.input, req(3, 'ping'));
+  assert.strictEqual((await b.out.next(3)).result.method, 'ping');
+  b.input.end();
+  await b.done;
+  // The old server saw only the check; the one message went once it could prove itself.
+  assert.deepStrictEqual(mimic.requests.map((r) => r.url), [HELLO_PATH, '/mcp']);
+  assert.strictEqual(mimic.requests[0].headers.authorization, undefined);
+  const log = b.logs.join('\n');
+  assert.match(log, /does not match the token in the settings file/);
+  assert.match(log, /HTTP 404 from \/mcp-hello/);
+  assert.ok(!log.includes(TOKEN_A), 'the token is never logged');
+  assertOnlyJsonLines(b.out);
+});
+
+test('the bridge and the server agree on the check', () => {
+  assert.strictEqual(HELLO_PATH, server.HELLO_PATH);
+  assert.strictEqual(HELLO_LABEL, server.HELLO_LABEL);
+  const nonce = crypto.randomBytes(32);
+  assert.strictEqual(server.helloProof(TOKEN_A, nonce).toString('hex'), proofFor(TOKEN_A, nonce.toString('hex')));
 });

@@ -13,7 +13,8 @@ take the tab back at any moment.
 On first launch Biclutch asks how you want to use it. You can switch any time
 with the **Browse | Agents** switch in the toolbar, with **Ctrl+Shift+M**
 (Cmd+Shift+M on macOS), from the menu, or in Settings. Switching to Just browse
-takes back every tab you handed over and turns the agent connection off.
+takes back every tab you handed over or an agent opened, turns the agent
+connection off, and stops the built-in assistant and closes its panel.
 
 | | **Just browse** | **Browse with agents** |
 |---|---|---|
@@ -30,11 +31,18 @@ takes back every tab you handed over and turns the agent connection off.
    it with real input. A violet bar shows its latest action.
 4. Click **Take back** in the bar, or the two-rings button again, whenever you want.
 
-Agents can only use tabs you handed over, or tabs they opened themselves. They
-can never use private windows, Biclutch's own pages, or sites on your blocked
-list, and they never type into password or payment fields. A step that would
-buy, pay, send, post, delete or agree to something asks you first (you can
-turn this off in **Settings > Agents**), and a file upload always asks you.
+Agents can only use tabs you handed over, or tabs an agent opened (any
+connected agent, the built-in assistant included). They can never use private
+windows, Biclutch's own pages, or sites on your blocked list, and they never
+type into password or payment fields. Screenshots black out those fields; in a
+visible tab this needs Biclutch's DevTools connection to the tab, and without
+it no screenshot is taken. A step that would buy, pay, send, post, delete or
+agree to something asks you first (you can turn this off in
+**Settings > Agents**), and a file upload always asks you. Biclutch spots such
+steps by the words in their names, from a list in 15 languages: English,
+German, French, Spanish, Italian, Portuguese, Dutch, Polish, Turkish, Russian,
+Indonesian, Japanese, Chinese, Korean and Hindi. A button worded in a way the
+list doesn't cover, or named only in another language, is not asked about.
 
 ## Connect an agent
 
@@ -48,10 +56,11 @@ Gemini CLI, Google Antigravity and Zed.
 Biclutch uses the app's own command where it has one (`claude mcp add`,
 `codex mcp add`, `gemini mcp add`, `code --add-mcp`) and otherwise edits the
 app's MCP settings file itself, changing only Biclutch's entry. Either way it
-keeps a backup of the file first (`<file>.bak`); an app's own command may
-reformat its file (`code --add-mcp` does). Every app gets the same small stdio
-command, never the HTTP address or your token. Biclutch must be running in
-Browse with agents mode for the apps to use it.
+keeps a backup of the file first (`<file>.bak`, next to the real file when the
+config is a link), leaving out an old Biclutch entry that held your token; an
+app's own command may reformat its file (`code --add-mcp` does). Every app gets
+the same small stdio command, never the HTTP address or your token. Biclutch
+must be running in Browse with agents mode for the apps to use it.
 
 Devin Desktop (Windsurf's new name) documents its user file as
 `~/.config/devin/mcp_config.json`. The connect hub doesn't change that file,
@@ -60,10 +69,10 @@ so add the stdio command there by hand.
 To set an app up by hand, copy the connection details from the welcome page
 or **Settings > Agents**.
 
-**Claude Code** (recommended): copy the stdio command from Settings and add
-`--scope user` so Claude Code uses Biclutch in every folder (Settings shows the
-command without it, which sets Biclutch up for the current folder only). It
-looks like this, with the path of Biclutch on your computer:
+**Claude Code** (recommended): copy the stdio command from Settings. It has
+`--scope user`, so Claude Code uses Biclutch in every folder (without it,
+Biclutch is set up for the current folder only). It looks like this, with the
+path of Biclutch on your computer:
 
 ```bash
 claude mcp add --scope user biclutch -- "/path/to/biclutch" --mcp-stdio
@@ -75,7 +84,8 @@ folder.
 
 Claude Code starts Biclutch's small stdio bridge, which reads the connection
 token from Biclutch's settings each time. The token never appears on your
-command line or in Claude Code's config.
+command line or in Claude Code's config. The bridge sends it only to a running
+Biclutch that first proves it knows the token.
 
 **Claude Desktop**: click **Connect** next to it in Connect your AI apps (or
 **Add to Claude Desktop** in Settings > Agents). It adds Biclutch to Claude
@@ -89,24 +99,39 @@ The full design is in [docs/agent-mode.md](docs/agent-mode.md).
 
 ## Built-in assistant
 
-Click **Assistant** in the toolbar for a chat panel beside the page. It works in
-the tabs you hand over, with the same rules as any other agent. Choose a
+In Browse with agents mode, click **Assistant** in the toolbar for a chat panel
+beside the page. It works in the tabs you hand over and in tabs it or another
+connected agent opens, with the same rules as any other agent. Choose a
 provider in **Settings > Assistant**: Claude, OpenAI, Gemini, OpenRouter,
-Ollama, LM Studio, or any other OpenAI-compatible server. Ollama and LM Studio
-run on your computer and need no API key. Keys are stored encrypted with your
-system's keychain where available, and are never shown to web pages. Details
-are in [docs/assistant.md](docs/assistant.md).
+Ollama, LM Studio, or any other OpenAI-compatible server. When you use it,
+your messages and what it reads in those tabs (page text and screenshots) go
+to that provider, which decides what the assistant does. Ollama and LM Studio
+run on your computer and need no API key. They, and any address on this computer you enter (such as localhost), are
+used only after you confirm in Settings that you run that server yourself,
+because whatever answers there runs the assistant. A host name that only DNS
+points to this computer is not recognised as one. Keys are stored encrypted
+with your system's keychain where available, and are never shown to web pages.
+A key for Ollama, LM Studio or an address you entered goes only to the address
+it was saved for. Details are in [docs/assistant.md](docs/assistant.md).
 
 ## Privacy and security
 
-- **Ad and tracker blocking** and **secure DNS** are on from the start.
+- **Ad and tracker blocking** and **secure DNS** are on from the start in
+  Biclutch's tabs. (An agent's background tabs run in the Obscura engine,
+  which has neither; see below.)
 - **WebRTC can't reveal your local network address**: video calls work, but
   sites don't see this computer's LAN or VPN addresses.
 - **Block third-party cookies** with one switch in **Settings > Privacy** (off
   by default, so signing in through another site keeps working).
 - **No silent access** to motion sensors, idle detection, your installed
   fonts, other screens, the clipboard, battery status, or USB, HID, serial and
-  Bluetooth devices. Camera, microphone, location and notifications ask first.
+  Bluetooth devices. Camera, microphone, location and notifications ask first,
+  and sites can't read your camera and microphone names until you allow them.
+  Private windows ask again instead of reusing an Allow from a normal window
+  (and refuse notifications), and their toolbar loads site icons in the
+  private session.
+- **Full screen shows a notice**: when a page goes full screen or hides the
+  pointer, Biclutch says which site did it and that Esc gets you out.
 - **Downloads your agent starts wait for you** to allow them, and downloaded
   programs show a warning before they open.
 - **Hardened app**: the installed app can't be run as a plain Node.js runtime
@@ -117,7 +142,9 @@ are in [docs/assistant.md](docs/assistant.md).
   a keyring they are only obscured. See [docs/packaging.md](docs/packaging.md).
 - **Nothing phones home.** No telemetry and no accounts. The update check is
   off unless you turn it on, and then only asks GitHub for the latest version
-  once a day. See [PRIVACY.md](PRIVACY.md).
+  once a day. Spellcheck is off too, because its dictionaries come from
+  Google. Every connection Biclutch makes is listed in
+  [PRIVACY.md](PRIVACY.md).
 
 ## Build from source
 
@@ -144,9 +171,11 @@ built-in assistant runs its agent loop against the same tools
 (`src/main/agent/panel/`). Page reading runs in an isolated JavaScript world
 the page cannot see, and input reaches the page as trusted browser events.
 
-Planned: a background mode that runs agent work in the lightweight
-[Obscura](https://github.com/h4ckf0r0day/obscura) engine with your session
-copied in locally.
+Background mode: an agent can open a tab in the background, which runs in
+the lightweight [Obscura](https://github.com/h4ckf0r0day/obscura) engine on
+your computer, with that site's sign-in copied in locally
+(`src/main/agent/background/`). The engine loads pages itself, so Biclutch's
+ad and tracker blocking and secure DNS don't apply to those tabs.
 
 ## License
 

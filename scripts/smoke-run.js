@@ -13,23 +13,44 @@ const { ENV_VARS } = require('../src/main/agent/clients');
 
 const smokeOut = () => process.env.BICLUTCH_SMOKE_OUT || path.join(os.tmpdir(), 'biclutch-smoke');
 
+/** The first program called `name` in PATH's absolute folders, or ''. */
+function onPath(name, pathVar) {
+  for (const dir of String(pathVar || '').split(path.delimiter)) {
+    if (!dir || !path.isAbsolute(dir)) continue;
+    const file = path.join(dir, name);
+    try {
+      if (fs.statSync(file).isFile()) {
+        fs.accessSync(file, fs.constants.X_OK);
+        return file;
+      }
+    } catch { /* not here */ }
+  }
+  return '';
+}
+
 /**
  * Points everything that locates other apps' settings and programs (the
- * connect hub's ENV_VARS, Claude Desktop's config) into `<out>/home` and an
- * empty `<out>/bin` for the whole run: Settings > Agents and the connect hub
- * read those apps' config files as soon as they open. Returns a function
- * that puts the environment back.
+ * connect hub's ENV_VARS, Claude Desktop's config) into `<out>/home` and
+ * `<out>/bin` for the whole run: Settings > Agents and the connect hub
+ * read those apps' config files as soon as they open. `<out>/bin` holds only
+ * a link to bwrap (Linux), which GTK's image loader runs from PATH: without
+ * it GTK aborts the app when it loads an icon on a display. Returns a
+ * function that puts the environment back.
  */
 function isolateAppConfigs(outDir) {
   const names = [...new Set([...ENV_VARS, 'BICLUTCH_CLAUDE_DESKTOP_CONFIG'])];
   const saved = {};
   for (const name of names) saved[name] = process.env[name];
+  const bwrap = process.platform === 'linux' ? onPath('bwrap', process.env.PATH) : '';
   const home = path.join(outDir, 'home');
   const bin = path.join(outDir, 'bin');
   fs.rmSync(home, { recursive: true, force: true });
   fs.rmSync(bin, { recursive: true, force: true });
   fs.mkdirSync(home, { recursive: true });
   fs.mkdirSync(bin, { recursive: true });
+  if (bwrap) {
+    try { fs.symlinkSync(bwrap, path.join(bin, 'bwrap')); } catch (err) { console.log(`  note: could not link bwrap: ${err.message}`); }
+  }
   for (const name of names) delete process.env[name];
   process.env.HOME = home;
   process.env.USERPROFILE = home;
@@ -55,6 +76,9 @@ module.exports = async function smoke(ctx) {
     restoreEnv();
   }
 };
+
+// For test/r3-bridge.test.js.
+module.exports.isolateAppConfigs = isolateAppConfigs;
 
 async function runSmoke(ctx, outDir) {
   const { app } = require('electron');
@@ -306,6 +330,8 @@ async function runSmoke(ctx, outDir) {
   if (fs.existsSync(path.join(__dirname, 'smoke-background.js'))) {
     await require('./smoke-background')(ctx, { t, w, settle, waitLoad, shot });
   }
+  // Local pages, pop-ups, a page closing its tab, private and frame-less downloads, Turbo's network path.
+  await require('./smoke-navigation')(ctx, { t, w, settle, waitLoad, shot });
   // The connect hub and the mode switch, with HOME and PATH in the output folder.
   await require('./smoke-clients')(ctx, { t, w, settle, waitLoad, shot });
 

@@ -9,6 +9,7 @@
 // Electron is only touched through injectable defaults (safeStorage and the
 // userData path), so this file is unit-tested with fakes.
 
+const os = require('os');
 const path = require('path');
 const { SecretStore } = require('./keys');
 const providers = require('./providers');
@@ -23,11 +24,19 @@ const MAX_ENTRY_TEXT = 100000;
 const MAX_MODEL = 200;
 const TEST_TIMEOUT_MS = 15000;
 const ANTHROPIC_API = 'https://api.anthropic.com';
+// Local servers the person said they run themselves, as '<provider> <base URL>'.
+const MAX_LOCAL_CONFIRMED = 8;
 
 const BUSY = 'The assistant is still working.';
 const NOT_SET_UP = 'Set up the assistant in Settings first.';
+// The assistant works only in Browse with agents mode (settings.mode 'agents').
+const AGENTS_OFF = 'The assistant works only in Browse with agents mode.';
 const EMPTY_MESSAGE = 'Type a message first.';
 const TOO_LONG = 'That message is too long.';
+const keyElsewhere = (label) => `The API key for ${label} was saved for another address. Enter it again in Settings, or remove it.`;
+const confirmLocal = (preset, baseUrl) => (preset.local
+  ? `Confirm in Settings that you run ${preset.label} yourself.`
+  : `Confirm in Settings that you run the server at ${hostOf(baseUrl)} yourself.`);
 
 function hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
@@ -47,6 +56,62 @@ function checkModel(value) {
   if (model.length > MAX_MODEL) throw new Error('The model name is too long.');
   if (/[\u0000-\u001f\u007f]/.test(model)) throw new Error('The model name is not valid.');
   return model;
+}
+
+/** The base URL as normalizeBaseUrl() gives it, or '' when it isn't a valid one. */
+function safeBase(value) {
+  try {
+    return providers.normalizeBaseUrl(value);
+  } catch {
+    return '';
+  }
+}
+
+const localEntry = (provider, baseUrl) => `${provider} ${baseUrl}`;
+
+function hostOf(baseUrl) {
+  try {
+    return new URL(baseUrl).host;
+  } catch {
+    return String(baseUrl || '');
+  }
+}
+
+/** This computer's own network addresses (lower case, without brackets). */
+function ownAddresses() {
+  try {
+    return Object.values(os.networkInterfaces()).flat()
+      .filter((a) => a && typeof a.address === 'string')
+      .map((a) => a.address.toLowerCase().replace(/%.*$/, ''));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Whether `baseUrl` points at this computer, as typed: localhost and
+ * *.localhost, 127.0.0.0/8, 0.0.0.0 (0.0.0.0/8), ::1, ::, those as IPv4-mapped
+ * IPv6, or one of this computer's own network addresses. The URL parser has
+ * already turned forms like 127.1, 2130706433 and 0x7f.1 into 127.0.0.1. A
+ * name that DNS resolves to this computer isn't seen.
+ */
+function onThisComputer(baseUrl) {
+  let host;
+  try {
+    host = new URL(baseUrl).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  host = host.replace(/\.+$/, '');
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (/^(127|0)\.\d+\.\d+\.\d+$/.test(host)) return true;
+  if (host === '::1' || host === '::') return true;
+  // IPv4-mapped: ::ffff:7f00:1 is 127.0.0.1, ::ffff:0:0 is 0.0.0.0.
+  const mapped = /^::ffff:([0-9a-f]{1,4}):[0-9a-f]{1,4}$/.exec(host);
+  const first = mapped ? parseInt(mapped[1], 16) >> 8 : -1;
+  if (first === 127 || first === 0) return true;
+  return ownAddresses().includes(host);
 }
 
 /** Replaces a key that an error message happens to quote. */
@@ -90,7 +155,13 @@ class AssistantHost {
   }
 
   get tools() {
-    if (!this._tools) this._tools = createTools(this.ctx.agents, this.deps.driver || require('../page-driver'));
+    if (!this._tools) {
+      // Wrapped as the MCP server's tools are, so a call's notes (such as
+      // bring_to_front's sign-in note) reach the assistant too.
+      const agents = this.ctx.agents;
+      const tools = createTools(agents, this.deps.driver || require('../page-driver'));
+      this._tools = agents && typeof agents.withCallNotes === 'function' ? agents.withCallNotes(tools) : tools;
+    }
     return this._tools;
   }
 
@@ -109,6 +180,82 @@ class AssistantHost {
     };
   }
 
+  /** The local servers the person confirmed, as '<provider> <base URL>' entries. */
+  _localConfirmedList() {
+    const a = (this.ctx.stores.settings.get() || {}).assistant;
+    const list = a && typeof a === 'object' && Array.isArray(a.localConfirmed) ? a.localConfirmed : [];
+    return list.filter((e) => typeof e === 'string' && e.length <= 2200).slice(0, MAX_LOCAL_CONFIRMED);
+  }
+
+  /**
+   * Whether the person confirmed they run the local server at `baseUrl`
+   * themselves. Whatever answers there chooses the assistant's actions, and
+   * any program on this computer can take a local port first.
+   */
+  _localConfirmed(provider, baseUrl) {
+    return !!baseUrl && this._localConfirmedList().includes(localEntry(provider, baseUrl));
+  }
+
+  /**
+   * Whether resolved settings talk to a server that must be confirmed first:
+   * a local preset (Ollama, LM Studio), at any address, or a preset without
+   * a fixed address (custom) whose base URL is on this computer. Presets
+   * that need a key always use their own address.
+   */
+  _needsConfirm(config) {
+    const preset = providers.getPreset(config.provider);
+    if (preset.needsKey) return false;
+    return !!preset.local || onThisComputer(config.baseUrl);
+  }
+
+  /** { localServer, localConfirmed } for the saved settings. */
+  _savedLocal() {
+    let config;
+    try {
+      config = providers.resolveConfig(this.saved());
+    } catch {
+      return { localServer: false, localConfirmed: false };
+    }
+    const localServer = this._needsConfirm(config);
+    return { localServer, localConfirmed: localServer && this._localConfirmed(config.provider, config.baseUrl) };
+  }
+
+  /**
+   * The base URL a key for provider `id` is sent to now: a preset's own
+   * address when it needs a key, else the saved address when `id` is the
+   * saved provider, else the preset's default (Ollama, LM Studio).
+   */
+  _currentBase(id) {
+    const preset = providers.getPreset(id);
+    if (preset.needsKey) return preset.baseUrl || '';
+    const saved = this.saved();
+    return (saved.provider === id && safeBase(saved.baseUrl)) || preset.baseUrl || '';
+  }
+
+  /**
+   * Whether provider `id` has a key that must not go to `baseUrl`: a preset
+   * without a fixed address whose key in use was saved for another address
+   * (or before keys were tied to one). Never decrypts, so it never triggers a
+   * keychain prompt.
+   */
+  _keyElsewhere(id, baseUrl) {
+    if (providers.getPreset(id).needsKey || !this.keys.has(id)) return false;
+    const bound = typeof this.keys.address === 'function' ? this.keys.address(id) : '';
+    return !(typeof bound === 'string' && bound && bound === safeBase(baseUrl));
+  }
+
+  /**
+   * The key to send to `baseUrl` for provider `id`: { key, elsewhere }. A
+   * preset that needs a key has its own fixed address, and its key goes only
+   * there. Any other preset's key goes only to the exact base URL it was
+   * saved for: `elsewhere` is true, and `key` empty, when the key in use was
+   * saved for another address (see _keyElsewhere).
+   */
+  _keyFor(id, baseUrl) {
+    if (this._keyElsewhere(id, baseUrl)) return { key: '', elsewhere: true };
+    return { key: this.keys.get(id), elsewhere: false };
+  }
+
   /** Whether the provider's key is kept for this session only (never on disk). */
   _sessionOnly(id) {
     return typeof this.keys.isSessionOnly === 'function' && this.keys.isSessionOnly(id) === true;
@@ -120,24 +267,38 @@ class AssistantHost {
     return this.keys.has(id) === true && !this._sessionOnly(id);
   }
 
-  /** Only whether each key is set, and whether it is for this session only, ever leaves this process. */
+  /**
+   * Only whether each key is set, whether it is for this session only, and
+   * whether it was saved for another address than the current one ever
+   * leaves this process, never a key.
+   */
   settingsInfo() {
     const keys = {};
     const sessionKeys = {};
+    const keyElsewhere = {};
     for (const id of providers.PROVIDER_IDS) {
       keys[id] = this.keys.has(id);
       sessionKeys[id] = keys[id] && this._sessionOnly(id);
+      keyElsewhere[id] = keys[id] && this._keyElsewhere(id, this._currentBase(id));
     }
     return {
       presets: providers.PROVIDER_IDS.map(presetInfo),
       settings: this.saved(),
       keys,
       sessionKeys,
+      keyElsewhere,
+      ...this._savedLocal(),
       keyStore: this.keys.available(),
     };
   }
 
-  /** Validates and saves { provider, baseUrl, model, effort, fallbacks }; missing fields keep their value. */
+  /**
+   * Validates and saves { provider, baseUrl, model, effort, fallbacks };
+   * missing fields keep their value. `confirmLocal: true` records that the
+   * person runs the server on this computer (Ollama, LM Studio, or a custom
+   * base URL there) at the resulting address themselves; `false` takes that
+   * back.
+   */
   save(patch) {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('Nothing to save.');
     const next = this.saved();
@@ -159,7 +320,17 @@ class AssistantHost {
       if (typeof patch.fallbacks !== 'boolean') throw new Error('Fallbacks must be true or false.');
       next.fallbacks = patch.fallbacks;
     }
-    this.ctx.stores.settings.set({ assistant: next });
+    let confirmed = null;
+    if (hasOwn(patch, 'confirmLocal')) {
+      if (typeof patch.confirmLocal !== 'boolean') throw new Error('confirmLocal must be true or false.');
+      const config = providers.resolveConfig(next);
+      if (this._needsConfirm(config) && config.baseUrl) {
+        const entry = localEntry(config.provider, config.baseUrl);
+        const rest = this._localConfirmedList().filter((e) => e !== entry);
+        confirmed = (patch.confirmLocal ? [entry, ...rest] : rest).slice(0, MAX_LOCAL_CONFIRMED);
+      }
+    }
+    this.ctx.stores.settings.set({ assistant: confirmed ? { ...next, localConfirmed: confirmed } : next });
     this.pushState();
     return this.settingsInfo();
   }
@@ -172,7 +343,16 @@ class AssistantHost {
     const id = checkProvider(provider);
     const sessionOnly = opts && typeof opts === 'object' ? opts.sessionOnly : undefined;
     if (sessionOnly !== undefined && typeof sessionOnly !== 'boolean') throw new Error('sessionOnly must be true or false.');
-    this.keys.set(id, key, sessionOnly ? { sessionOnly: true } : undefined);
+    const options = sessionOnly ? { sessionOnly: true } : {};
+    const preset = providers.getPreset(id);
+    if (!preset.needsKey && typeof key === 'string' && key.trim()) {
+      // No fixed address of its own: the key is for the address saved now,
+      // and goes nowhere else (see _keyFor).
+      const address = this._currentBase(id);
+      if (!address) throw new Error(`Set the base URL for ${preset.label} first, then add its key.`);
+      options.address = address;
+    }
+    this.keys.set(id, key, Object.keys(options).length ? options : undefined);
     this.pushState();
     return this.settingsInfo();
   }
@@ -194,7 +374,8 @@ class AssistantHost {
 
   /**
    * The settings ready to run: { config, preset, key }, or { error, missing }
-   * with a plain message saying what is missing ('key', 'baseUrl' or 'model').
+   * with a plain message saying what is missing ('key', 'baseUrl', 'model',
+   * or 'confirm' for a server on this computer the person hasn't confirmed).
    */
   setup() {
     let config;
@@ -204,11 +385,15 @@ class AssistantHost {
       return { error: err.message };
     }
     const preset = providers.getPreset(config.provider);
-    const key = this.keys.get(config.provider);
+    const { key, elsewhere } = this._keyFor(config.provider, config.baseUrl);
     const missing = (what, error) => ({ error, missing: what, config, preset, key });
     if (preset.needsKey && !key) return missing('key', `Add an API key for ${preset.label} in Settings first.`);
     if (preset.kind === 'openai' && !config.baseUrl) return missing('baseUrl', `Set the base URL for ${preset.label} in Settings first.`);
+    if (elsewhere) return missing('key', keyElsewhere(preset.label));
     if (!config.model) return missing('model', `Choose a model for ${preset.label} in Settings first.`);
+    if (this._needsConfirm(config) && !this._localConfirmed(config.provider, config.baseUrl)) {
+      return missing('confirm', confirmLocal(preset, config.baseUrl));
+    }
     return { config, preset, key };
   }
 
@@ -223,7 +408,8 @@ class AssistantHost {
       base = (saved.provider === id && saved.baseUrl) || preset.baseUrl || '';
     }
     if (!base) throw new Error(`Enter the base URL for ${preset.label} first.`);
-    const key = this.keys.get(id);
+    const { key, elsewhere } = this._keyFor(id, base);
+    if (elsewhere) throw new Error(keyElsewhere(preset.label));
     const list = this.deps.listModels || openai.listModels;
     try {
       const models = await list({ baseUrl: base, key, preset, fetchImpl: this.deps.fetchImpl });
@@ -236,8 +422,10 @@ class AssistantHost {
   /** Checks the saved settings and key without spending tokens: { ok, message }. */
   async test() {
     const ready = this.setup();
-    // Without a model the connection can still be checked, and it lists the models.
-    if (ready.error && ready.missing !== 'model') return { ok: false, message: ready.error };
+    // Without a model the connection can still be checked, and it lists the
+    // models. Listing them sends no conversation, so it also works before a
+    // local server is confirmed.
+    if (ready.error && ready.missing !== 'model' && ready.missing !== 'confirm') return { ok: false, message: ready.error };
     const { config, preset } = ready;
     const key = ready.key || '';
     try {
@@ -328,8 +516,18 @@ class AssistantHost {
     };
   }
 
-  /** Starts a run for the person's message; events go to the window's panel. Resolves { ok: true } at once. */
+  /** True while Biclutch is in Browse with agents mode, the only mode the assistant works in. */
+  _agentsOn() {
+    return (this.ctx.stores.settings.get() || {}).mode === 'agents';
+  }
+
+  /**
+   * Starts a run for the person's message; events go to the window's panel.
+   * Resolves { ok: true } at once. Refused, sending nothing, outside Browse
+   * with agents mode.
+   */
   async send(win, text) {
+    if (!this._agentsOn()) throw new Error(AGENTS_OFF);
     const slot = this._slot(win);
     if (slot.assistant.busy) throw new Error(BUSY);
     const ready = this.setup();
@@ -387,6 +585,24 @@ class AssistantHost {
     const info = this.tabInfo(win);
     this.tabChanged(win);
     return { tab: info, shared };
+  }
+
+  /**
+   * After a mode switch (ipc.js): outside Browse with agents mode, stops
+   * every window's run, so nothing more goes to the provider, and closes
+   * every open panel. Transcripts are kept.
+   */
+  modeChanged() {
+    if (this._agentsOn()) return;
+    for (const slot of this._slots.values()) {
+      try { slot.assistant.stop(); } catch { /* already stopped */ }
+    }
+    const wm = this.ctx.wm;
+    for (const win of (wm && Array.isArray(wm.windows) ? wm.windows : [])) {
+      try {
+        if (win && win.panelOpen && typeof win.togglePanel === 'function') win.togglePanel(false);
+      } catch { /* the window is closing */ }
+    }
   }
 
   /** Stops the window's run and drops its state (the window closed). */
@@ -494,4 +710,4 @@ function electron() {
   return require('electron');
 }
 
-module.exports = { AssistantHost, TRANSCRIPT_CAP, BUSY, NOT_SET_UP };
+module.exports = { AssistantHost, TRANSCRIPT_CAP, BUSY, NOT_SET_UP, AGENTS_OFF };

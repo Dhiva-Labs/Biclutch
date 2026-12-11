@@ -1,10 +1,11 @@
 'use strict';
 
 // Privacy and security decisions that need no Electron, so they are unit
-// tested (test/hardening.test.js): what a page learns when it checks or asks
-// for a permission, which cookies "Block third-party cookies" strips, the
-// WebRTC policy, the privacy settings' allowed values, and the opt-in update
-// check. main.js, tabs.js, windows.js and ipc.js wire them in.
+// tested (test/hardening.test.js, test/r3-privacy.test.js): what a page
+// learns when it checks or asks for a permission, which cookies "Block
+// third-party cookies" strips, the WebRTC policy, spellcheck, the privacy
+// settings' allowed values, and the opt-in update check. main.js, tabs.js,
+// windows.js and ipc.js wire them in.
 
 const { parse } = require('tldts-experimental');
 
@@ -18,6 +19,9 @@ const PRIVACY_VALUES = Object.freeze({
   webrtc: ['protect', 'default'],
   // Opt-in: at most once a day, ask GitHub for the latest release.
   updateCheck: [true, false],
+  // Opt-in: spellcheck. Chromium downloads its dictionaries from Google, so
+  // it is off until the person turns it on (read with spellcheckOf).
+  spellcheck: [true, false],
 });
 
 /**
@@ -43,6 +47,51 @@ function privacyOf(settings) {
   };
 }
 
+/**
+ * True when the person turned spellcheck on (settings.privacy.spellcheck).
+ * Off when missing or not exactly true. Kept out of privacyOf so its shape
+ * stays as it was.
+ */
+function spellcheckOf(settings) {
+  const p = settings && settings.privacy;
+  return !!(p && p.spellcheck === true);
+}
+
+/** spellcheckOf a settings.json read before the app is ready (off when unreadable). */
+function launchSpellcheck(readFile, file) {
+  try {
+    return spellcheckOf(JSON.parse(readFile(file, 'utf8')));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Spellcheck for a session. Off: no dictionary language at all, which is
+ * what stops Chromium from downloading a Hunspell dictionary from Google's
+ * servers (turning the checker off alone does not). On: the languages in
+ * `wanted` that Chromium has a dictionary for, else en-US; Chromium then
+ * downloads those dictionaries. Never throws (macOS uses its own checker).
+ * Returns whether spellcheck is on.
+ */
+function applySpellcheck(ses, on, wanted = []) {
+  if (!ses) return false;
+  try {
+    if (!on) {
+      if (typeof ses.setSpellCheckerLanguages === 'function') ses.setSpellCheckerLanguages([]);
+      if (typeof ses.setSpellCheckerEnabled === 'function') ses.setSpellCheckerEnabled(false);
+      return false;
+    }
+    const available = Array.isArray(ses.availableSpellCheckerLanguages) ? ses.availableSpellCheckerLanguages : [];
+    const langs = [...new Set((Array.isArray(wanted) ? wanted : []).filter((l) => available.includes(l)))];
+    if (typeof ses.setSpellCheckerEnabled === 'function') ses.setSpellCheckerEnabled(true);
+    if (typeof ses.setSpellCheckerLanguages === 'function') ses.setSpellCheckerLanguages(langs.length ? langs : ['en-US']);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** The webContents WebRTC IP handling policy for these settings. */
 function webrtcPolicy(settings) {
   // Only the default route's public address may appear in ICE candidates:
@@ -53,10 +102,17 @@ function webrtcPolicy(settings) {
 
 // ---------- permissions ----------
 
-// Granted without asking (same list as before this module existed).
+// Granted without asking (same list as before this module existed). The
+// window shows a notice for full screen and pointer lock (windows.js).
 const AUTO_ALLOW = new Set(['fullscreen', 'pointerLock', 'clipboard-sanitized-write', 'mediaKeySystem']);
 // Asked in a dialog; the answer is remembered per site in settings.sitePermissions.
 const PROMPTABLE = new Set(['media', 'geolocation', 'notifications', 'midi', 'midiSysex']);
+// Checks Chromium makes before giving a page the names and ids of cameras,
+// microphones and speakers (enumerateDevices). They say granted only after
+// the person allowed that site's camera/microphone, as in Chrome; until then
+// a page sees blank entries. (navigator.permissions.query for camera and
+// microphone then says "denied" rather than "prompt"; asking still works.)
+const MEDIA_CHECKS = new Set(['media', 'speaker-selection']);
 // Never granted, and reported as denied when a page only checks. Without a
 // check handler Electron answers "granted" to every check, and some features
 // use the check alone: queryLocalFonts() listed every installed font that way.
@@ -70,32 +126,123 @@ const DENIED_CHECKS = new Set([
   'clipboard-read', 'deprecated-sync-clipboard-read',
 ]);
 
+/** The settings.sitePermissions key a permission's answer is kept under. */
+function savedKeyOf(permission) {
+  return permission === 'speaker-selection' ? 'media' : permission;
+}
+
+/**
+ * The answer that counts for a site: in a normal window its saved answer; in
+ * a private window the answer given in that window (`sessionAnswer`), else
+ * only a saved Block. A saved Allow never carries into a private window, so
+ * it asks again and the site can't tell it is the same person.
+ */
+function rememberedAnswer({ incognito = false, saved, sessionAnswer } = {}) {
+  const known = (v) => (v === 'allow' || v === 'deny' ? v : undefined);
+  if (!incognito) return known(saved);
+  return known(sessionAnswer) || (saved === 'deny' ? 'deny' : undefined);
+}
+
 /**
  * What to do with a permission request: 'allow', 'deny', or 'ask' (show the
- * dialog). `saved` is the site's remembered answer ('allow' | 'deny' | undefined).
+ * dialog). `saved` is the site's remembered answer in the normal profile
+ * ('allow' | 'deny' | undefined); `sessionAnswer` the answer given in this
+ * private window.
  */
-function permissionRequestDecision(permission, { incognito = false, saved } = {}) {
+function permissionRequestDecision(permission, { incognito = false, saved, sessionAnswer } = {}) {
   if (AUTO_ALLOW.has(permission)) return 'allow';
   if (!PROMPTABLE.has(permission)) return 'deny';
   if (incognito && permission === 'notifications') return 'deny';
-  if (saved === 'allow') return 'allow';
-  if (saved === 'deny') return 'deny';
+  const answer = rememberedAnswer({ incognito, saved, sessionAnswer });
+  if (answer === 'allow') return 'allow';
+  if (answer === 'deny') return 'deny';
   return 'ask';
 }
 
 /**
  * The answer to a permission check (navigator.permissions.query and the
- * checks Chromium makes before using a feature). Denied features say so; a
- * site's saved "Block" says so; everything else keeps Electron's default
- * answer (granted), so prompts, media and Copy buttons work as before.
+ * checks Chromium makes before using a feature). Denied features say so;
+ * camera, microphone and speaker names need an Allow (MEDIA_CHECKS); a
+ * site's Block says so; everything else keeps Electron's default answer
+ * (granted), so prompts and Copy buttons work as before.
  */
-function permissionCheckDecision(permission, { incognito = false, saved } = {}) {
+function permissionCheckDecision(permission, { incognito = false, saved, sessionAnswer } = {}) {
   if (DENIED_CHECKS.has(permission)) return false;
+  const answer = rememberedAnswer({ incognito, saved, sessionAnswer });
+  if (MEDIA_CHECKS.has(permission)) return answer === 'allow';
   if (PROMPTABLE.has(permission)) {
     if (incognito && permission === 'notifications') return false;
-    return saved !== 'deny';
+    return answer !== 'deny';
   }
   return true;
+}
+
+/** The origin of a URL ('' for anything without one). */
+function originOf(url) {
+  try {
+    const o = new URL(String(url || '')).origin;
+    return o && o !== 'null' ? o : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * The check and request handlers main.js installs on a session.
+ * - savedPermission(origin, key): the normal profile's remembered answer.
+ * - savePermission(origin, key, 'allow' | 'deny'): remembers one (normal
+ *   windows only).
+ * - ask(origin, permission, wc): shows the dialog; resolves true for Allow.
+ * - onAllowed(wc, permission, origin): told when full screen or pointer
+ *   lock is granted, so the window can show its notice.
+ * A private session keeps its own answers in memory, for as long as the
+ * session lives, and never saves them. A failed dialog is a no.
+ */
+function createPermissionHandlers({ incognito = false, savedPermission, savePermission, ask, onAllowed } = {}) {
+  const answers = new Map(); // private sessions: `${origin} ${key}` -> 'allow' | 'deny'
+  const lookup = (origin, permission) => {
+    if (!origin) return {};
+    const key = savedKeyOf(permission);
+    let saved;
+    try { saved = typeof savedPermission === 'function' ? savedPermission(origin, key) : undefined; } catch { saved = undefined; }
+    return { saved, sessionAnswer: incognito ? answers.get(`${origin} ${key}`) : undefined };
+  };
+  const check = (wc, permission, requestingOrigin) => {
+    try {
+      return permissionCheckDecision(permission, { incognito, ...lookup(originOf(requestingOrigin), permission) });
+    } catch {
+      return false;
+    }
+  };
+  const request = (wc, permission, callback, details) => {
+    let origin = '';
+    try { origin = originOf((details && details.requestingUrl) || (wc && typeof wc.getURL === 'function' ? wc.getURL() : '')); } catch { origin = ''; }
+    const decision = permissionRequestDecision(permission, { incognito, ...lookup(origin, permission) });
+    if (decision === 'allow') {
+      if (AUTO_ALLOW.has(permission) && typeof onAllowed === 'function') {
+        try { onAllowed(wc, permission, origin); } catch { /* the window is closing */ }
+      }
+      return callback(true);
+    }
+    if (decision === 'deny') return callback(false);
+    Promise.resolve()
+      .then(() => (typeof ask === 'function' ? ask(origin, permission, wc) : false))
+      .then((answer) => {
+        const allow = answer === true;
+        if (origin) {
+          const value = allow ? 'allow' : 'deny';
+          const key = savedKeyOf(permission);
+          if (incognito) answers.set(`${origin} ${key}`, value);
+          else if (typeof savePermission === 'function') {
+            try { savePermission(origin, key, value); } catch { /* still answer the page */ }
+          }
+        }
+        callback(allow);
+      })
+      .catch(() => callback(false));
+    return undefined;
+  };
+  return { check, request };
 }
 
 // ---------- third-party cookies ----------
@@ -135,7 +282,8 @@ function topUrlOf(details) {
  * WebSocket of another site than the top-level page. Top-level navigations
  * are never third-party (sign-in redirects through another site keep their
  * cookies). Requests whose page is unknown (a service worker's, say) are not
- * counted. Internal pages (biclutch://) never need any site's cookies.
+ * counted. Internal pages (biclutch://) and local files, the toolbar
+ * included, never need any site's cookies.
  */
 function isThirdPartyRequest({ url, resourceType, topUrl }) {
   if (resourceType === 'mainFrame') return false;
@@ -148,7 +296,8 @@ function isThirdPartyRequest({ url, resourceType, topUrl }) {
     return false;
   }
   if (!/^(https?|wss?):$/.test(req.protocol)) return false;
-  if (top.protocol === 'biclutch:') return true;
+  // Internal pages and the toolbar (a file: page) never need any site's cookies.
+  if (top.protocol === 'biclutch:' || top.protocol === 'file:') return true;
   if (!/^https?:$/.test(top.protocol)) return false;
   return siteOf(req.hostname) !== siteOf(top.hostname);
 }
@@ -355,12 +504,18 @@ module.exports = {
   PRIVACY_VALUES,
   cleanPrivacyPatch,
   privacyOf,
+  spellcheckOf,
+  launchSpellcheck,
+  applySpellcheck,
   webrtcPolicy,
   AUTO_ALLOW,
   PROMPTABLE,
+  MEDIA_CHECKS,
   DENIED_CHECKS,
+  savedKeyOf,
   permissionRequestDecision,
   permissionCheckDecision,
+  createPermissionHandlers,
   siteOf,
   topUrlOf,
   isThirdPartyRequest,

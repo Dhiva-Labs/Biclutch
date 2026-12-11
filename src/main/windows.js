@@ -3,12 +3,18 @@
 // Window management: each AppWindow is a frameless BaseWindow holding a
 // chrome WebContentsView (tab strip + toolbar, drawn by src/ui) stacked above
 // per-tab WebContentsViews, and, while it is open, the assistant panel: a
-// biclutch://panel view on the right, between the tabs and the chrome.
+// biclutch://panel view on the right, between the tabs and the chrome. A
+// private window's chrome and panel use that window's in-memory session, as
+// its tabs do. While a page is full screen or has hidden the pointer, a
+// small notice view says how to get out.
+// The toolbar is served by the biclutch: scheme handler (pages.js), not from
+// file:, and only its own view has its preload. That view never leaves the
+// toolbar page and opens no windows, so no other page ever gets the preload.
 
 const path = require('path');
 const { BaseWindow, WebContentsView, session, nativeTheme } = require('electron');
 const { TabManager, TOP_CHROME } = require('./tabs');
-const { webrtcPolicy } = require('./hardening');
+const { webrtcPolicy, siteOf } = require('./hardening');
 
 // Height of the violet "your agent can use this tab" bar under the toolbar.
 const AGENT_BAR = 30;
@@ -17,11 +23,64 @@ const PANEL_WIDTH = 380;
 const PANEL_URL = 'biclutch://panel';
 const pages = require('./pages');
 
+// The full-screen and pointer-lock notice: size, distance from the top, and
+// how long it shows. Its two lines always fit: the site is at most
+// NOTICE_SITE_MAX characters (host names are lower-case ASCII), and the Esc
+// sentence has its own line.
+const NOTICE_WIDTH = 520;
+const NOTICE_HEIGHT = 56;
+const NOTICE_TOP = 16;
+const NOTICE_MS = 4000;
+const NOTICE_SITE_MAX = 24;
+
 const CHROME_PRELOAD = path.join(__dirname, '..', 'ui', 'preload-chrome.js');
-const CHROME_HTML = path.join(__dirname, '..', 'ui', 'chrome.html');
 const PAGES_PRELOAD = path.join(__dirname, '..', 'pages', 'preload-pages.js');
 
 let nextWindowId = 1;
+
+/**
+ * The site a page's origin or URL belongs to, as the notice names it: its
+ * registrable domain (accounts.example.com -> example.com), so a page can't
+ * pass for another site with a long host name. A long one is cut from the
+ * left, so its end, the part that says whose site it is, always shows.
+ * '' when there is no web address.
+ */
+function siteLabel(url) {
+  let site = '';
+  try {
+    const u = new URL(String(url || ''));
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    site = siteOf(u.hostname);
+  } catch {
+    return '';
+  }
+  return site.length > NOTICE_SITE_MAX ? `…${site.slice(site.length - (NOTICE_SITE_MAX - 1))}` : site;
+}
+
+const escapeHtml = (text) => String(text).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+/** The notice's two lines: what took over, and how to get out. */
+function noticeLines(kind, origin) {
+  const site = siteLabel(origin) || 'This page';
+  return kind === 'pointerLock'
+    ? [`${site} hid your pointer.`, 'Press Esc to show it.']
+    : [`${site} is full screen.`, 'Press Esc to exit full screen.'];
+}
+
+/**
+ * A static data: page (no script) showing `lines`, one per row. A row never
+ * wraps and clips only its own end, so the Esc line always shows.
+ */
+function noticeUrl(lines) {
+  const html = '<!doctype html><html><head><meta charset="utf-8">'
+    + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">'
+    + '<style>html,body{margin:0;height:100%;background:transparent;overflow:hidden;user-select:none;cursor:default}'
+    + '.box{box-sizing:border-box;height:100%;padding:8px 18px;border-radius:10px;background:rgba(24,26,32,.92);'
+    + 'color:#fff;font:14px/20px system-ui,sans-serif;text-align:center}'
+    + '.row{white-space:nowrap;overflow:hidden}</style>'
+    + `</head><body><div class="box">${lines.map((l) => `<div class="row">${escapeHtml(l)}</div>`).join('')}</div></body></html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
 
 class AppWindow {
   constructor(appCtx, { incognito = false } = {}) {
@@ -33,6 +92,10 @@ class AppWindow {
     this.htmlFullscreen = false;
     this.panelOpen = false;
     this.panelView = null; // created the first time the panel opens
+    // The full-screen / pointer-lock notice, while it shows: { view, kind, text, timer, tab }.
+    this.notice = null;
+    // The tab that last got full screen, and from where (set by the permission handler).
+    this._fullscreenFrom = null;
 
     if (incognito) {
       const ses = session.fromPartition(this.partition);
@@ -58,12 +121,24 @@ class AppWindow {
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,
+        // The toolbar draws each tab's icon from the URL the page named, so in
+        // a private window it must fetch in that window's own session, never
+        // with the normal profile's cookies and disk cache.
+        partition: this.partition, // undefined => default session
       },
     });
     this.chromeView.setBackgroundColor('#00000000');
     this.win.contentView.addChildView(this.chromeView);
-    this.chromeView.webContents.loadFile(CHROME_HTML);
-    this.chromeView.webContents.on('did-finish-load', () => {
+    const chromeWc = this.chromeView.webContents;
+    // The toolbar page never navigates or opens windows itself. A link or
+    // file dropped on it would load another page into this view, with the
+    // toolbar's preload, so every such navigation is refused.
+    chromeWc.on('will-navigate', (e) => e.preventDefault());
+    chromeWc.on('will-frame-navigate', (e) => e.preventDefault());
+    chromeWc.on('will-redirect', (e) => e.preventDefault());
+    try { chromeWc.setWindowOpenHandler(() => ({ action: 'deny' })); } catch { /* closing */ }
+    chromeWc.loadURL(pages.toolbarUrl()).catch(() => { /* the window is closing */ });
+    chromeWc.on('did-finish-load', () => {
       this.sendChrome('chrome:init', {
         incognito: this.incognito,
         dark: appCtx.darkTheme(),
@@ -72,7 +147,7 @@ class AppWindow {
         tabWheel: appCtx.stores.settings.get().tabWheel,
       });
       this.tabs.sync();
-      this.sendChrome('downloads:badge', appCtx.dl.summary());
+      this.sendChrome('downloads:badge', appCtx.dl.summary({ session: this.ownSession() }));
       if (appCtx.agents) this.sendChrome('agent:state', appCtx.agents.statePayload());
       this.sendChrome('panel:state', { open: this.panelOpen });
     });
@@ -88,6 +163,7 @@ class AppWindow {
       if (!this.incognito && !this.appCtx.wm.quitting) this.appCtx.wm.saveSession();
     });
     this.win.on('closed', () => {
+      this.hideNotice();
       if (this.appCtx.assistant) this.appCtx.assistant.forget(this);
       this.tabs.destroy();
       try { this.chromeView.webContents.close(); } catch { /* gone */ }
@@ -99,6 +175,16 @@ class AppWindow {
 
     this.layout();
     this.win.show();
+  }
+
+  /**
+   * This window's session: the private window's own, else the default one.
+   * The toolbar view is in it from the start; tabs.session is set only once
+   * the first tab exists.
+   */
+  ownSession() {
+    if (this.tabs && this.tabs.session) return this.tabs.session;
+    try { return this.chromeView.webContents.session || null; } catch { return null; }
   }
 
   get chromeHeight() {
@@ -156,15 +242,92 @@ class AppWindow {
       this.panelView.setVisible(pw > 0);
       if (pw > 0) this.panelView.setBounds({ x: width - pw, y: ch, width: pw, height: Math.max(0, height - ch) });
     }
+    if (this.notice) this.notice.view.setBounds(this._noticeBounds(width));
     if (this.appCtx.assistant) this.appCtx.assistant.tabChanged(this);
   }
 
   keepChromeOnTop() {
     // Re-adding an existing child view moves it to the top of the z-order:
     // tabs at the bottom, then the panel, then the chrome (its menus and
-    // suggestions drop down over everything).
+    // suggestions drop down over everything), then a full-screen notice.
     if (this.panelView && this.panelOpen) this.win.contentView.addChildView(this.panelView);
     this.win.contentView.addChildView(this.chromeView);
+    if (this.notice) this.win.contentView.addChildView(this.notice.view);
+  }
+
+  _noticeBounds(width = this.win.getContentBounds().width) {
+    const w = Math.max(0, Math.min(NOTICE_WIDTH, width - 32));
+    return { x: Math.max(0, Math.round((width - w) / 2)), y: NOTICE_TOP, width: w, height: NOTICE_HEIGHT };
+  }
+
+  /**
+   * Shows "<site> is full screen. Press Esc to exit full screen." (or, for
+   * pointer lock, how to get the pointer back) over the page for a few
+   * seconds. The notice is a static page in its own view, on top of
+   * everything; it never keeps the keyboard, so Esc keeps reaching the page
+   * and Chromium's own exit.
+   */
+  showNotice(kind, origin, tab = this.tabs && this.tabs.active) {
+    const lines = noticeLines(kind, origin);
+    const text = lines.join(' ');
+    const shown = this.notice;
+    if (shown && shown.kind === kind && shown.text === text) {
+      // Granted again while it shows: keep the same view, show it for longer.
+      shown.tab = tab || shown.tab;
+      clearTimeout(shown.timer);
+      shown.timer = this._noticeTimer(shown.view);
+      return shown.view;
+    }
+    this.hideNotice();
+    const view = new WebContentsView({
+      webPreferences: {
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        javascript: false,
+        partition: this.partition, // undefined => default session
+      },
+    });
+    try { view.setBackgroundColor('#00000000'); } catch { /* closing */ }
+    const wc = view.webContents;
+    const giveBack = () => {
+      const target = (this.notice && this.notice.tab) || tab;
+      try { if (target && target.wc && !target.wc.isDestroyed()) target.wc.focus(); } catch { /* closed */ }
+    };
+    wc.on('focus', giveBack);
+    // A static page: nothing in it may navigate or open anything.
+    wc.on('will-navigate', (e) => e.preventDefault());
+    try { wc.setWindowOpenHandler(() => ({ action: 'deny' })); } catch { /* closing */ }
+    try { wc.loadURL(noticeUrl(lines)).catch(() => { }); } catch { /* closing */ }
+    this.notice = { view, kind, text, timer: this._noticeTimer(view), tab };
+    view.setBounds(this._noticeBounds());
+    this.win.contentView.addChildView(view);
+    return view;
+  }
+
+  _noticeTimer(view) {
+    const timer = setTimeout(() => { if (this.notice && this.notice.view === view) this.hideNotice(); }, NOTICE_MS);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    return timer;
+  }
+
+  hideNotice() {
+    const n = this.notice;
+    if (!n) return;
+    this.notice = null;
+    clearTimeout(n.timer);
+    try { this.win.contentView.removeChildView(n.view); } catch { /* window gone */ }
+    try { n.view.webContents.close(); } catch { /* gone */ }
+  }
+
+  /**
+   * Full screen or pointer lock was just granted to `tab` (main.js's
+   * permission handler). Pointer lock shows its notice now; full screen
+   * shows it when the page actually goes full screen (setHtmlFullscreen).
+   */
+  exclusiveAccess(tab, permission, origin) {
+    if (permission === 'pointerLock') this.showNotice('pointerLock', origin, tab);
+    else if (permission === 'fullscreen') this._fullscreenFrom = { tab, origin, at: Date.now() };
   }
 
   _createPanelView() {
@@ -227,6 +390,17 @@ class AppWindow {
     this.htmlFullscreen = on;
     this.overlayHeight = 0;
     this.layout();
+    if (on) {
+      // The tab that asked for full screen a moment ago, else the active one.
+      const from = this._fullscreenFrom;
+      this._fullscreenFrom = null;
+      const recent = from && Date.now() - from.at < 10000 && this.tabs.tabs.includes(from.tab);
+      const tab = recent ? from.tab : this.tabs.active;
+      const origin = recent && from.origin ? from.origin : (tab ? tab.currentUrl() : '');
+      this.showNotice('fullscreen', origin, tab);
+    } else if (this.notice && this.notice.kind === 'fullscreen') {
+      this.hideNotice();
+    }
   }
 
   /** Applies Settings > Privacy to this window's tabs and panel. */
@@ -298,6 +472,13 @@ class WindowManager {
       if (tab) return { win: w, tab };
     }
     return null;
+  }
+
+  /** A page was granted full screen or pointer lock: its window shows the notice. */
+  exclusiveAccess(wc, permission, origin) {
+    let found = null;
+    try { found = wc ? this.byTabWebContents(wc) : null; } catch { found = null; }
+    if (found) found.win.exclusiveAccess(found.tab, permission, origin);
   }
 
   broadcast(channel, payload) {

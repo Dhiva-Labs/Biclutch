@@ -13,10 +13,13 @@ that forwards to the Biclutch running on the person's computer in
   writes Biclutch's own bridge command (`ctx.stdioCommand()`, the Biclutch
   executable with `--mcp-stdio`) into each app's config. It needs no Node.js
   and nothing published.
-- **From the app's side:** the store channels below (Claude Code plugin, VS Code
-  extension, MCP Registry listings) and the hand-written snippets in
-  `biclutch-mcp/README.md` run `npx -y biclutch-mcp`, the npm package in
-  `biclutch-mcp/`. These need the npm package published.
+- **From the app's side:** the store channels below (VS Code extension, MCP
+  Registry listings) and the hand-written snippets in `biclutch-mcp/README.md`
+  run `npx -y biclutch-mcp`, the npm package in `biclutch-mcp/`. These need the
+  npm package published. The Claude Code plugin and the Claude Desktop
+  extension carry their own copy of that package instead, because Claude Code
+  starts plugin servers in the person's project folder, where `npx` would run a
+  `biclutch-mcp` the project itself provides.
 
 Neither route ever carries the connection token or the HTTP endpoint.
 
@@ -49,6 +52,7 @@ Codex, Gemini CLI, Zed and the others need no package of their own: Biclutch's
    ```bash
    cd ecosystem/biclutch-mcp
    npm run check-sync     # lib/stdio-bridge.js still matches src/main/agent/stdio-bridge.js
+   node ../claude-plugin/build.js --check   # the plugin's bundled copy still matches this package
    npm run check-name     # the registry name is spelled as GitHub spells the account (asks api.github.com)
    npm test
    npm pack --dry-run     # LICENSE, README.md, package.json, bin/, lib/ only
@@ -88,7 +92,8 @@ versions need no token on a laptop.
 
 New version: bump `version` in `package.json` **and** both `version` fields in
 `server.json`, run `npm run sync` if Biclutch's `stdio-bridge.js` changed, then
-publish. If the package moves to its own repository, run the drift check from
+`node build.js` in `../claude-plugin` (the plugin's bundled copy) and in
+`../claude-desktop-extension`, then publish. If the package moves to its own repository, run the drift check from
 the Biclutch checkout with `BICLUTCH_SRC=/path/to/biclutch npm run check-sync`.
 
 ### 2. Official MCP Registry
@@ -140,7 +145,9 @@ as `identifier`, `fileSha256`, `"transport": {"type": "stdio"}`).
 ### 3. Claude Code plugin marketplace
 
 `ecosystem/claude-plugin/` is a marketplace named `biclutch` with one plugin,
-`biclutch`, whose `.mcp.json` runs `npx -y biclutch-mcp`. Claude Code reads
+`biclutch`, whose `.mcp.json` runs `node ${CLAUDE_PLUGIN_ROOT}/server/bin/biclutch-mcp.js`,
+a copy of the npm package that `node build.js` in that folder writes (commit
+it: the plugin is installed from the repository as it is). Claude Code reads
 `.claude-plugin/marketplace.json` from the root of the repository it is given,
 so the folder's contents go to the root of a public repository (for example
 `Dhiva-Labs/biclutch-plugins`).

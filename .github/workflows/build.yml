@@ -166,8 +166,11 @@ jobs:
 
       # The fuses electron-builder flips (package.json > build.electronFuses):
       # no ELECTRON_RUN_AS_NODE, NODE_OPTIONS or --inspect, encrypted cookies,
-      # app code only from the integrity-checked app.asar. Linux has no ASAR
-      # integrity check yet (macOS and Windows do); the fuse is set anyway.
+      # app code only from the integrity-checked app.asar, and no extra
+      # privileges for file: pages (the toolbar is served by the biclutch:
+      # scheme). Linux has no ASAR integrity check yet (macOS and Windows do);
+      # the fuse is set anyway. The step fails unless every fuse reads as
+      # listed.
       - name: Check the Electron fuses
         run: |
           unpacked=(dist/linux*-unpacked)
@@ -176,7 +179,8 @@ jobs:
           echo "$out"
           for want in "RunAsNode is Disabled" "EnableNodeOptionsEnvironmentVariable is Disabled" \
             "EnableNodeCliInspectArguments is Disabled" "EnableCookieEncryption is Enabled" \
-            "EnableEmbeddedAsarIntegrityValidation is Enabled" "OnlyLoadAppFromAsar is Enabled"; do
+            "EnableEmbeddedAsarIntegrityValidation is Enabled" "OnlyLoadAppFromAsar is Enabled" \
+            "GrantFileProtocolExtraPrivileges is Disabled"; do
             grep -qF "$want" <<<"$out" || { echo "::error::fuse not set: $want"; exit 1; }
           done
 
@@ -287,7 +291,8 @@ jobs:
           echo "$out"
           for want in "RunAsNode is Disabled" "EnableNodeOptionsEnvironmentVariable is Disabled" \
             "EnableNodeCliInspectArguments is Disabled" "EnableCookieEncryption is Enabled" \
-            "EnableEmbeddedAsarIntegrityValidation is Enabled" "OnlyLoadAppFromAsar is Enabled"; do
+            "EnableEmbeddedAsarIntegrityValidation is Enabled" "OnlyLoadAppFromAsar is Enabled" \
+            "GrantFileProtocolExtraPrivileges is Disabled"; do
             grep -qF "$want" <<<"$out" || { echo "::error::fuse not set: $want"; exit 1; }
           done
 
@@ -377,7 +382,8 @@ jobs:
           echo "$out"
           for want in "RunAsNode is Disabled" "EnableNodeOptionsEnvironmentVariable is Disabled" \
             "EnableNodeCliInspectArguments is Disabled" "EnableCookieEncryption is Enabled" \
-            "EnableEmbeddedAsarIntegrityValidation is Enabled" "OnlyLoadAppFromAsar is Enabled"; do
+            "EnableEmbeddedAsarIntegrityValidation is Enabled" "OnlyLoadAppFromAsar is Enabled" \
+            "GrantFileProtocolExtraPrivileges is Disabled"; do
             grep -qF "$want" <<<"$out" || { echo "::error::fuse not set: $want"; exit 1; }
           done
           test -f "$app/Contents/Resources/THIRD_PARTY_NOTICES.md" \

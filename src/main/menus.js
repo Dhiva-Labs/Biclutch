@@ -4,6 +4,30 @@
 
 const { Menu, clipboard, app } = require('electron');
 const { searchUrl } = require('./omni');
+const { webMayOpen, schemeOf } = require('./tabs');
+
+/**
+ * True when "Save Image" may download `url` from a page: web, data: and
+ * blob: images only, never a local file or an internal page.
+ */
+function mayDownloadFromPage(url) {
+  return ['http', 'https', 'data', 'blob'].includes(schemeOf(url));
+}
+
+/** The address of the page in `tab`, or '' when it can't be told. */
+function pageUrlOf(tab) {
+  try {
+    if (typeof tab.currentUrl === 'function') return tab.currentUrl() || '';
+    return (tab.wc && typeof tab.wc.getURL === 'function' && tab.wc.getURL()) || '';
+  } catch {
+    return '';
+  }
+}
+
+/** The host of `url` for a menu label, or ''. */
+function hostLabel(url) {
+  try { return new URL(url).hostname || ''; } catch { return ''; }
+}
 
 // macOS takes the first menu as the app's own and keeps Cmd+Tab (app
 // switcher), Cmd+H (hide) and F11 (show desktop) for itself; see template().
@@ -222,28 +246,57 @@ function buildMenus(ctx) {
   function pageContextMenu(fwin, tab, params) {
     const items = [];
     const engine = ctx.stores.settings.get().searchEngine;
+    // The page the link or image is on. A page may only have web addresses
+    // opened in new tabs (internal pages only from internal pages), never a
+    // local file: these items go through tabs.create, which Chromium's own
+    // "Not allowed to load local resource" check doesn't see.
+    const pageUrl = pageUrlOf(tab);
+
+    // Pop-ups the page tried to open without a click (tabs.js blocked them).
+    const blocked = Array.isArray(tab.blockedPopups) ? tab.blockedPopups : [];
+    if (blocked.length) {
+      const last = blocked[blocked.length - 1];
+      const site = hostLabel(pageUrl);
+      items.push(
+        { label: `Open Blocked Pop-up (${hostLabel(last) || 'page'})`, click: () => fwin.tabs.openBlockedPopup(tab) },
+        ...(site ? [{
+          label: `Allow Pop-ups from ${site}`,
+          click: () => {
+            fwin.tabs.allowPopups(site);
+            fwin.sendChrome('toast', { text: `Pop-ups from ${site} are allowed in this window` });
+          },
+        }] : []),
+        { type: 'separator' },
+      );
+    }
 
     if (params.linkURL) {
+      const link = params.linkURL;
       items.push(
-        { label: 'Open Link in New Tab', click: () => fwin.tabs.create(params.linkURL, { background: true }) },
-        { label: 'Copy Link Address', click: () => clipboard.writeText(params.linkURL) },
-        { label: 'Turbo Download Link', click: () => ctx.dl.startTurbo(params.linkURL, tab.wc.session) },
+        ...(webMayOpen(link, pageUrl) ? [{ label: 'Open Link in New Tab', click: () => fwin.tabs.create(link, { background: true }) }] : []),
+        { label: 'Copy Link Address', click: () => clipboard.writeText(link) },
+        // Turbo only fetches web addresses (downloads.js refuses others too).
+        ...(['http', 'https'].includes(schemeOf(link)) ? [{
+          label: 'Turbo Download Link',
+          click: () => ctx.dl.startTurbo(link, tab.wc.session, { wc: tab.wc, incognito: !!fwin.incognito }),
+        }] : []),
         { type: 'separator' },
       );
     }
     if (params.mediaType === 'image' && params.srcURL) {
+      const src = params.srcURL;
       items.push(
-        { label: 'Open Image in New Tab', click: () => fwin.tabs.create(params.srcURL, { background: true }) },
-        {
+        ...(webMayOpen(src, pageUrl) ? [{ label: 'Open Image in New Tab', click: () => fwin.tabs.create(src, { background: true }) }] : []),
+        ...(mayDownloadFromPage(src) ? [{
           label: 'Save Image',
           click: () => {
             // The person's own download: not asked about in a tab an agent can use.
-            ctx.dl.markPersonDownload(tab.wc, params.srcURL);
-            tab.wc.downloadURL(params.srcURL);
+            ctx.dl.markPersonDownload(tab.wc, src);
+            tab.wc.downloadURL(src);
           },
-        },
+        }] : []),
         { label: 'Copy Image', click: () => tab.wc.copyImageAt(params.x, params.y) },
-        { label: 'Copy Image Address', click: () => clipboard.writeText(params.srcURL) },
+        { label: 'Copy Image Address', click: () => clipboard.writeText(src) },
         { type: 'separator' },
       );
     }
@@ -278,4 +331,4 @@ function buildMenus(ctx) {
   return { actions, hamburgerMenu, pageContextMenu, syncMode };
 }
 
-module.exports = { buildMenus };
+module.exports = { buildMenus, mayDownloadFromPage };

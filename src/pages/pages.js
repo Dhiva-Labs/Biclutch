@@ -324,7 +324,8 @@ if (page === 'panel') {
     badge.hidden = !access;
     badge.classList.toggle('shared', access === 'shared');
     badge.classList.toggle('opened', access === 'agent');
-    badge.textContent = access === 'shared' ? 'handed over' : access === 'agent' ? 'opened by assistant' : '';
+    // An 'agent' tab may have been opened by the assistant or by another agent.
+    badge.textContent = access === 'shared' ? 'handed over' : access === 'agent' ? 'opened by an agent' : '';
     badge.title = access ? 'The assistant can use this tab' : '';
     $('pn-handoff').hidden = !t || !!access || !web;
   }
@@ -334,6 +335,10 @@ if (page === 'panel') {
     meta = s;
     $('pn-model').textContent = !s.configured ? 'Not set up yet'
       : [s.providerLabel, s.model].filter(Boolean).join(' · ');
+    // What is missing, in the main process's words (a key, a model, a local server to confirm).
+    const why = !s.configured && typeof s.error === 'string' ? s.error : '';
+    $('pn-setup-why').textContent = why;
+    $('pn-setup-why').hidden = !why;
     $('pn-weak').hidden = !s.keyWeak;
     renderTab(s.tab);
     renderControls();
@@ -649,6 +654,7 @@ if (page === 'settings') {
     $('thirdPartyCookies').checked = cookies === 'block';
     $('webrtcProtect').checked = p.webrtc !== 'default';
     $('updateCheck').checked = p.updateCheck === true;
+    $('spellcheck').checked = p.spellcheck === true;
     const rt = runtime || {};
     // Third-party frames' own scripts follow the mode Biclutch started with.
     const atLaunch = rt.thirdPartyCookiesAtLaunch === 'block' ? 'block' : 'allow';
@@ -697,6 +703,7 @@ if (page === 'settings') {
     if (e.target.checked) { $('updateStatus').hidden = false; $('updateStatus').textContent = 'Checking\u2026'; }
     savePrivacy({ updateCheck: e.target.checked }, e.target);
   });
+  $('spellcheck').addEventListener('change', (e) => savePrivacy({ spellcheck: e.target.checked }, e.target));
 
   $('searchEngine').addEventListener('change', () => save({ searchEngine: $('searchEngine').value }));
   $('theme').addEventListener('change', () => save({ theme: $('theme').value }));
@@ -993,6 +1000,16 @@ if (page === 'settings') {
     return list.find((p) => p.id === id) || list[0] || null;
   };
   const showsBaseUrl = (p) => !!p && (p.id === 'custom' || !!p.local);
+  // An http:// address off this computer: everything sent there can be read on the way.
+  const plainHttp = (address) => {
+    try {
+      const u = new URL(address);
+      const host = u.hostname;
+      return u.protocol === 'http:' && host !== 'localhost' && host !== '[::1]' && !host.endsWith('.localhost') && !/^127\./.test(host);
+    } catch {
+      return false;
+    }
+  };
 
   function asError(text) {
     $('asError').textContent = text || '';
@@ -1054,6 +1071,18 @@ if (page === 'settings') {
     setValue($('asBaseUrl'), st.baseUrl || '');
     $('asBaseUrl').placeholder = p.baseUrl || 'http://127.0.0.1:8080/v1';
     $('asBaseUrlSub').textContent = p.local ? `Leave empty for ${p.baseUrl}` : 'The address of any OpenAI-compatible API';
+    $('asBaseUrlPlain').hidden = !showsBaseUrl(p) || !plainHttp(st.baseUrl || p.baseUrl || '');
+
+    // A server on this computer (Ollama, LM Studio, or a custom base URL
+    // there) runs the assistant only after the person says they run it. The
+    // main process decides which addresses are on this computer.
+    const local = !!data.localServer;
+    const confirmed = local && !!data.localConfirmed;
+    $('asLocalRow').hidden = !local;
+    $('asLocalConfirm').hidden = !local || confirmed;
+    const localStatus = $('asLocalStatus');
+    localStatus.textContent = confirmed ? 'You said you run this server.' : 'The assistant won\'t use it until you confirm.';
+    localStatus.classList.toggle('ok', confirmed);
 
     setValue($('asModel'), st.model || '');
     fillModels(p, st.model || '');
@@ -1067,14 +1096,19 @@ if (page === 'settings') {
     // ever reaches this page, never the key.
     const has = !!(data.keys && data.keys[p.id]);
     const session = has && !!(data.sessionKeys && data.sessionKeys[p.id]);
+    // A key for a provider without a fixed address works only at the address it was saved for.
+    const elsewhere = has && !!(data.keyElsewhere && data.keyElsewhere[p.id]);
     const store = data.keyStore || {};
     const noStore = store.ok === false;
     const sessionOk = store.sessionOnlyAvailable === true;
-    $('asKeyRow').hidden = !!p.local;
+    // A local server needs no key; a key set for one anyway can still be seen and removed.
+    $('asKeyRow').hidden = !!p.local && !has;
     $('asKeyLabel').textContent = p.needsKey ? 'API key' : 'API key (optional)';
     const keyStatus = $('asKeyStatus');
-    keyStatus.textContent = session ? 'Key for this session only' : has ? 'Key saved' : 'No key';
-    keyStatus.classList.toggle('ok', has);
+    keyStatus.textContent = elsewhere ? 'The key was saved for another address. Enter it again for this address, or remove it.'
+      : session ? 'Key for this session only' : has ? 'Key saved' : 'No key';
+    keyStatus.classList.toggle('ok', has && !elsewhere);
+    keyStatus.classList.toggle('bad', elsewhere);
     $('asKeyNoStore').hidden = !noStore;
     $('asKeyWeak').hidden = !store.weak || noStore;
     // Without a keyring a key can only be used for this session.
@@ -1130,6 +1164,8 @@ if (page === 'settings') {
   $('asModel').addEventListener('change', () => saveAssistant());
   $('asEffort').addEventListener('change', () => saveAssistant());
   $('asFallbacks').addEventListener('change', () => saveAssistant());
+  // The address in the form is saved with it, and is the one confirmed.
+  $('asLocalConfirm').addEventListener('click', () => saveAssistant({ confirmLocal: true }));
 
   $('asLoadModels').addEventListener('click', async () => {
     const btn = $('asLoadModels');
@@ -1162,6 +1198,8 @@ if (page === 'settings') {
     asError('');
     resetTest();
     try {
+      // The key is tied to the saved base URL: one just typed is saved first.
+      await asPending;
       const res = await call('pages:assistant-set-key', sessionOnly ? { provider, key, sessionOnly: true } : { provider, key });
       if (sessionOnly && !(res && res.sessionKeys && res.sessionKeys[provider])) {
         // The main process saved the key instead of keeping it for this

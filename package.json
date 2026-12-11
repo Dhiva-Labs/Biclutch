@@ -29,7 +29,8 @@
       "enableNodeCliInspectArguments": false,
       "enableCookieEncryption": true,
       "enableEmbeddedAsarIntegrityValidation": true,
-      "onlyLoadAppFromAsar": true
+      "onlyLoadAppFromAsar": true,
+      "grantFileProtocolExtraPrivileges": false
     },
     "files": [
       "src/**/*",
@@ -42,6 +43,7 @@
       "scripts/smoke-agents.js",
       "scripts/smoke-assistant.js",
       "scripts/smoke-clients.js",
+      "scripts/smoke-navigation.js",
       "package.json",
       "build/adblock-engine.bin",
       "build/icon.png",

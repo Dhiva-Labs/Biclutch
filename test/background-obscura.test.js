@@ -16,7 +16,9 @@ const vm = require('node:vm');
 const zlib = require('node:zlib');
 
 const policy = require('../src/main/agent/policy');
-const { ObscuraProcess, findBinary, childEnv, NOT_INSTALLED } = require('../src/main/agent/background/obscura-process');
+const {
+  ObscuraProcess, findBinary, childEnv, NOT_INSTALLED, TOO_OLD,
+} = require('../src/main/agent/background/obscura-process');
 const bg = require('../src/main/agent/background/background-driver');
 
 const BINARY = process.env.BICLUTCH_OBSCURA_BIN
@@ -254,43 +256,55 @@ process.on('SIGTERM', () => process.exit(0));
     return file;
   };
 
-  for (const legacy of [false, true]) {
-    test(`starts on loopback with a fresh token (${legacy ? 'polling, no --ready-file' : '--ready-file, port 0'}) and stops`, { skip: process.platform === 'win32' }, async () => {
-      const dir = tmpDir('bc-fake-obscura-');
-      const log = path.join(dir, 'log.json');
-      const env = { PATH: process.env.PATH, FAKE_LOG: log, OBSCURA_PROXY: 'http://proxy.invalid:1' };
-      if (legacy) env.FAKE_NO_READY = '1';
-      const proc = new ObscuraProcess({ binaryPath: fakeBinary(dir), env, userAgent: 'Biclutch/Test\nX', timezone: 'Asia/Kolkata' });
-      try {
-        const { port, token } = await proc.start();
-        assert.ok(proc.running);
-        assert.match(token, /^[0-9a-f]{64}$/);
-        assert.ok(port > 0);
-        const seen = JSON.parse(fs.readFileSync(log, 'utf8'));
-        assert.strictEqual(seen.token, token);
-        assert.strictEqual(seen.proxy, null, 'inherited OBSCURA_* settings are dropped');
-        assert.strictEqual(seen.tz, 'Asia/Kolkata');
-        const at = (name) => seen.args[seen.args.indexOf(name) + 1];
-        assert.strictEqual(seen.args[0], 'serve');
-        assert.strictEqual(at('--host'), '127.0.0.1');
-        assert.strictEqual(at('--user-agent'), 'Biclutch/Test X');
-        assert.strictEqual(at('--port'), legacy ? String(port) : '0');
-        for (const flag of ['--storage-dir', '--stealth', '--allow-private-network', '--workers']) {
-          assert.ok(!seen.args.includes(flag), `${flag} is not passed`);
-        }
-        assert.strictEqual(seen.args.includes('--ready-file'), !legacy);
-        assert.deepStrictEqual(await proc.start(), { port, token }, 'start() is idempotent');
-        const pid = proc.pid;
-        assert.ok(alive(pid));
-        await proc.stop();
-        assert.strictEqual(proc.running, false);
-        assert.ok(await until(() => !alive(pid)), 'the child is gone');
-      } finally {
-        await proc.stop();
-        fs.rmSync(dir, { recursive: true, force: true });
+  test('an engine without --ready-file is refused, with no port picked for it and no token sent', { skip: process.platform === 'win32' }, async () => {
+    const dir = tmpDir('bc-fake-obscura-');
+    const log = path.join(dir, 'log.json');
+    const env = { PATH: process.env.PATH, FAKE_LOG: log, FAKE_NO_READY: '1' };
+    const proc = new ObscuraProcess({ binaryPath: fakeBinary(dir), env });
+    try {
+      await assert.rejects(proc.start(), (err) => err.message === TOO_OLD);
+      assert.strictEqual(proc.running, false);
+      assert.ok(!fs.existsSync(log), 'it was started once, with --ready-file, and never again');
+    } finally {
+      await proc.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('starts on loopback with a fresh token (--ready-file, port 0) and stops', { skip: process.platform === 'win32' }, async () => {
+    const dir = tmpDir('bc-fake-obscura-');
+    const log = path.join(dir, 'log.json');
+    const env = { PATH: process.env.PATH, FAKE_LOG: log, OBSCURA_PROXY: 'http://proxy.invalid:1' };
+    const proc = new ObscuraProcess({ binaryPath: fakeBinary(dir), env, userAgent: 'Biclutch/Test\nX', timezone: 'Asia/Kolkata' });
+    try {
+      const { port, token } = await proc.start();
+      assert.ok(proc.running);
+      assert.match(token, /^[0-9a-f]{64}$/);
+      assert.ok(port > 0);
+      const seen = JSON.parse(fs.readFileSync(log, 'utf8'));
+      assert.strictEqual(seen.token, token);
+      assert.strictEqual(seen.proxy, null, 'inherited OBSCURA_* settings are dropped');
+      assert.strictEqual(seen.tz, 'Asia/Kolkata');
+      const at = (name) => seen.args[seen.args.indexOf(name) + 1];
+      assert.strictEqual(seen.args[0], 'serve');
+      assert.strictEqual(at('--host'), '127.0.0.1');
+      assert.strictEqual(at('--user-agent'), 'Biclutch/Test X');
+      assert.strictEqual(at('--port'), '0');
+      for (const flag of ['--storage-dir', '--stealth', '--allow-private-network', '--workers']) {
+        assert.ok(!seen.args.includes(flag), `${flag} is not passed`);
       }
-    });
-  }
+      assert.ok(seen.args.includes('--ready-file'));
+      assert.deepStrictEqual(await proc.start(), { port, token }, 'start() is idempotent');
+      const pid = proc.pid;
+      assert.ok(alive(pid));
+      await proc.stop();
+      assert.strictEqual(proc.running, false);
+      assert.ok(await until(() => !alive(pid)), 'the child is gone');
+    } finally {
+      await proc.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   test('a child that dies while starting is reported with its stderr', { skip: process.platform === 'win32' }, async () => {
     const dir = tmpDir('bc-fake-obscura-');
@@ -428,7 +442,9 @@ describe('background driver on a scripted engine', () => {
     const tab = await driver.openTab({ url: 'https://example.com/' });
     conn.href = 'https://blocked.example/secret';
     await assert.rejects(driver.readText(tab), /agents cannot use/);
-    assert.strictEqual(tab.getURL(), 'https://blocked.example/secret');
+    // The page's own word blocks the tab, but never becomes its address: engine events set that.
+    assert.strictEqual(tab.getURL(), 'https://example.com/');
+    assert.match(tab.blockedReason, /agents cannot use/);
 
     // A navigation that lands on a blocked page (a redirect no event reported) fails, and so does openTab.
     conn.href = null;
@@ -500,7 +516,9 @@ describe('background driver on a scripted engine', () => {
     const ctl = new AbortController();
     setTimeout(() => ctl.abort(new Error('The person took back this tab.')), 200);
     const t0 = Date.now();
-    await assert.rejects(driver.openTab({ url: 'https://example.com/', sessionFrom: { session, webContents }, signal: ctl.signal }), /took back/);
+    await assert.rejects(driver.openTab({
+      url: 'https://example.com/', sessionFrom: { session, webContents, cookieJar: async () => [] }, signal: ctl.signal,
+    }), /took back/);
     assert.ok(Date.now() - t0 < 1500, `took ${Date.now() - t0}ms`);
     assert.strictEqual(started, false, 'the engine was not started for it');
   });
@@ -569,6 +587,18 @@ describe('background mode on the real Obscura engine', () => {
     const server = await startSite();
     const base = `http://127.0.0.1:${server.address().port}/`;
     const origin = base.slice(0, -1);
+    // A temp folder of this test's own, so another run's engine (or one
+    // killed while starting) cannot be taken for this one's ready file.
+    const ownTmp = tmpDir('bg-obscura-own-');
+    const savedTmp = process.env.TMPDIR;
+    process.env.TMPDIR = ownTmp;
+    const readyDirs = [];
+    const mkdtempSync = fs.mkdtempSync;
+    fs.mkdtempSync = (prefix, ...rest) => {
+      const made = mkdtempSync.call(fs, prefix, ...rest);
+      if (path.basename(prefix).startsWith('biclutch-obscura-')) readyDirs.push(made);
+      return made;
+    };
     const obscura = new ObscuraProcess({ binaryPath: BINARY, allowPrivateNetwork: true });
     const driver = bg.createBackgroundDriver({ obscura, getBlockedHosts: () => ['blocked.example', 'localhost'] });
     try {
@@ -580,7 +610,10 @@ describe('background mode on the real Obscura engine', () => {
         },
       });
       assert.ok(obscura.running);
-      assert.ok(!fs.readdirSync(os.tmpdir()).some((n) => n.startsWith('biclutch-obscura-')), 'the ready-file directory is gone');
+      assert.strictEqual(readyDirs.length, 1, 'one ready-file directory was made');
+      assert.strictEqual(path.dirname(readyDirs[0]), ownTmp);
+      assert.ok(!fs.existsSync(readyDirs[0]), 'the ready-file directory is gone');
+      assert.ok(!fs.readdirSync(ownTmp).some((n) => n.startsWith('biclutch-obscura-')), 'no ready-file directory is left');
       const pid = obscura.pid;
       assert.ok(alive(pid));
       assert.strictEqual(tab.kind, 'background');
@@ -703,11 +736,13 @@ describe('background mode on the real Obscura engine', () => {
           get: async () => [{ name: 'sid', value: 'abc123', domain: '127.0.0.1', hostOnly: true, path: '/', secure: false, httpOnly: true, session: true, sameSite: 'lax' }],
         },
       };
+      // The same cookie as the DevTools protocol reports it: not partitioned.
+      const cookieJar = async () => [{ name: 'sid', value: 'abc123', domain: '127.0.0.1', path: '/' }];
       const webContents = {
         getURL: () => base, isDestroyed: () => false,
         executeJavaScriptInIsolatedWorld: async (world) => (world === 1777 ? { origin, items: [['theme', 'light']], truncated: false } : null),
       };
-      const copied = await driver.openTab({ url: base, sessionFrom: { session, url: base, webContents } });
+      const copied = await driver.openTab({ url: base, sessionFrom: { session, url: base, webContents, cookieJar } });
       const copiedText = (await driver.readText(copied)).text;
       assert.match(copiedText, /Signed in as Ada/);
       assert.match(copiedText, /theme=light/);
@@ -715,7 +750,9 @@ describe('background mode on the real Obscura engine', () => {
       const freshText = (await driver.readText(fresh)).text;
       assert.match(freshText, /Not signed in/, 'a tab without a copied session is signed out');
       assert.match(freshText, /theme=null/);
-      await assert.rejects(driver.openTab({ url: base, sessionFrom: { session, url: 'https://other.example/' } }), /not copied/);
+      await assert.rejects(driver.openTab({ url: base, sessionFrom: { session, url: 'https://other.example/', cookieJar } }), /not copied/);
+      // Without the cookies' partitions nothing is copied, and no tab opens.
+      await assert.rejects(driver.openTab({ url: base, sessionFrom: { session, url: base } }), /sign-in could not be copied/);
       await assert.rejects(driver.navigate(fresh, { url: 'http://127.0.0.1:1/' }), /could not be opened/);
       assert.strictEqual(fresh.getURL(), base, 'a failed navigation leaves the tab where it was');
       await driver.closeTab(copied);
@@ -738,10 +775,15 @@ describe('background mode on the real Obscura engine', () => {
       assert.ok(await until(() => !alive(pid2)), 'no engine process is left');
       assert.ok(!alive(pid));
       await obscura.stop();
+      assert.ok(!fs.readdirSync(ownTmp).some((n) => n.startsWith('biclutch-obscura-')), 'no ready-file directory is left after a restart');
     } finally {
+      fs.mkdtempSync = mkdtempSync;
+      if (savedTmp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = savedTmp;
       await driver.shutdown().catch(() => { });
       await obscura.stop();
       server.close();
+      fs.rmSync(ownTmp, { recursive: true, force: true });
     }
   });
 

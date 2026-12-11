@@ -26,11 +26,12 @@ const CLIENT_ERROR_LINGER_MS = 5000;
 // An agent needs only a few connections. The cap stops local clients without
 // the token from using up the browser process's file descriptors. It is
 // enforced here rather than by Node (which drops new connections at its own
-// cap before anyone sees them): when it is reached, the oldest connection
-// that never sent the token makes room, so a local program holding idle
-// connections cannot lock the agent out. Only when every connection has
-// authenticated is the new one closed. Node's own cap sits above ours, as a
-// backstop for a burst that arrives before the evicted ones have closed.
+// cap before anyone sees them): when it is reached, the connection that
+// never sent the token and has been quiet longest makes room, so a local
+// program holding connections open cannot lock the agent out. Only when
+// every connection has authenticated is the new one closed. Node's own cap
+// sits above ours, as a backstop for a burst that arrives before the evicted
+// ones have closed.
 const MAX_CONNECTIONS = 16;
 const HARD_MAX_CONNECTIONS = MAX_CONNECTIONS * 2;
 // A connection that has not sent a request this long after connecting gets a
@@ -40,6 +41,20 @@ const IDLE_TIMEOUT_MS = 2000;
 // and 300 s in all), checked every second instead of every 30 s.
 const REQUEST_TIMEOUT_MS = 10 * 1000;
 const CONNECTIONS_CHECK_MS = 1000;
+// POST /mcp-hello: the stdio bridge sends a fresh random nonce and this
+// server answers HMAC-SHA256(token, nonce || HELLO_LABEL), so the bridge
+// sends the token only to a server that already knows it (a program waiting
+// on a port Biclutch left behind does not). The answer is good only for that
+// one nonce, 32 random bytes the bridge picks anew each time, and says
+// nothing about the token, however many are asked for. One answer per
+// connection, and every refusal closes the connection. There is no budget
+// for the whole server: every local client looks the same before it sends
+// the token, so a program without it could use the budget up and lock every
+// bridge out. The connection cap and the timeouts above bound the cost.
+const HELLO_PATH = '/mcp-hello';
+const HELLO_LABEL = 'biclutch-mcp-hello-v1';
+const HELLO_NONCE = /^[0-9a-f]{64}$/;
+const HELLO_MAX_BODY_BYTES = 256;
 
 const PARSE_ERROR = -32700;
 const INVALID_REQUEST = -32600;
@@ -96,6 +111,11 @@ function rawErrorResponse(status) {
     '',
     data,
   ].join('\r\n');
+}
+
+/** HMAC-SHA256(token, nonce || HELLO_LABEL), the answer to a /mcp-hello challenge. */
+function helloProof(token, nonce) {
+  return crypto.createHmac('sha256', Buffer.from(token, 'utf8')).update(nonce).update(HELLO_LABEL, 'utf8').digest();
 }
 
 function tokenMatches(header, expected) {
@@ -191,8 +211,10 @@ class McpServer {
     // Socket -> its responses that have not closed yet.
     this._pending = new WeakMap();
     this._inflight = new Set();
-    // Socket -> { seq, requested, authed, timer }: the order it connected in,
-    // whether a request has arrived on it, and whether one carried the token.
+    // Socket -> { seq, requested, authed, hello, timer }: when it was last
+    // active (connected, sent a request or got a /mcp-hello answer, counted
+    // in one sequence), whether a request has arrived on it, whether one
+    // carried the token, and whether it asked for a /mcp-hello answer.
     this._conns = new WeakMap();
     this._connSeq = 0;
   }
@@ -219,6 +241,7 @@ class McpServer {
       const conn = this._conns.get(req.socket);
       if (conn) {
         conn.requested = true;
+        conn.seq = ++this._connSeq;
         clearTimeout(conn.timer);
         conn.timer = null;
       }
@@ -289,7 +312,7 @@ class McpServer {
 
   /** Tracks a new connection and keeps the number open within MAX_CONNECTIONS. */
   _accept(socket) {
-    const conn = { seq: ++this._connSeq, requested: false, authed: false, timer: null };
+    const conn = { seq: ++this._connSeq, requested: false, authed: false, hello: false, timer: null };
     this._conns.set(socket, conn);
     this._sockets.add(socket);
     socket.on('close', () => {
@@ -314,22 +337,23 @@ class McpServer {
   }
 
   /**
-   * Over the cap: closes the oldest connection that never authenticated,
-   * preferring one that has not sent a request at all; when every other
-   * connection has authenticated, closes the new one, unanswered.
+   * Over the cap: closes the connection that never authenticated and has
+   * been quiet longest; when every other connection has authenticated,
+   * closes the new one, unanswered. Quiet longest, not idle first: a
+   * connection without the token can hold one /mcp-hello request open (or
+   * keep its answered connection), and a bridge that has just connected, or
+   * just got its answer and is sending the token, must not be the one closed.
    */
   _makeRoom(fresh) {
     let victim = null;
-    let victimRank = null;
+    let victimSeq = Infinity;
     for (const socket of this._sockets) {
       if (socket === fresh || socket.destroyed) continue;
       const conn = this._conns.get(socket);
       if (!conn || conn.authed) continue;
-      // Idle ones first, then the oldest.
-      const rank = [conn.requested ? 1 : 0, conn.seq];
-      if (!victimRank || rank[0] < victimRank[0] || (rank[0] === victimRank[0] && rank[1] < victimRank[1])) {
+      if (conn.seq < victimSeq) {
         victim = socket;
-        victimRank = rank;
+        victimSeq = conn.seq;
       }
     }
     (victim || fresh).destroy();
@@ -374,12 +398,13 @@ class McpServer {
     }
 
     const path = String(req.url || '').split('?')[0];
-    if (path !== '/mcp') {
+    if (path !== '/mcp' && path !== HELLO_PATH) {
       return this._reject(req, res, 404, 'Not found.');
     }
     if (req.method !== 'POST') {
       return this._reject(req, res, 405, 'Method not allowed.', { Allow: 'POST' });
     }
+    if (path === HELLO_PATH) return this._hello(req, res);
 
     let expected;
     try { expected = this._getToken(); } catch { expected = ''; }
@@ -413,6 +438,33 @@ class McpServer {
     }
 
     return this._message(msg, res);
+  }
+
+  /**
+   * POST /mcp-hello (see HELLO_PATH): proves that this server knows the
+   * token without revealing it. Comes after the Host and Origin checks; it
+   * never marks the connection as authenticated.
+   */
+  async _hello(req, res) {
+    const conn = this._conns.get(req.socket);
+    if (!conn || conn.hello) {
+      return this._reject(req, res, 429, 'Too many requests.', { 'Retry-After': '1' });
+    }
+    conn.hello = true;
+    const body = await readBody(req, HELLO_MAX_BODY_BYTES);
+    if (body === null) return this._reject(req, res, 413, 'Request body is too large.');
+    let nonce;
+    try { nonce = JSON.parse(body.toString('utf8')).nonce; } catch { nonce = undefined; }
+    if (typeof nonce !== 'string' || !HELLO_NONCE.test(nonce)) {
+      return this._reject(req, res, 400, 'Bad request: nonce must be 64 lowercase hex characters.');
+    }
+    let token;
+    try { token = this._getToken(); } catch { token = ''; }
+    // Never a proof made with an empty key.
+    if (typeof token !== 'string' || token === '') return this._reject(req, res, 401, 'Unauthorized.');
+    // The bridge sends the token on this connection next.
+    conn.seq = ++this._connSeq;
+    return send(res, 200, { proof: helloProof(token, Buffer.from(nonce, 'hex')).toString('hex') });
   }
 
   async _message(msg, res) {
@@ -513,5 +565,5 @@ class McpServer {
 
 module.exports = {
   McpServer, PROTOCOL_VERSIONS, MAX_BODY_BYTES, CALL_TIMEOUT_MS, MAX_CONNECTIONS, HARD_MAX_CONNECTIONS, REQUEST_TIMEOUT_MS,
-  IDLE_TIMEOUT_MS,
+  IDLE_TIMEOUT_MS, HELLO_PATH, HELLO_LABEL, helloProof,
 };

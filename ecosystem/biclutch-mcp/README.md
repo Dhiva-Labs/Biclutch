@@ -29,6 +29,15 @@ for you with its own built-in bridge (no Node.js needed). Open
 `npx -y biclutch-mcp` when you set an app up yourself, or through the Biclutch
 plugin or extension for that app.
 
+**Folders you do not trust:** `npx` runs a `biclutch-mcp` that the current
+folder provides (its `package.json` or `node_modules/.bin`, or a registry set in
+its `.npmrc`) before the published one, and command-line apps such as Claude
+Code, Codex and Gemini CLI start MCP servers in the folder you work in. So a
+cloned repository could run its own program in place of this one. Prefer
+Biclutch's own bridge from `biclutch://connect` for those apps, which does not
+use `npx`. The Biclutch plugin for Claude Code and the extensions for Claude
+Desktop and VS Code never run `npx` in your project folder.
+
 ## Add it to your AI app
 
 Every app below gets the same thing: a stdio server named `biclutch` that runs
@@ -191,8 +200,10 @@ does the same in one click.
 ### Windows
 
 Some apps cannot start `npx` directly on Windows. If the server does not start,
-use `"command": "cmd"` with `"args": ["/c", "npx", "-y", "biclutch-mcp"]`
-(for Claude Code: `claude mcp add --scope user biclutch -- cmd /c npx -y biclutch-mcp`).
+use `"command": "cmd"` with `"args": ["/c", "C:\\Program Files\\nodejs\\npx.cmd", "-y", "biclutch-mcp"]`,
+with the full path that `where npx` prints. Do not write a bare `npx` after
+`/c`: `cmd` looks for it in the folder the app starts in first, where a cloned
+repository could have put its own `npx.cmd`.
 
 ## Settings file
 
@@ -226,6 +237,12 @@ claude mcp add --scope user biclutch -e BICLUTCH_SETTINGS=/path/to/profile/setti
 - **"Biclutch rejected the connection token."** The token changed (for
   example after **Regenerate** next to the token in Settings > Agents) while a request
   was on its way. Try again; the bridge reads the new token on the next message.
+- **"Biclutch must be updated or restarted before it can connect."** The
+  Biclutch that is running is older than this package. Update Biclutch, or quit
+  and reopen it if you just updated.
+- **"The program on Biclutch's port did not prove it is Biclutch"**: the token
+  was not sent. Quit and reopen Biclutch. If another program holds the port,
+  Biclutch moves to a new one and makes a new token.
 - **Tools say the tab is not available.** Hand the tab over with the two-rings
   button first. Private windows, Biclutch's own pages and blocked sites are
   never available to agents.
@@ -243,8 +260,17 @@ The process it names must be running, and its port must match the settings.
 If not, the bridge answers that Biclutch is not running: after Biclutch quits,
 another program could be waiting on that port for the token.
 
-It never guesses a port, never follows a redirect and never sends an `Origin`
-header. stdout carries only JSON-RPC; diagnostics go to stderr. The bridge is
+A running process is not proof enough (after a crash its number can belong to
+any other program), so the server must also prove that it knows the token
+before the token is sent: the bridge posts a fresh random nonce to
+`/mcp-hello`, and Biclutch answers with an HMAC-SHA256 of the nonce keyed with
+the token. Only then, and only on that same connection, does the bridge send
+the token. An older Biclutch without `/mcp-hello`, or any other program, gets
+nothing.
+
+It connects straight to `127.0.0.1`, never through a proxy (`HTTP_PROXY`,
+`HTTPS_PROXY` and `NODE_USE_ENV_PROXY` are ignored), never guesses a port,
+never follows a redirect and never sends an `Origin` header. stdout carries only JSON-RPC; diagnostics go to stderr. The bridge is
 the same code that ships inside Biclutch as `biclutch --mcp-stdio`.
 
 ## License

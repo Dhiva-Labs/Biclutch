@@ -748,22 +748,29 @@ describe('approval prompts before risky actions', () => {
     assert.equal(calls.filter((c) => c.name === 'typeText').length, 1);
   });
 
-  test('press_key looks up the focused element only for Enter and Space', async () => {
-    const { log, fakeDriver, call } = setup();
+  test('press_key looks up the focused element for Enter and Space, and where Tab put the focus', async () => {
+    const { log, calls, fakeDriver, call } = setup();
     const looked = [];
     fakeDriver.submitContext = async (wcArg, ref) => {
       looked.push(ref);
       return { field: { tag: 'button', type: 'submit', role: 'button', name: 'Delete account', editable: false }, form: true, submits: [] };
     };
     await call('press_key', { tabId: 7, key: 'Escape' });
-    await call('press_key', { tabId: 7, key: 'Tab' });
     assert.deepStrictEqual(looked, []);
+    // Tab is pressed first; landing on a risky control then asks, and the
+    // landing is looked at again after the yes.
+    await call('press_key', { tabId: 7, key: 'Tab' });
+    assert.deepStrictEqual(calls.filter((c) => c.name === 'pressKey').map((c) => c.args[1]), ['Escape', 'Tab']);
+    assert.deepStrictEqual(looked, [null, null]);
     await call('press_key', { tabId: 7, key: 'Enter' });
     await call('press_key', { tabId: 7, key: 'Space' });
     // Once before the question and once after the yes, in case focus moved.
-    assert.deepStrictEqual(looked, [null, null, null, null]);
-    assert.deepStrictEqual(log.filter((e) => e[0] === 'approval').map((e) => e[2]),
-      ['press Enter on “Delete account”', 'press Space on “Delete account”']);
+    assert.deepStrictEqual(looked, [null, null, null, null, null, null]);
+    assert.deepStrictEqual(log.filter((e) => e[0] === 'approval').map((e) => e[2]), [
+      'press Tab, which puts the keyboard focus on “Delete account” (Enter or Space there would press it)',
+      'press Enter on “Delete account”',
+      'press Space on “Delete account”',
+    ]);
   });
 
   test('without a form lookup from the driver or the page, Enter and Space ask anyway, naming the site', async () => {
@@ -785,8 +792,13 @@ describe('approval prompts before risky actions', () => {
     assert.equal(no.isError, true);
     assert.deepStrictEqual(calls.filter((c) => c.name === 'pressKey').map((c) => c.args[1]), ['Enter', 'Space']);
     // Other keys still need no lookup and no question.
-    await call('press_key', { tabId: 7, key: 'Tab' });
+    await call('press_key', { tabId: 7, key: 'Escape' });
     assert.equal(log.filter((e) => e[0] === 'approval').length, 4);
+    // Tab whose landing can't be checked asks after the key.
+    const tab = await call('press_key', { tabId: 7, key: 'Tab' });
+    assert.equal(log.filter((e) => e[0] === 'approval').at(-1)[2],
+      'press Tab on example.com (Biclutch could not check where that puts the keyboard focus)');
+    assert.equal(tab.isError, true);
   });
 
   test('focus in a frame from another site asks before Enter', async () => {
@@ -1061,6 +1073,26 @@ function fakeWc(ctx, extra = {}) {
 }
 
 const plain = (value) => JSON.parse(JSON.stringify(value));
+
+/**
+ * Gives `wc` a DevTools connection that finds no closed shadow roots on the
+ * page (screenshots need the connection to look for them).
+ */
+async function withCdp(wc) {
+  const { EventEmitter } = require('node:events');
+  const cdpTab = require('../src/main/agent/cdp-tab');
+  const dbg = new EventEmitter();
+  let on = false;
+  dbg.attach = () => { on = true; };
+  dbg.detach = () => { on = false; };
+  dbg.isAttached = () => on;
+  dbg.sendCommand = async (method) => (method === 'DOM.getDocument'
+    ? { root: { nodeId: 1, backendNodeId: 1, nodeType: 9, children: [{ nodeId: 2, backendNodeId: 2, nodeType: 1, children: [] }] } }
+    : {});
+  wc.debugger = dbg;
+  await cdpTab.attach(wc, { signal: new AbortController().signal });
+  return wc;
+}
 
 function loginPage() {
   const page = makePage();
@@ -1497,9 +1529,9 @@ describe('page-driver with a fake webContents', () => {
       resize: (opts) => { seen.resize = opts; return image(opts.width, Math.round(h * opts.width / w)); },
       toJPEG: (quality) => { seen.quality = quality; return Buffer.from(`jpeg ${w}x${h}`); },
     });
-    const wc = fakeWc(makePage().ctx, {
+    const wc = await withCdp(fakeWc(makePage().ctx, {
       capturePage: async (rect, opts) => { seen.rect = rect; seen.opts = opts; return image(2560, 1440); },
-    });
+    }));
     const shot = await driver.screenshot(wc);
     assert.equal(seen.rect, undefined);
     assert.deepStrictEqual(seen.opts, { stayHidden: true });
@@ -1512,10 +1544,12 @@ describe('page-driver with a fake webContents', () => {
 
   test('screenshot keeps small images and fails readably on empty ones', async () => {
     const small = { isEmpty: () => false, getSize: () => ({ width: 800, height: 600 }), resize: () => { throw new Error('no resize'); }, toJPEG: () => Buffer.from('x') };
-    const ok = await driver.screenshot(fakeWc(makePage().ctx, { capturePage: async () => small }));
+    const ok = await driver.screenshot(await withCdp(fakeWc(makePage().ctx, { capturePage: async () => small })));
     assert.equal(ok.width, 800);
     const empty = { isEmpty: () => true, getSize: () => ({ width: 0, height: 0 }) };
-    await assert.rejects(driver.screenshot(fakeWc(makePage().ctx, { capturePage: async () => empty })), /screenshot came out empty/);
+    await assert.rejects(driver.screenshot(await withCdp(fakeWc(makePage().ctx, { capturePage: async () => empty }))), /screenshot came out empty/);
+    // Without the DevTools connection, closed parts of the page cannot be checked: no screenshot.
+    await assert.rejects(driver.screenshot(fakeWc(makePage().ctx, { capturePage: async () => small })), /Without Biclutch's DevTools connection/);
   });
 
   test('settle resolves once loading stops, and never waits past its limit', async () => {
@@ -1678,7 +1712,7 @@ describe('page-driver with a fake webContents', () => {
     body.append(card, name, payFrame, pw, frame);
 
     const images = fakeNativeImage();
-    const wc = fakeWc(ctx, { capturePage: async () => bitmapImage(2000, 1600) }); // 2x device pixels
+    const wc = await withCdp(fakeWc(ctx, { capturePage: async () => bitmapImage(2000, 1600) })); // 2x device pixels
     await driver.snapshot(wc);
     pw.type = 'text';
     pw.attrs.type = 'text';
@@ -1704,12 +1738,12 @@ describe('page-driver with a fake webContents', () => {
       { type: 'text', value: '4111111111111111', rect: { left: 100, top: 50, width: 200, height: 30 } });
     body.append(card);
     let captures = 0;
-    const wc = fakeWc(ctx, {
+    const wc = await withCdp(fakeWc(ctx, {
       capturePage: async () => {
         if (++captures === 1) card.rect = { left: 100, top: 400, width: 200, height: 30 };
         return bitmapImage(1000, 800);
       },
-    });
+    }));
     const images = fakeNativeImage();
     await driver.screenshot(wc, { nativeImage: images });
     assert.equal(captures, 2);
@@ -1721,10 +1755,10 @@ describe('page-driver with a fake webContents', () => {
     body.append(el('input', { autocomplete: 'cc-csc' }, { type: 'text', value: '123' }));
     const message = 'The screenshot could not be checked for password and payment fields, so none was taken. Use snapshot instead.';
     const odd = { ...bitmapImage(1000, 800), toBitmap: () => Buffer.alloc(10) };
-    await assert.rejects(driver.screenshot(fakeWc(ctx, { capturePage: async () => odd }), { nativeImage: fakeNativeImage() }),
+    await assert.rejects(driver.screenshot(await withCdp(fakeWc(ctx, { capturePage: async () => odd })), { nativeImage: fakeNativeImage() }),
       { message });
     // No way to encode the masked bitmap (plain Node has no nativeImage).
-    await assert.rejects(driver.screenshot(fakeWc(ctx, { capturePage: async () => bitmapImage(1000, 800) })), { message });
+    await assert.rejects(driver.screenshot(await withCdp(fakeWc(ctx, { capturePage: async () => bitmapImage(1000, 800) }))), { message });
   });
 
   test('typeText with clear false puts the caret at the end before adding text', async () => {

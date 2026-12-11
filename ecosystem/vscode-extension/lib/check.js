@@ -25,9 +25,13 @@ const MAX_STDERR_CHARS = 16 * 1024;
 const MAX_NOISE_LINES = 20;
 const PROTOCOL_VERSION = '2025-11-25';
 
-// The bridge's reply texts (stdio-bridge.js NOT_RUNNING and TOKEN_REJECTED).
+// The bridge's reply texts (stdio-bridge.js NOT_RUNNING, TOKEN_REJECTED,
+// NEEDS_UPDATE and NOT_VERIFIED). The last two mean the server on the port
+// did not prove it knows the token, so the bridge never sent it.
 const REPLY_NOT_RUNNING = /not running with "Browse with agents" turned on/i;
 const REPLY_TOKEN_REJECTED = /rejected the connection token/i;
+const REPLY_NEEDS_UPDATE = /must be updated or restarted/i;
+const REPLY_NOT_VERIFIED = /did not prove it is Biclutch/i;
 // The bridge's stderr details for NOT_RUNNING.
 const DETAIL_AGENTS_OFF = /Browse with agents is off/;
 const DETAIL_NEVER_STARTED = /no valid agents port|no agents token yet/;
@@ -237,6 +241,18 @@ function classifyReplyError(error, stderr, { platform, command, args }) {
     return {
       kind: 'token-rejected',
       message: 'Biclutch turned down the connection token. If you just made a new token in Biclutch, check again; otherwise restart Biclutch.',
+    };
+  }
+  if (REPLY_NEEDS_UPDATE.test(text)) {
+    return {
+      kind: 'needs-update',
+      message: 'The Biclutch that is running is too old for this connection. Update Biclutch, or quit and reopen it if you just updated, then check again.',
+    };
+  }
+  if (REPLY_NOT_VERIFIED.test(text)) {
+    return {
+      kind: 'not-verified',
+      message: 'The program on Biclutch\'s port did not prove it is Biclutch, so the connection token was not sent. Quit and reopen Biclutch, then check again.',
     };
   }
   if (REPLY_NOT_RUNNING.test(text)) {

@@ -63,10 +63,11 @@ describe('permission decisions', () => {
       assert.equal(h.permissionRequestDecision(p), 'ask', p);
       assert.equal(h.permissionRequestDecision(p, { saved: 'allow' }), 'allow', p);
       assert.equal(h.permissionRequestDecision(p, { saved: 'deny' }), 'deny', p);
-      // A check before asking keeps Electron's answer, so sites still ask.
-      assert.equal(h.permissionCheckDecision(p), true, p);
+      // A check before asking keeps Electron's answer, so sites still ask; camera and microphone say granted only after an Allow (device names stay hidden).
+      assert.equal(h.permissionCheckDecision(p), p !== 'media', p);
       assert.equal(h.permissionCheckDecision(p, { saved: 'deny' }), false, `${p} saved deny`);
     }
+    assert.equal(h.permissionCheckDecision('media', { saved: 'allow' }), true);
   });
 
   test('private windows never show notifications', () => {

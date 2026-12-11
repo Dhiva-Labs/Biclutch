@@ -19,7 +19,7 @@ const {
   formatSnapshot, formatTabs, formatPageText, formatHidden, formatMatches, formatDownloads, formatBytes,
 } = require('./format');
 const {
-  KEY_NAMES, WORLD_ID, parseKey, keyRefusal, dragRefusal, dialogNote, splitRef,
+  KEY_NAMES, WORLD_ID, parseKey, keyRefusal, dragRefusal, dropRefusal, dialogNote, splitRef,
 } = require('./page-driver');
 const { CALL_TIMEOUT_MS } = require('./mcp-server');
 
@@ -37,11 +37,16 @@ const MAX_FIELDS = 50;
 const MAX_UPLOADS = 10;
 const MAX_PATH = 4096;
 const MAX_LISTED_DOWNLOADS = 50;
+// When this run of Biclutch started (ms). Download records outlive a restart,
+// but the webContents ids they name start again from 1, so list_downloads
+// shows only this run's records.
+const RUN_STARTED_AT = Math.floor(typeof performance !== 'undefined' && performance.timeOrigin > 0
+  ? performance.timeOrigin : Date.now() - process.uptime() * 1000);
 // Entries of each refused folder looked at for symlinks (upload_file).
 const MAX_LINKS_LOOKED_AT = 1000;
 // What background tabs cannot do yet; bring_to_front moves one into a visible tab.
 const IN_BACKGROUND = (what) => `${what} does not work in background tabs yet. Call bring_to_front to move this tab into `
-  + 'a visible tab (it keeps its sign-in), then try again.';
+  + 'a visible tab (it keeps its sign-in if it is still on the site it opened on), then try again.';
 // A prompt() asking for one of these is for the person to answer.
 const SECRET_PROMPT_RE = /\b(pass(word|code|phrase)?|passwd|pwd|pin|otp|one[\s-]?time|verification[\s-]?code|security[\s-]?code|auth(entication)?[\s-]?code|2fa|mfa|cvc|cvv|card[\s-]?number|credit[\s-]?card|debit[\s-]?card|expiry|expiration|ssn|social[\s-]?security)\b/i;
 
@@ -61,6 +66,151 @@ const SAFE_PHRASES = new RegExp([
   '\\b(?:order|purchase|booking)s?\\s+(?:history|status|details|summary)\\b',
   '\\b(?:track|view|find)\\s+(?:your\\s+|my\\s+|an?\\s+)?(?:order|booking)s?\\b',
 ].join('|'), 'gi');
+
+// The same kinds of words in other languages, written as people see them;
+// riskyWord compares them case-folded, without accents (fold). Words in
+// scripts with spaces between words are matched whole (an inflected form
+// needs its own entry); Japanese, Chinese, Korean and Hindi ones anywhere
+// in the text. Plain nouns that also name lists ("Bestellungen", "Mis
+// pedidos") are left out, so menus and history links do not ask.
+const RISKY_WORDS_INTL = {
+  de: [
+    'kaufen', 'jetzt kaufen', 'kauf', 'bestellen', 'jetzt bestellen', 'zahlungspflichtig', 'bestellung abschicken',
+    'bestellung absenden', 'bestellung abschließen', 'kauf abschließen', 'zur kasse', 'bezahlen', 'jetzt zahlen', 'zahlung',
+    'senden', 'absenden', 'abschicken', 'versenden', 'posten', 'veröffentlichen', 'löschen', 'entfernen', 'bestätigen',
+    'abonnieren', 'überweisen', 'überweisung', 'spenden', 'buchen', 'reservieren', 'akzeptieren', 'zustimmen',
+    'einverstanden', 'teilen', 'antworten', 'kündigen', 'deaktivieren', 'unterschreiben', 'bestellung aufgeben',
+  ],
+  fr: [
+    'acheter', 'acheter maintenant', 'commander', 'passer commande', 'passer la commande', 'valider la commande',
+    'valider le paiement', 'payer', 'paiement', 'envoyer', 'publier', 'poster', 'supprimer', 'effacer', 'retirer',
+    'confirmer', 'abonner', 'désabonner', 'virement', 'transférer', 'faire un don', 'réserver', 'accepter', 'accepte',
+    "j'accepte", 'partager', 'répondre', 'signer', 'je commande', 'faites un don',
+    // The polite imperatives buttons use ("Commandez", "Payez maintenant").
+    'achetez', 'commandez', 'payez', 'envoyez', 'publiez', 'supprimez', 'effacez', 'confirmez', 'abonnez', 'transférez',
+    'réservez', 'acceptez', 'partagez',
+    // "Valider ma commande", "Passez votre commande", "Finaliser la commande".
+    ...['valider', 'validez', 'passer', 'passez', 'confirmer', 'finaliser', 'finalisez']
+      .flatMap((verb) => ['ma', 'la', 'votre'].map((det) => `${verb} ${det} commande`)),
+  ],
+  es: [
+    'comprar', 'compra', 'comprar ahora', 'pagar', 'pago', 'realizar pedido', 'hacer pedido', 'tramitar pedido',
+    'finalizar compra', 'enviar', 'publicar', 'eliminar', 'borrar', 'quitar', 'confirmar', 'suscribirse', 'suscribir',
+    'suscríbete', 'darse de baja', 'transferir', 'transferencia', 'donar', 'reservar', 'aceptar', 'acepto', 'compartir',
+    'responder', 'firmar', 'envía', 'confirma', 'borra', 'acepta', 'reserva ahora',
+  ],
+  it: [
+    'acquista', 'acquistare', 'acquisto', 'compra', 'comprare', 'ordina ora', 'invia ordine', 'conferma ordine',
+    'effettua ordine', 'paga', 'pagare', 'pagamento', 'vai alla cassa', 'invia', 'inviare', 'pubblica', 'pubblicare',
+    'elimina', 'eliminare', 'cancella', 'rimuovi', 'conferma', 'confermare', 'abbonati', 'bonifico', 'trasferisci', 'dona',
+    'donare', 'prenota', 'prenotare', 'accetta', 'accetto', 'condividi', 'rispondi', 'firmare', 'ordina',
+    'concludi ordine', "concludi l'ordine", 'completa ordine', "completa l'ordine",
+  ],
+  pt: [
+    'comprar', 'compra', 'comprar agora', 'pagar', 'pagamento', 'finalizar compra', 'fazer pedido', 'finalizar pedido',
+    'encomendar', 'enviar', 'publicar', 'postar', 'excluir', 'apagar', 'remover', 'eliminar', 'confirmar', 'assinar',
+    'inscrever-se', 'inscreva-se', 'transferir', 'transferência', 'doar', 'reservar', 'aceitar', 'aceito', 'concordo',
+    'compartilhar', 'partilhar', 'responder', 'fechar pedido', 'fechar compra', 'concluir pedido', 'concluir compra',
+    'efetuar pedido', 'efetuar compra',
+  ],
+  nl: [
+    'kopen', 'nu kopen', 'koop nu', 'bestellen', 'bestel', 'bestelling plaatsen', 'bestelling afronden', 'betalen',
+    'betaal', 'betaling', 'afrekenen', 'verzenden', 'verzend', 'versturen', 'verstuur', 'publiceren', 'publiceer',
+    'verwijderen', 'verwijder', 'wissen', 'bevestigen', 'bevestig', 'abonneren', 'overmaken', 'overboeken', 'doneren',
+    'doneer', 'reserveren', 'reserveer', 'nu boeken', 'boek nu', 'accepteren', 'accepteer', 'akkoord', 'delen',
+    'beantwoorden', 'ondertekenen', 'plaats bestelling', 'plaats je bestelling', 'plaats uw bestelling',
+  ],
+  pl: [
+    'kup', 'kupuję', 'kupić', 'kup teraz', 'zamów', 'zamawiam', 'zapłać', 'płatność', 'zapłata', 'przejdź do kasy',
+    'wyślij', 'wysłać', 'opublikuj', 'publikuj', 'usuń', 'skasuj', 'potwierdź', 'potwierdzam', 'subskrybuj',
+    'zasubskrybuj', 'przelew', 'przelej', 'wpłać', 'zarezerwuj', 'rezerwuj', 'akceptuj', 'akceptuję', 'zgadzam się',
+    'udostępnij', 'odpowiedz', 'podpisz',
+  ],
+  tr: [
+    'satın al', 'hemen al', 'sepeti onayla', 'öde', 'ödeme', 'ödemeyi tamamla', 'sipariş ver', 'siparişi tamamla',
+    'gönder', 'paylaş', 'yayınla', 'sil', 'kaldır', 'onayla', 'abone ol', 'havale', 'para gönder', 'bağış', 'bağış yap',
+    'rezervasyon yap', 'kabul et', 'kabul ediyorum', 'katılıyorum', 'yanıtla', 'cevapla', 'imzala', 'satın alın',
+    'alışverişi tamamla', 'ödemeye geç',
+  ],
+  ru: [
+    'купить', 'оплатить', 'оплата', 'заказать', 'оформить заказ', 'оформить', 'отправить', 'опубликовать', 'удалить',
+    'стереть', 'убрать', 'подтвердить', 'подписаться', 'пожертвовать', 'забронировать', 'принять', 'принимаю',
+    'согласен', 'согласна', 'согласиться', 'поделиться', 'ответить', 'перевести деньги', 'подписать',
+  ],
+  id: [
+    'beli', 'beli sekarang', 'bayar', 'pembayaran', 'pesan sekarang', 'kirim', 'kirimkan', 'posting', 'terbitkan',
+    'hapus', 'konfirmasi', 'berlangganan', 'langganan', 'donasi', 'setuju', 'saya setuju', 'bagikan', 'balas',
+    'tanda tangani', 'buat pesanan', 'proses pesanan', 'selesaikan pesanan',
+  ],
+};
+// Matched anywhere in the text: these scripts write words without spaces,
+// or attach endings to them.
+const RISKY_PARTS_INTL = {
+  ja: [
+    '購入', '買う', '注文', '支払', 'お支払い', '決済', 'レジに進む', '送信', '投稿', '公開', '削除', '確定', '申し込',
+    '申込', '購読', '送金', '振込', '振り込', '寄付', '予約', '同意', '承諾', '共有', '返信', '退会', '解約', '署名',
+  ],
+  zh: [
+    '购买', '購買', '下单', '下單', '提交订单', '提交訂單', '支付', '付款', '结算', '結算', '结账', '結帳', '发送', '發送',
+    '发布', '發布', '發佈', '发表', '發表', '删除', '刪除', '移除', '确认', '订阅', '訂閱', '转账', '轉帳', '轉賬',
+    '汇款', '匯款', '捐赠', '捐贈', '捐款', '预订', '預訂', '预约', '預約', '接受', '分享', '回复', '回覆', '签署', '簽署',
+    '注销', '註銷',
+  ],
+  ko: [
+    '구매', '구입', '주문', '결제', '보내기', '전송', '게시', '발행', '삭제', '제거', '구독', '송금', '이체', '기부', '후원',
+    '예약', '동의', '수락', '공유', '답장', '답글', '탈퇴', '서명',
+  ],
+  hi: [
+    'खरीदें', 'खरीदे', 'ख़रीदें', 'खरीदना', 'ऑर्डर करें', 'ऑर्डर दें', 'भुगतान', 'चेकआउट', 'भेजें', 'पोस्ट करें',
+    'प्रकाशित करें', 'हटाएं', 'हटाएँ', 'मिटाएं', 'मिटाएँ', 'डिलीट', 'पुष्टि करें', 'सदस्यता लें', 'दान करें', 'बुक करें',
+    'स्वीकार', 'सहमत', 'शेयर करें', 'जवाब दें', 'ट्रांसफर',
+  ],
+};
+// Phrases with one of those words that only sort or look something up
+// (Italian "Ordina per prezzo", sort by price).
+const SAFE_WORDS_INTL = ['ordina per'];
+// Phrases with one of those that only list or look something up: order
+// histories, payment methods, Korean "export" and "notice board".
+const SAFE_PARTS_INTL = [
+  '注文履歴', '購入履歴', '注文状況', '予約履歴', '购买记录', '購買記錄', '支付方式', '付款方式',
+  '주문 내역', '주문내역', '주문 조회', '주문조회', '구매 내역', '구매내역', '결제 수단', '결제수단', '결제 내역', '결제내역',
+  '예약 내역', '예약내역', '내보내기', '게시판',
+];
+
+/**
+ * `text` compared without case and accents: lower case, accents removed
+ * (only the combining marks Latin and Cyrillic letters decompose into, so
+ * Hindi vowel signs and Japanese voicing marks stay), and the letters that
+ * do not decompose (ß, ı, ł, ø) written plainly.
+ */
+function fold(text) {
+  return String(text == null ? '' : text).normalize('NFC').toLowerCase()
+    .replace(/ß/g, 'ss').replace(/ı/g, 'i').replace(/ł/g, 'l').replace(/ø/g, 'o').replace(/đ/g, 'd')
+    .replace(/[’‘ʼ]/g, '\'')
+    // Spanish ñ is a letter of its own: "Doña" is not Italian "dona" (donate).
+    .replace(/ñ/g, '\ue000')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .normalize('NFC')
+    .replace(/\ue000/g, 'ñ');
+}
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const foldedList = (lists) => [...new Set(Object.values(lists).flat().map(fold))]
+  // Longest first, so "satin al" is found before "al" would be.
+  .sort((a, b) => b.length - a.length);
+// Not inside a word: no letter, mark or digit of any script next to it.
+const RISKY_INTL_RE = new RegExp(`(?<![\\p{L}\\p{M}\\p{N}])(?:${foldedList(RISKY_WORDS_INTL)
+  .map((w) => escapeRe(w).replace(/ /g, '[\\s\\-]+')).join('|')})(?![\\p{L}\\p{M}\\p{N}])`, 'u');
+const RISKY_PARTS_RE = new RegExp(foldedList(RISKY_PARTS_INTL).map(escapeRe).join('|'), 'u');
+const SAFE_PARTS_RE = new RegExp(SAFE_PARTS_INTL.map(fold).map(escapeRe).join('|'), 'gu');
+const SAFE_WORDS_RE = new RegExp(`(?<![\\p{L}\\p{M}\\p{N}])(?:${SAFE_WORDS_INTL.map(fold).map((w) => escapeRe(w).replace(/ /g, '[\\s\\-]+')).join('|')})(?![\\p{L}\\p{M}\\p{N}])`, 'gu');
+// Characters of scripts written without spaces: about two make a word, three
+// in Japanese, whose kana endings and particles take more ("アカウントを削除する",
+// delete the account, is four).
+const DENSE_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+const KANA_RE = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
+
 // Words on a text field whose Enter may send what was typed (chat and comment boxes).
 const COMPOSER_RE = /\b(?:message|comment|reply|chat|tweet|post|send|compose)\b/i;
 // Controls that only take input; clicking one acts on nothing.
@@ -86,13 +236,21 @@ function clean(text) {
 
 function words(text) {
   const s = clean(text);
-  return s ? s.split(' ').length : 0;
+  if (!s) return 0;
+  // Japanese, Chinese and Korean text has few spaces: count about two of
+  // their characters as a word (three in Japanese), so a long headline is not
+  // taken for a button.
+  const dense = (s.match(DENSE_RE) || []).length;
+  return Math.max(s.split(' ').length, Math.ceil(dense / (KANA_RE.test(s) ? 3 : 2)));
 }
 
-/** The risky word in `text` ("order" in "Place your order"), lower-cased, or ''. */
+/**
+ * The risky word in `text` ("order" in "Place your order", "löschen" in
+ * "Konto löschen"), case-folded and without accents ("loschen"), or ''.
+ */
 function riskyWord(text) {
-  const s = clean(text).replace(SAFE_PHRASES, ' ');
-  const m = s.match(RISKY_RE);
+  const s = fold(clean(text)).replace(SAFE_PHRASES, ' ').replace(SAFE_PARTS_RE, ' ').replace(SAFE_WORDS_RE, ' ');
+  const m = s.match(RISKY_RE) || s.match(RISKY_INTL_RE) || s.match(RISKY_PARTS_RE);
   return m ? m[0].toLowerCase().replace(/[\s-]+/g, ' ') : '';
 }
 
@@ -223,15 +381,88 @@ function submitRisk({ action = 'press_key', key = 'Enter', context, site = '' } 
 }
 
 /**
- * Runs in the page, in the driver's isolated world: the field `ref` names (or
- * the focused element when `ref` is empty) and the submit controls of its form.
+ * Alt with a letter, digit or symbol (Shift may come too) on Windows and
+ * Linux, Control+Alt on macOS: Chromium's keys for an element's keyboard
+ * shortcut (accesskey), which press that element like a click.
  */
-function submitContextOp(ref) {
+function accessCombo(k) {
+  return !!k && !!k.char && k.alt && !k.meta;
+}
+
+/**
+ * What pressing the shortcut `label` (Alt+Shift+S) would press, or '' when
+ * nothing risky. `context` is submitContextOp's answer with `access`, the
+ * elements whose accesskey it is; without it, or with the focus in a frame
+ * from another site (whose own shortcuts apply), that is unknown and asked
+ * about too.
+ */
+function accessRisk({ label, context, site = '' } = {}) {
+  const where = site ? `on ${clean(site).replace(/"/g, '')}` : 'on this page';
+  const unchecked = `press ${label} ${where} (Biclutch could not check what that does)`;
+  if (!context || typeof context !== 'object' || !Array.isArray(context.access)) return unchecked;
+  const field = context.field;
+  if (field && typeof field === 'object' && FRAME_TAGS.has(String(field.tag || '').toLowerCase())) return unchecked;
+  for (const target of context.access) {
+    const name = pressedName(target);
+    if (name) return `press ${label}, the keyboard shortcut of ${quote(name)}, which presses it`;
+  }
+  return '';
+}
+
+/**
+ * Where Tab or Shift+Tab (`label`) left the keyboard focus, as a question for
+ * the person, or '' when it is not risky. `context` is submitContext's answer
+ * for the focused element, as for Enter. On a Buy or Delete control, the
+ * person's own Enter or Space there (Space to scroll, once they are back in
+ * the tab) would press it. Focus in a frame from another site, or a page that
+ * could not be asked, is unknown and asked about too. Text fields are not
+ * asked about: type puts the focus in those anyway.
+ */
+function focusRisk({ label = 'Tab', context, site = '' } = {}) {
+  const where = site ? `on ${clean(site).replace(/"/g, '')}` : 'on this page';
+  if (!context || typeof context !== 'object') {
+    return `press ${label} ${where} (Biclutch could not check where that puts the keyboard focus)`;
+  }
+  const field = context.field;
+  if (!field || typeof field !== 'object') return '';
+  const role = String(field.role || '').toLowerCase();
+  const tag = String(field.tag || '').toLowerCase();
+  const type = String(field.type || '').toLowerCase();
+  if (FRAME_TAGS.has(tag)) return `press ${label} ${where}, which puts the keyboard focus in an embedded frame Biclutch cannot check`;
+  const pressable = PRESSABLE_ROLES.has(role) || tag === 'button' || tag === 'a'
+    || (tag === 'input' && (BUTTON_INPUT_TYPES.has(type) || type === 'checkbox' || type === 'radio'));
+  if (!pressable || isTextField(field)) return '';
+  const name = pressedName(field);
+  return name ? `press ${label}, which puts the keyboard focus on ${quote(name)} (Enter or Space there would press it)` : '';
+}
+
+/**
+ * Runs in the page, in the driver's isolated world: the field `ref` names (or
+ * the focused element when `ref` is empty, or the element `given`, which
+ * page-driver passes for focus inside a closed shadow root) and the submit
+ * controls of its form. With `accessKey`, also `access`: the elements (at
+ * most 10) whose keyboard shortcut (accesskey) that key is.
+ */
+function submitContextOp(ref, accessKey, given) {
   const tidy = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim().slice(0, 120);
   const textOf = (n) => tidy(n.innerText != null ? n.innerText : n.textContent);
   const attr = (n, name) => (typeof n.getAttribute === 'function' ? n.getAttribute(name) || '' : '');
+  // Rich text: isContentEditable, or the contenteditable attribute where an engine has no such property (Obscura).
+  const editableText = (n) => {
+    if (typeof n.isContentEditable === 'boolean') return n.isContentEditable;
+    for (let m = n, i = 0; m && m.nodeType === 1 && i < 100; m = m.parentElement, i++) {
+      const v = typeof m.getAttribute === 'function' ? m.getAttribute('contenteditable') : null;
+      if (v == null) continue;
+      const t = String(v).trim().toLowerCase();
+      if (t === 'false') return false;
+      if (t === '' || t === 'true' || t === 'plaintext-only') return true;
+    }
+    return false;
+  };
   let el = null;
-  if (ref) {
+  if (given) {
+    el = given;
+  } else if (ref) {
     const state = globalThis.__biclutch;
     el = state && state.refs ? state.refs.get(ref) : null;
     if (!el || !el.isConnected) return { gone: true, field: null, form: false, submits: [] };
@@ -245,7 +476,7 @@ function submitContextOp(ref) {
       if (!inner || inner === el) break;
       el = inner;
     }
-    if (!el || el === document.body || el === document.documentElement) return { field: null, form: false, submits: [] };
+    if (el === document.body || el === document.documentElement) el = null;
   }
   const typeOf = (n) => (n.localName === 'input' || n.localName === 'button' ? String(n.type || '').toLowerCase() : '');
   const nameOf = (n) => {
@@ -254,33 +485,51 @@ function submitContextOp(ref) {
     let s = tidy(attr(n, 'aria-label'));
     const ids = tidy(attr(n, 'aria-labelledby'));
     if (!s && ids) {
+      const root = typeof n.getRootNode === 'function' ? n.getRootNode() : null;
       s = tidy(ids.split(' ').map((id) => {
-        const t = document.getElementById(id);
+        const t = (root && root !== document && typeof root.getElementById === 'function' && root.getElementById(id))
+          || document.getElementById(id);
         return t ? textOf(t) : '';
       }).join(' '));
     }
     if (!s && n.labels && n.labels.length) s = tidy(Array.from(n.labels).map(textOf).join(' '));
     if (!s && (type === 'submit' || type === 'button' || type === 'reset')) s = tidy(n.value) || (type === 'submit' ? 'Submit' : '');
     if (!s && type === 'image') s = tidy(attr(n, 'alt'));
-    if (!s && tag !== 'input' && tag !== 'textarea' && tag !== 'select' && !n.isContentEditable) s = textOf(n);
+    if (!s && tag !== 'input' && tag !== 'textarea' && tag !== 'select' && !editableText(n)) s = textOf(n);
     if (!s) s = tidy(attr(n, 'placeholder') || attr(n, 'aria-placeholder') || attr(n, 'title'));
     if (!s && tag === 'button') s = tidy(n.value);
     return s.slice(0, 80);
   };
-  const tag = el.localName || '';
-  const type = typeOf(el);
-  let role = tidy(attr(el, 'role')).toLowerCase().split(' ')[0];
-  if (!role) {
-    if (tag === 'a') role = 'link';
-    else if (tag === 'button' || (tag === 'input' && ['submit', 'button', 'image', 'reset'].includes(type))) role = 'button';
-    else if (tag === 'input' && (type === 'checkbox' || type === 'radio')) role = type;
-    else if (tag === 'input' && type === 'search') role = 'searchbox';
-    else if (tag === 'textarea' || tag === 'input' || el.isContentEditable) role = 'textbox';
-    else if (tag === 'select') role = 'combobox';
-    else role = tag;
+  const describe = (n) => {
+    const tag = n.localName || '';
+    const type = typeOf(n);
+    let role = tidy(attr(n, 'role')).toLowerCase().split(' ')[0];
+    if (!role) {
+      if (tag === 'a') role = 'link';
+      else if (tag === 'button' || (tag === 'input' && ['submit', 'button', 'image', 'reset'].includes(type))) role = 'button';
+      else if (tag === 'input' && (type === 'checkbox' || type === 'radio')) role = type;
+      else if (tag === 'input' && type === 'search') role = 'searchbox';
+      else if (tag === 'textarea' || tag === 'input' || editableText(n)) role = 'textbox';
+      else if (tag === 'select') role = 'combobox';
+      else role = tag;
+    }
+    const editable = tag === 'textarea' || editableText(n)
+      || (tag === 'input' && !['submit', 'button', 'image', 'reset', 'checkbox', 'radio', 'file', 'hidden', 'range', 'color'].includes(type));
+    return { tag, type, role, name: nameOf(n), editable };
+  };
+  let access;
+  if (accessKey) {
+    access = [];
+    const want = String(accessKey).toLowerCase();
+    let nodes = [];
+    try { nodes = Array.from(document.querySelectorAll('[accesskey]')); } catch { nodes = []; }
+    for (const n of nodes) {
+      if (!attr(n, 'accesskey').toLowerCase().split(/\s+/).includes(want)) continue;
+      access.push(describe(n));
+      if (access.length >= 10) break;
+    }
   }
-  const editable = tag === 'textarea' || !!el.isContentEditable
-    || (tag === 'input' && !['submit', 'button', 'image', 'reset', 'checkbox', 'radio', 'file', 'hidden', 'range', 'color'].includes(type));
+  if (!el) return { field: null, form: false, submits: [], ...(access ? { access } : {}) };
   let form = el.form || null;
   if (!form && typeof el.closest === 'function') {
     try { form = el.closest('form'); } catch { form = null; }
@@ -295,7 +544,7 @@ function submitContextOp(ref) {
       }
     }
   }
-  return { field: { tag, type, role, name: nameOf(el), editable }, form: !!form, submits };
+  return { field: describe(el), form: !!form, submits, ...(access ? { access } : {}) };
 }
 
 function delay(ms) {
@@ -311,7 +560,7 @@ function delay(ms) {
  * person anyway. Never throws: the action itself reports a stale ref or a
  * closed tab.
  */
-async function pageSubmitContext(wc, ref, signal) {
+async function pageSubmitContext(wc, ref, signal, accessKey = '') {
   if (!wc || typeof wc.executeJavaScriptInIsolatedWorld !== 'function') return null;
   const loading = () => {
     try {
@@ -326,7 +575,7 @@ async function pageSubmitContext(wc, ref, signal) {
     if (Date.now() > end || (signal && signal.aborted)) return null;
     await delay(100);
   }
-  const code = `(${submitContextOp.toString()})(${JSON.stringify(ref || '')})`;
+  const code = `(${submitContextOp.toString()})(${JSON.stringify(ref || '')}, ${JSON.stringify(accessKey || '')})`;
   let timer = null;
   try {
     const value = await Promise.race([
@@ -617,7 +866,8 @@ function toggleValue(value) {
  * `options.backgroundDriver`, else to the bridge's (bridge.backgroundDriver()).
  * options.profileDir and options.home (tests) stand in for Biclutch's profile
  * folder and the home folder upload_file keeps files from; options.downloads
- * for the download list (else the app's, bridge.ctx.dl).
+ * for the download list (else the app's, bridge.ctx.dl), and
+ * options.runStartedAt for when this run started (list_downloads).
  */
 function createTools(bridge, driver = require('./page-driver'), options = {}) {
   if (!bridge) throw new TypeError('createTools needs a bridge');
@@ -746,16 +996,91 @@ function createTools(bridge, driver = require('./page-driver'), options = {}) {
   // For type with submit and press_key: the question changed, to something still risky.
   const keyChange = (before, now) => (now.text && now.text !== before.text ? `it would now ${now.text}` : '');
 
-  /** submitContextOp's answer for `ref` (or the focused element), from the driver when it offers one. */
-  async function submitContext(target, ref, signal) {
+  /**
+   * submitContextOp's answer for `ref` (or the focused element), from the
+   * driver when it offers one. `accessKey` also asks for the elements that
+   * key is the keyboard shortcut of (only the page's own lookup does that).
+   */
+  async function submitContext(target, ref, signal, accessKey = '') {
     const d = target.driver;
     if (typeof d.submitContext === 'function') {
+      if (accessKey) return null;
       try { return await d.submitContext(target.page, ref || null, { signal }); } catch { return null; }
     }
     if (target.kind === 'background') return null;
     // Frames are not looked into here: submitRisk asks about Enter in a frame anyway.
     if (ref && splitRef(ref).key) return null;
-    return pageSubmitContext(target.page, ref, signal);
+    return pageSubmitContext(target.page, ref, signal, accessKey);
+  }
+
+  /**
+   * `context` (submitContext's answer for the focused element), or what the
+   * focus really is when it is inside a closed shadow root, whose host is all
+   * the page's own lookup sees: the driver follows it there through the
+   * DevTools connection. null (asked about as unchecked) when that fails.
+   */
+  async function focusContext(on, context, signal) {
+    if (on.kind !== 'tab' || !on.cdp || !on.cdp.attached || typeof on.driver.focusedElement !== 'function') return context;
+    let focus;
+    try {
+      focus = await on.driver.focusedElement(on.page, opts(on));
+    } catch {
+      if (signal && signal.aborted) throw stopReason(signal);
+      return null;
+    }
+    if (!focus || !focus.closed) return context;
+    if (focus.frame) return { field: { tag: 'iframe' }, form: false, submits: [] };
+    return focus.context && typeof focus.context === 'object' ? focus.context : null;
+  }
+
+  /**
+   * After Tab or Shift+Tab in a Chromium tab, where the keyboard focus
+   * landed (focusRisk). Left on a Buy or Delete control, the person's own
+   * Enter or Space would press it once they are in the tab, so that waits
+   * for their yes as Enter and Space do: the focus is taken off it before
+   * they are asked, and goes back only on a yes, then is looked at again.
+   * Resolves null when there was nothing to ask, { refused } with the error
+   * result to return, or { note } for the result.
+   */
+  async function focusLanding(on, tabId, k, ctx) {
+    const { page, signal } = on;
+    const d = on.driver;
+    const measure = async () => ({
+      text: focusRisk({ label: k.label, context: await focusContext(on, await submitContext(on, null, signal), signal), site: siteOf(page) }),
+    });
+    const tryDriver = async (fn) => {
+      if (typeof fn !== 'function') return false;
+      try {
+        return (await fn.call(d, page, { signal })) === true;
+      } catch {
+        if (signal && signal.aborted) throw stopReason(signal);
+        return false;
+      }
+    };
+    const park = () => tryDriver(d.parkFocus);
+    const after = (off) => (off ? `${k.label} was pressed, but the keyboard focus was then taken off where it landed.`
+      : `${k.label} was pressed, and Biclutch could not take the keyboard focus off where it landed: click some plain `
+        + 'text on the page to move it.');
+    const before = await measure();
+    if (!before.text) return null;
+    let parked = await park();
+    const { refused } = await confirmRisky(tabId, before.text, signal, ctx && ctx.deadline);
+    if (refused) {
+      if (!parked) parked = await park();
+      return { refused: errorResult(`${refused.content[0].text} ${after(parked)}`) };
+    }
+    if (parked && !(await tryDriver(d.restoreFocus))) {
+      return { note: 'the person allowed it, but Biclutch could not put the keyboard focus back there, so nothing has it now.' };
+    }
+    const now = await measure();
+    const change = keyChange(before, now);
+    if (!change) return null;
+    const off = await park();
+    bridge.activity(tabId, 'Stopped: the page changed after you allowed it');
+    return {
+      refused: errorResult(`The page changed while the person was being asked: ${change}. ${after(off)} `
+        + 'Take a new snapshot and try again.'),
+    };
   }
 
   // tabId -> the end of the queue of calls on that tab, shared by every tool
@@ -915,7 +1240,7 @@ function createTools(bridge, driver = require('./page-driver'), options = {}) {
     return out;
   }
 
-  /** The download list (records with tabId and byAgent), or null. */
+  /** The download list (records with tabId, byAgent and ts), or null. */
   function downloadsNow() {
     const dl = options.downloads || (bridge.ctx && bridge.ctx.dl) || null;
     return dl && typeof dl.list === 'function' ? dl : null;
@@ -1076,21 +1401,27 @@ function createTools(bridge, driver = require('./page-driver'), options = {}) {
         const d = on.driver;
         // What the click would press, looked up first: a Buy, Send or Delete
         // button waits for the person's go-ahead.
+        let measured = null;
         if (typeof d.elementCenter === 'function') {
-          const { refused } = await askFirst(tabId, ctx, signal, async () => {
+          const { refused, last } = await askFirst(tabId, ctx, signal, async () => {
             const info = await d.elementCenter(page, ref, opts(on));
             return { info, text: clickRisk(info) };
           }, (before, now) => clickChange(before.info, now.info));
           if (refused) return refused;
+          measured = last && last.info;
         }
         bridge.activity(tabId, `Clicking ${ref}`);
         const startedAt = Date.now();
-        const info = await d.click(page, ref, opts(on));
+        // The driver measures again just before the press: anything that
+        // became risky since (a Delete button moved under the pointer) stops it.
+        const check = measured ? (now) => clickChange(measured, now) : null;
+        const info = await d.click(page, ref, opts(on, check ? { check } : {}));
         let text = `Clicked ${label(info, ref)}\nURL: ${urlOf(page)}`;
         if (info && info.coveredBy) text += `\nNote: ${info.coveredBy} was on top of it, so the click may have gone there.`;
         if (info && info.via === 'dom') {
           text += on.kind === 'background'
-            ? '\nNote: the engine\'s mouse click did not reach the element, so this was a simulated click; a few sites ignore those.'
+            ? '\nNote: the page has embedded frames, or the engine\'s mouse click did not reach the element, so this was a '
+              + 'simulated click; a few sites ignore those.'
             : '\nNote: the tab is in the background, so this was a simulated click; a few sites ignore those.';
         }
         // Tabs the page opened while the agent clicked (target=_blank links,
@@ -1143,7 +1474,8 @@ function createTools(bridge, driver = require('./page-driver'), options = {}) {
       + 'with Control, Meta or Alt (use type to enter text). It goes to the element that has focus (click or type into '
       + 'an element first to focus it). Browser shortcuts (new or closed tabs and windows, quit, the address bar, back '
       + 'and forward, reload, DevTools, full screen) and paste are refused. Enter or Space that would buy, pay, send, '
-      + 'post or delete first asks the person, who may say no.',
+      + 'post or delete first asks the person, who may say no; so does Tab or Shift+Tab that puts the focus on such a '
+      + 'button or link.',
       objectSchema({
         tabId: TAB_ID,
         key: { type: 'string', minLength: 1, maxLength: 40, description: 'A key name like "Enter", or a combination like "Control+A".' },
@@ -1161,25 +1493,42 @@ function createTools(bridge, driver = require('./page-driver'), options = {}) {
         const on = await useTab(tabId, ctx);
         const { page, signal } = on;
         if (on.kind === 'background' && combo && on.driver.combos !== true) throw new Error(IN_BACKGROUND('Key combinations and F keys'));
-        // Enter submits, whatever modifiers come with it; Space presses buttons.
+        // Enter submits and Space presses a focused button or checks a box,
+        // whatever modifiers come with them (Chromium acts on the key itself).
         const enter = k.name === 'Enter';
-        const space = k.name === 'Space' && !k.control && !k.meta && !k.alt;
+        const space = k.name === 'Space';
+        // Alt with a letter (Control+Alt on macOS) presses whatever element
+        // has that letter as its keyboard shortcut (accesskey), like a click.
+        const access = accessCombo(k);
         // Where the focus is, before the person is asked about a key that
         // would be refused anyway (the driver checks again as it presses).
-        if ((enter || space) && on.kind === 'tab' && typeof on.driver.keyFocusCheck === 'function') {
+        if ((enter || space || access) && on.kind === 'tab' && typeof on.driver.keyFocusCheck === 'function') {
           const why = await on.driver.keyFocusCheck(page, k, opts(on));
           if (why) throw new Error(why);
         }
         if (enter || space) {
           const { refused } = await askFirst(tabId, ctx, signal, async () => {
-            const text = submitRisk({ action: 'press_key', key: k.name, context: await submitContext(on, null, signal), site: siteOf(page) });
+            const context = await focusContext(on, await submitContext(on, null, signal), signal);
+            const text = submitRisk({ action: 'press_key', key: k.name, context, site: siteOf(page) });
             return { text: text && combo ? text.replace(`press ${k.name}`, `press ${k.label}`) : text };
           }, keyChange);
+          if (refused) return refused;
+        } else if (access) {
+          const { refused } = await askFirst(tabId, ctx, signal, async () => ({
+            text: accessRisk({ label: k.label, context: await submitContext(on, null, signal, k.char), site: siteOf(page) }),
+          }), keyChange);
           if (refused) return refused;
         }
         bridge.activity(tabId, `Pressing ${k.label}`);
         await on.driver.pressKey(page, combo ? k.label : k.name, opts(on));
-        return textResult(say(on, `Pressed ${k.label}\nURL: ${urlOf(page)}`));
+        // Tab and Shift+Tab move the focus: where it landed is looked at.
+        let note = '';
+        if (k.name === 'Tab' && on.kind === 'tab') {
+          const landing = await focusLanding(on, tabId, k, ctx);
+          if (landing && landing.refused) return landing.refused;
+          if (landing && landing.note) note = `\nNote: ${landing.note}`;
+        }
+        return textResult(say(on, `Pressed ${k.label}\nURL: ${urlOf(page)}${note}`));
       },
       (args) => {
         // Accept "enter" for "Enter", and "ctrl+a" for "Control+A".
@@ -1412,8 +1761,9 @@ function createTools(bridge, driver = require('./page-driver'), options = {}) {
       'Give files from the person\'s computer to a file input on the page, by ref (the file input, its label, or an '
       + 'element with one file input inside; file inputs hidden behind a styled button are listed in snapshots too). '
       + `paths: 1 to ${MAX_UPLOADS} full file paths. The person is always asked first, and sees each file and the site. `
-      + 'Refused: SSH, GPG and cloud keys, keyrings and keychains, .env files, other browsers\' profiles, Biclutch\'s '
-      + 'own profile, anything that is not an ordinary file, and files over 100 MB. Nothing is submitted.',
+      + 'Refused: SSH, GPG and cloud keys, keyrings and keychains, password managers, wallets, developer and AI-agent '
+      + 'tokens and settings, .env files, other browsers\' and mail apps\' profiles, Biclutch\'s own profile, anything '
+      + 'that is not an ordinary file, and files over 100 MB. Nothing is submitted.',
       objectSchema({
         tabId: TAB_ID,
         ref: REF,
@@ -1440,7 +1790,15 @@ function createTools(bridge, driver = require('./page-driver'), options = {}) {
         if (input.disabled) throw new Error(`The file input ${ref} is disabled.`);
         if (files.length > 1 && !input.multiple) throw new Error(`The file input ${ref} takes one file; ${files.length} were given.`);
         const site = input.origin || originOf(urlOf(page));
-        const text = `upload ${files.map((f) => `${quotePath(f.real)} (${formatBytes(f.size)})`).join(', ')} to ${site || 'this page'}`;
+        // A file in a hidden folder of the home folder (~/.config/...) is
+        // where apps keep their settings and keys: the question says so.
+        const { home } = uploadRoots();
+        const hidden = (real) => {
+          const rel = path.relative(home, real);
+          return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel) && rel.split(path.sep).some((part) => part.startsWith('.'));
+        };
+        const text = `upload ${files.map((f) => `${quotePath(f.real)} (${formatBytes(f.size)}${hidden(f.real) ? ', in a hidden settings folder' : ''})`)
+          .join(', ')} to ${site || 'this page'}`;
         const { refused } = await confirmRisky(tabId, text, signal, ctx.deadline, { always: true, kind: 'upload' });
         if (refused) return refused;
         // The person can take a while: the files and the page are looked at again.
@@ -1580,6 +1938,9 @@ function createTools(bridge, driver = require('./page-driver'), options = {}) {
           const why = dragRefusal(fromInfo, null);
           if (why) throw new Error(why);
           const toInfo = await nameOf(b, false);
+          // Text dropped into a password or payment field would fill it for the person.
+          const into = dropRefusal(toInfo);
+          if (into) throw new Error(into);
           const target = toInfo ? clean(toInfo.name || toInfo.text) : '';
           const risky = target && words(target) <= MAX_NAME_WORDS && riskyWord(target);
           const source = fromInfo && clean(fromInfo.name) ? quote(fromInfo.name, 40) : show(from);
@@ -1674,22 +2035,41 @@ function createTools(bridge, driver = require('./page-driver'), options = {}) {
       { queue: false }),
 
     tool('list_downloads',
-      'List the files downloaded because of tabs you could use (each download asked the person first): name, size, '
-      + 'state and where it was saved. Give tabId for one tab\'s downloads only.',
+      'List the files agents downloaded in this run of Biclutch, from tabs they were using, other agents\' included '
+      + '(each download asked the person first): name, size, state and where it was saved. Give tabId for one tab\'s '
+      + 'downloads only.',
       objectSchema({ tabId: { ...TAB_ID, description: 'Only downloads started from this tab (optional).' } }),
       { readOnlyHint: true },
       async ({ tabId }) => {
         const dl = downloadsNow();
         if (!dl) throw new Error('Downloads are not available in this copy of Biclutch.');
-        let items = (dl.list() || []).filter((r) => r && typeof r === 'object' && r.byAgent === true);
+        // This run's only: after a restart, an old record's tab id names
+        // some other tab, and the agent that caused it may be another one.
+        const runStart = Number.isFinite(options.runStartedAt) ? options.runStartedAt : RUN_STARTED_AT;
+        // Nor, where the bridge says when the agents' current token was made
+        // (0: before this run), from before it: an agent set up again with a
+        // new token (the port moved) does not see what the one before it
+        // downloaded. A bridge that has the check but cannot answer lists
+        // nothing. One without it (older copies, tests) keeps the run's start.
+        let since = runStart;
+        if (typeof bridge.tokenIssuedAt === 'function') {
+          let tokenAt;
+          try { tokenAt = Number(bridge.tokenIssuedAt()); } catch { tokenAt = NaN; }
+          if (!Number.isFinite(tokenAt) || tokenAt < 0) {
+            throw new Error('Biclutch could not check when your connection token was made, so no downloads are listed. Try again.');
+          }
+          since = Math.max(runStart, tokenAt);
+        }
+        let items = (dl.list() || []).filter((r) => r && typeof r === 'object' && r.byAgent === true && Number(r.ts) >= since);
         if (tabId !== undefined) items = items.filter((r) => Number(r.tabId) === tabId);
         return textResult(formatDownloads(items.slice(0, MAX_LISTED_DOWNLOADS), { tabId, more: items.length > MAX_LISTED_DOWNLOADS }));
       }),
 
     tool('bring_to_front',
       'Show a tab to the person: a visible tab becomes the active tab in its window, so they can watch (and '
-      + 'screenshots work); a background tab moves into a visible tab with its sign-in, under a new tabId, and stays '
-      + 'yours. Use it when a background tab needs something it cannot do, or before asking the person to look.',
+      + 'screenshots work); a background tab moves into a visible tab, under a new tabId, and stays yours, with its '
+      + 'sign-in if it is still on the site it opened on. Use it when a background tab needs something it cannot do, '
+      + 'or before asking the person to look.',
       objectSchema({ tabId: TAB_ID }, ['tabId']),
       {},
       async ({ tabId }, ctx) => {
@@ -1702,8 +2082,12 @@ function createTools(bridge, driver = require('./page-driver'), options = {}) {
           if (typeof res === 'number') id = res;
           else if (res && typeof res === 'object') id = res.tabId != null ? res.tabId : res.id != null ? res.id : res.wc && res.wc.id;
           const idText = Number.isInteger(Number(id)) && id != null ? ` as tabId ${id}` : '';
+          // The bridge copies the sign-in back only while the tab is on the
+          // site it opened on, and says signIn: false when it did not.
+          const signIn = res && typeof res === 'object' && res.signIn === false
+            ? 'without its sign-in (it was not brought over)' : 'with its sign-in';
           return textResult(`Background tab ${tabId} is now a visible tab${idText}, in front in the person's window, `
-            + `with its sign-in. ${idText ? `Use tabId ${id} from now on; tab ${tabId} is closed.` : `Call list_tabs for its new tabId; tab ${tabId} is closed.`}`);
+            + `${signIn}. ${idText ? `Use tabId ${id} from now on; tab ${tabId} is closed.` : `Call list_tabs for its new tabId; tab ${tabId} is closed.`}`);
         }
         if (typeof bridge.bringToFront !== 'function') throw new Error('Bringing a tab to the front is not available in this copy of Biclutch.');
         bridge.activity(tabId, 'Bringing the tab to the front', 'access');
@@ -1714,6 +2098,6 @@ function createTools(bridge, driver = require('./page-driver'), options = {}) {
 }
 
 module.exports = {
-  createTools, validate, riskyWord, clickRisk, submitRisk, submitContextOp, fieldKind, toggleValue, NO_ANSWER,
+  createTools, validate, riskyWord, clickRisk, submitRisk, focusRisk, submitContextOp, fieldKind, toggleValue, NO_ANSWER,
   SECRET_PROMPT_RE,
 };

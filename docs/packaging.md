@@ -75,7 +75,7 @@ unmodified Electron from `node_modules`, so the smoke suite runs without them.
 | `EnableCookieEncryption` | on | Cookies on disk are encrypted with an OS key, as Chrome does (see below). |
 | `EnableEmbeddedAsarIntegrityValidation` | on | The app checks `app.asar` against the hash electron-builder embeds (in `Info.plist` on macOS, an `INTEGRITY` resource in the .exe on Windows). Electron supports this on macOS (since 16) and Windows (since 30) only; on Linux the fuse is set but has no effect yet. |
 | `OnlyLoadAppFromAsar` | on | Electron loads the app only from `app.asar`, never from a planted `resources/app/` folder or `default_app.asar`. |
-| `GrantFileProtocolExtraPrivileges` | left on | The toolbar (`src/ui/chrome.html`) is loaded from `file://`. |
+| `GrantFileProtocolExtraPrivileges` | off | `file:` pages get only what a normal browser gives them. With the fuse on, Electron gives them more, such as `fetch` of other local files. The toolbar (`src/ui/chrome.html`, `chrome.css`, `chrome.js`) is not loaded from `file:`: it is served by the `biclutch:` scheme at `biclutch://toolbar/<folder>/chrome.html` (`pages.js`, see Internal pages below), and that handler reads its files with the main process's `fs`, which reads inside `app.asar`. CI fails a package unless this fuse reads Disabled. |
 
 Check a build with the fuses reader (CI does this for every package):
 
@@ -108,15 +108,50 @@ To run a packaged build without touching the real keyring (tests), pass
   coming from the internet. Electron wires up no quarantine service, and
   Chromium's download code (`components/download/internal/common/base_file.cc`,
   `AnnotateWithSourceInformation`) then falls back to writing the stream
-  directly on Windows. Turbo downloads bypass Chromium, so
+  directly on Windows. Turbo downloads bypass Chromium's download code, so
   `src/main/downloads.js` writes the same stream for them.
 - **macOS quarantine.** The same fallback does nothing on macOS, so Electron
   sets no `com.apple.quarantine` attribute. Biclutch adds it to every finished
   download with `/usr/bin/xattr`, so Gatekeeper checks downloaded apps.
 - **Programs.** The downloads page marks files that run code when opened
-  (exe, msi, bat, cmd, scr, ps1, vbs, js, jar, sh, AppImage, deb, rpm, apk,
-  dmg, pkg and a few more, `DANGEROUS_EXTENSIONS` in `downloads.js`) and
-  warns before opening one.
+  and warns before opening one: Windows programs, installers, shortcuts and
+  scripts (exe, msi, scr, pif, cpl, msc, lnk, url, scf, application, chm,
+  bat, cmd, ps1, vbs, js, ws, wsh, hta, jar, iso, img, vhd and more), macOS
+  ones (app, command, terminal, workflow, scpt, webloc, fileloc, dmg, pkg)
+  and Linux ones (sh, run, bin, AppImage, deb, rpm, desktop), plus Python,
+  Perl and Ruby scripts; the full list is `DANGEROUS_EXTENSIONS` in
+  `downloads.js`, after Chromium's `download_file_types`. Each name is judged
+  without invisible characters and without the dots and spaces Windows drops
+  at its end, so `setup.exe.` counts as `setup.exe`.
+- **File names.** `sanitizeFilename` (used for native and Turbo downloads)
+  removes control and invisible format characters, the bidi overrides among
+  them (`invoice\u202Efdp.exe` would show as `invoiceexe.pdf`), path and
+  Windows-reserved characters, and dots and spaces at either end; it puts
+  `_` before a Windows device name (`CON.txt`), and a name shortened to 150
+  characters keeps its extension.
+- **Turbo downloads** go through the tab's session (`session.fetch`, with
+  that session's cookies), so Secure DNS, the system or session proxy and
+  the session's cookie rules apply as for the page. Only http(s) addresses:
+  `session.fetch` would also read `file:` and Biclutch's own pages, so it is
+  called with `bypassCustomProtocolHandlers` (a redirect to `biclutch:` then
+  fails; checked on Electron 43) and Chromium refuses redirects to `file:`.
+  `session.fetch` gives no final URL, so these two are what keep redirects
+  on the web. With no session that can fetch, the menu item falls
+  back to a normal download. A Turbo download resumed after a restart uses
+  the default session.
+- **Private windows.** Their downloads are never written to
+  `downloads.json`: they are kept in memory only, and dropped when the
+  window closes, which also cancels any still under way (a Turbo download's
+  partial file is deleted). `main.js` attaches the download manager to
+  every session; a session that is not persistent (`isPersistent()` false,
+  as a private window's partition is) counts as private. The download
+  manager gives them only to their own window's session (`list`, `action`,
+  `clearFinished` and `summary` with `{ session }`). The downloads page
+  passes its own session (`ipc.js` `pages:downloads`,
+  `pages:download-action`, `pages:downloads-clear`), and each window's
+  toolbar badge counts the saved downloads plus its own private ones
+  (`main.js` `dl.onChange`, `windows.js`), so a private window's downloads
+  show only in that window.
 - **Agent downloads.** A download from a tab an agent holds waits, paused,
   for the person to allow it in the tab's agent bar (asked even with "Ask
   before risky actions" off), under a `.biclutch-pending` name until allowed;
@@ -141,16 +176,73 @@ To run a packaged build without touching the real keyring (tests), pass
   showing when the agent releases the tab, or the tab leaves the site,
   stays with its time left (no answer is still a no), now saying the agent
   let go of the tab; the tab closing, the person taking it back or over, or
-  Just browse cancel it. A
-  page opening a tab on its own more than 5 s after the agent's last action
-  is not covered yet (`tabs.js` would have to call `popupOpened`). "Save
+  Just browse cancel it. A tab a page opens from a tab the agent holds,
+  when the agent doesn't get the new tab (a pop-up the page opens after the
+  person's own press there, in a shared tab too, or a blocked pop-up the
+  person opens from the page menu), is marked the same way (`tabs.js` calls
+  `popupOpened`), and so is every pop-up such a tab opens, however deep.
+  The mark lasts while the agent holds the tab the chain started from and
+  for a minute after it lets go of it, however its access ended, and at
+  least a minute after the pop-up opened (`_causeLasts` in the bridge). "Save
   Image" in the page's menu is the person's own download: it marks that one
   URL from that tab for 5 s (`markPersonDownload`), and that download is
   not asked about.
+- **Downloads whose frame is gone.** Electron names no tab (no
+  `webContents`) for a download whose starting frame is gone by the time the
+  server answers: the page moved on, the frame was removed, or the tab
+  closed. `downloads.js` notes which tab sends each request that may turn
+  into a download (`webRequest.onSendHeaders`, the download manager's own
+  listener on each session; Electron keeps one per event) and judges the
+  download by the tabs that asked for its address, so one from a tab the
+  agent holds still waits in that tab's agent bar. When no tab is known
+  (blob: and data: addresses never pass through webRequest) and an agent
+  could have caused it, it is not saved. An agent could have caused it when
+  agent mode is on and the agent holds a tab, or `agents.anyAgentCaused()`
+  says so; a bridge without that function counts as yes.
 
 Both marks are written by code that can't be tested on Linux; check them on
 a Windows and a macOS machine before a release (`Get-Item <file> -Stream
 Zone.Identifier`, `xattr -l <file>`).
+
+### Pages, pop-ups and local files
+
+What `src/main/tabs.js` and `src/main/menus.js` let a page do
+(`scripts/smoke-navigation.js` checks each in the app):
+
+- **No local pages from a page.** A page can't have `file:`, `view-source:`,
+  `devtools:`, `chrome:` or `about:` pages (other than `about:blank` and
+  `about:srcdoc`) opened or loaded: not with `window.open` or a
+  `target=_blank` link, not in its tab or a frame (`will-navigate`,
+  `will-frame-navigate`), not through a redirect, and not through the page
+  menu's "Open Link in New Tab" and "Open Image in New Tab". Those two items
+  load from the main process, where Chromium's own "Not allowed to load
+  local resource" check doesn't apply, so they appear only for http(s)
+  addresses (and internal pages from internal pages); "Save Image" only for
+  web, `data:` and `blob:` images, and "Turbo Download Link" only for
+  http(s). The person can still type a `file:` address or drop a file on a
+  new tab, and a `file:` page they opened can follow links to other `file:`
+  pages; a file dropped on a web page is not opened.
+- **Pop-ups need a press.** A page may open a pop-up (`window.open`, a
+  `target=_blank` link) only within 5 s of the person's mouse button, key or
+  tap going down in its tab, one pop-up per press. A new page starts with
+  none, so the click on a link that led to it opens nothing, and the tab the
+  person leaves loses its press, so a tab left behind can't open a pop-up
+  over the one they moved to. Not every key counts: Esc, a held-down key
+  repeating, a modifier or lock key alone, the menu key, F1-F24 and the
+  browser, app and media keys don't, nor
+  any key pressed with Ctrl, Alt or Cmd (Biclutch's own shortcuts, like
+  Ctrl+Tab and Ctrl+L, reach the page before the menu acts on them), except
+  Enter (Ctrl+Enter opens a link in a new tab). Mouse presses are seen
+  through `before-mouse-event`, the only event that also sees a click in a
+  frame from another site; keys through `before-input-event` and
+  `input-event`, judged the same way. While the agent acts on the
+  tab, a page there may open two pop-ups in 5 s. A blocked pop-up shows
+  "Pop-up blocked. Right-click the page to open it." (at most every 10 s),
+  and the page menu then offers "Open Blocked Pop-up" and "Allow Pop-ups
+  from <site>" (for that window, until it closes).
+- **A page closing its own tab** (`window.close()` in a tab with one history
+  entry) takes the tab out of the strip, as if closed; the window closes
+  with its last tab.
 
 ### Privacy defaults
 
@@ -171,7 +263,14 @@ how each was checked (`scripts/smoke-hardening.js` runs them in the app):
   every installed font that way. Requests for those were already refused; the
   device choosers cancel and Web Bluetooth (which picks the first device
   unless told not to) is refused. Camera, microphone, location, notifications
-  and MIDI still ask, as before.
+  and MIDI ask. The camera/microphone check (`media`, and
+  `speaker-selection`) says granted only after the site was allowed, so
+  `enumerateDevices()` gives a never-asked site blank entries
+  (`permissions.query` for camera and microphone then says denied instead
+  of prompt; asking still works). A private window never uses the normal
+  profile's saved Allow (a Block still applies), refuses notifications
+  without asking, and keeps its own answers in memory until it closes
+  (`hardening.createPermissionHandlers`).
 - **Battery**: no permission gates `navigator.getBattery()` and no response
   header (`Permissions-Policy: battery=()` was tried) turns it off, so a
   session preload (`src/main/privacy-preload.js`) deletes it in every frame
@@ -197,7 +296,79 @@ how each was checked (`scripts/smoke-hardening.js` runs them in the app):
   third-party cookies stay blocked everywhere until Biclutch restarts. The
   switch is meant for testing and may disappear from a later Chromium; the
   webRequest stripping keeps working without it. Electron's
-  `ForceThirdPartyCookieBlocking` feature flag had no effect.
+  `ForceThirdPartyCookieBlocking` feature flag had no effect. A request
+  whose top page is an internal `biclutch:` page (the toolbar is one) or a
+  `file:` page counts as third-party (`hardening.isThirdPartyRequest`), so
+  with `block` the site icons the toolbar loads carry no cookies.
+- **Private windows' toolbar**: a private window's toolbar view (and its
+  panel) uses that window's in-memory partition, as its tabs do
+  (`windows.js`). The toolbar draws each tab's icon from the address the
+  page named, so before this a private tab's icon request went out with the
+  normal profile's cookies and landed in its disk cache. Checked in the app:
+  the request now carries no cookie, nothing is set in the normal cookie
+  jar, and the icon still shows.
+- **Spellcheck** (`privacy.spellcheck`, default off; the Spellcheck switch in
+  Settings > Privacy turns it on, and `ctx.applyPrivacy` applies it to open
+  sessions at once): by default Chromium downloads a Hunspell dictionary
+  from Google (`redirector.gvt1.com`) as soon as a session exists, and
+  turning the checker off alone doesn't stop it. `main.js` gives every
+  session no dictionary language on `session-created`, before any page
+  loads (`hardening.applySpellcheck`).
+  When on, a session gets the system's languages that Chromium has a
+  dictionary for, else en-US. Checked by logging a fresh profile's
+  startup through a proxy that refuses everything: before,
+  `CONNECT redirector.gvt1.com:443` came at 0.79 s; after, only the
+  Cloudflare DoH requests; with `privacy.spellcheck: true` the gvt1 request
+  comes back.
+- **Full screen and pointer lock** are still granted without asking, but
+  the window shows a notice on top of the page for 4 s: "<site> is full
+  screen." / "Press Esc to exit full screen.", or "<site> hid your
+  pointer." / "Press Esc to show it." (`windows.js`). The site is the
+  registrable domain (`hardening.siteOf`), cut from the left past 24
+  characters, so a long crafted host can't pass for another site. Each line
+  is its own row that never wraps, so the Esc line always shows. The notice
+  is a static page in its own view, with JavaScript off; it hands keyboard
+  focus straight back to the page, so Esc still reaches it.
+- **Clear cookies**: "Clear browsing data > Cookies" calls
+  `clearStorageData()` with no list of storage types, which clears cookies
+  and every kind of site storage, including ones a list can't name
+  (origin-private files, storage buckets); the HTTP cache is its own
+  choice. The shield's "Clear cookies & site data" removes the cookies of
+  the site (its registrable domain and subdomains), clears all of the page
+  origin's storage (`clearStorageData({ origin })` with no list, in
+  `sitedata.js`), empties the tab's `sessionStorage` from an isolated world
+  (Chromium can't clear one origin's sessionStorage, and the reload keeps
+  it; it waits at most 1.5 s), then reloads. `smoke-hardening.js` writes a cookie,
+  localStorage, sessionStorage, an origin-private file and a storage bucket
+  and checks all are gone after each. A page still open can write back what
+  it holds in memory, and another tab's sessionStorage is not cleared.
+- **Internal pages** (`biclutch://`, `src/main/pages.js`): a page is served
+  only to a main-frame navigation that Biclutch or an internal page started
+  (`main.js` notes it on `did-start-navigation`, which comes before the
+  request; a note not used within 30 s is dropped) and that carries no
+  User-Agent header (a page's own requests do). The internal pages' CSS and
+  scripts are served only under a folder name picked at random each launch,
+  which only their HTML contains. Anything else gets a network error, as an
+  unknown scheme does, so a web page's `<link>`, `<script>`, `<img>` or
+  `fetch()` of a `biclutch://` address fails. Internal pages must link
+  their assets as `src="/name.js"` or `href="/name.css"`. The toolbar is
+  served the same way, at `biclutch://toolbar/<folder>/chrome.html` with
+  its own random folder: `windows.js` asks `pages.toolbarUrl()` for the
+  address right before it loads it, and each ask lets one navigation with
+  no User-Agent header get `chrome.html`. Only `chrome.html`, `chrome.css`
+  and `chrome.js` are served there, never its preload, and no other page
+  is served at `biclutch://toolbar`. The toolbar's view refuses every
+  navigation and new window, so no other page gets its preload.
+- **Known limits: pages can tell they run in Biclutch.** `biclutch:` and
+  `biclutch-res:` are registered as standard schemes, so a page's URL
+  parser gives them a real origin (`new URL('biclutch://x').origin` is not
+  `'null'`), with no request at all. A page also sees the ad blocker's
+  stand-in address (`biclutch-res://stub/<id>`) on a response that was
+  redirected to one. Each redirect gets a new random id (32 hex
+  characters), served only in the session that made it, which keeps its
+  last 2000 (`adblock.js`). Any other `biclutch-res:` address gets a
+  network error, as an unknown scheme does, so a page can't load the
+  stand-ins made for other pages or for private windows.
 - **Update check** (`privacy.updateCheck`, default off): see PRIVACY.md.
   `src/main/hardening.js` `UpdateChecker` does nothing while it is off, not
   even from its timers; when on it sends one GET to
@@ -344,10 +515,10 @@ pinned release for packages.
 ### Platforms without a prebuilt, and local builds
 
 Obscura publishes no Windows arm64 build, and the macOS builds are not pinned
-here (Biclutch ships no macOS packages). For those, or to package an engine
-built from source, build Obscura with rendering on a machine of the target
-platform and CPU (see `docs/Build-from-source.md` in Obscura's repository) and
-copy it in:
+here (Biclutch's macOS packages ship without the engine). For those, or to
+package an engine built from source, build Obscura with rendering on a
+machine of the target platform and CPU (see `docs/Build-from-source.md` in
+Obscura's repository) and copy it in:
 
 ```bash
 cargo build --release -p obscura-cli --bins --features render   # in the Obscura checkout

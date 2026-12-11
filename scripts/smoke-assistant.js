@@ -85,6 +85,18 @@ function fakeProvider() {
   return { server, seen };
 }
 
+/** A server that only lists models and records each request's Authorization header. */
+function modelServer() {
+  const seen = { auth: [], urls: [] };
+  const server = http.createServer((req, res) => {
+    seen.urls.push(req.url);
+    seen.auth.push(req.headers.authorization || '');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ object: 'list', data: [{ id: 'fake-model', object: 'model' }] }));
+  });
+  return { server, seen };
+}
+
 /** Runs `command args`, writes `lines` to its stdin, and collects JSON replies from stdout. */
 function runStdio(command, args, lines, { expect, timeoutMs = 30000 }) {
   return new Promise((resolve, reject) => {
@@ -185,8 +197,11 @@ module.exports = async function assistantSmoke(ctx, { t, w, settle, waitLoad, sh
       const stat = fs.statSync(keysFile);
       if (process.platform !== 'win32' && (stat.mode & 0o777) !== 0o600) throw new Error('assistant-keys.json mode ' + (stat.mode & 0o777).toString(8));
       const raw = fs.readFileSync(keysFile, 'utf8');
-      const stored = JSON.parse(raw)[provider];
+      // A custom key is saved with the address it is for; a cloud key has its own fixed address.
+      const entry = JSON.parse(raw)[provider];
+      const stored = entry && typeof entry === 'object' ? entry.encrypted : entry;
       if (typeof stored !== 'string' || !stored) throw new Error('no entry for ' + provider + ' in assistant-keys.json');
+      if (provider === 'custom' && (!entry || entry.address !== providerUrl)) throw new Error('custom key saved for ' + JSON.stringify(entry && entry.address));
       if (raw.includes(secret) || Buffer.from(stored, 'base64').includes(secret)) throw new Error('assistant-keys.json holds the key unencrypted');
       if (assistant.keys.get(provider) !== secret) throw new Error('the saved key does not decrypt back');
     } finally {
@@ -304,10 +319,24 @@ module.exports = async function assistantSmoke(ctx, { t, w, settle, waitLoad, sh
         try { assistant.save(patch); } catch (err) { message = err.message; }
         if (!pattern.test(message)) throw new Error(`${JSON.stringify(patch).slice(0, 60)} gave: ${message || 'no error'}`);
       }
-      const info = assistant.save({ provider: 'custom', baseUrl: providerUrl, model: 'fake-model' });
+      const info = assistant.save({ provider: 'custom', baseUrl: providerUrl, model: 'fake-model', confirmLocal: false });
       if (info.settings.provider !== 'custom' || info.settings.baseUrl !== providerUrl || info.settings.model !== 'fake-model') {
         throw new Error('not saved: ' + JSON.stringify(info.settings));
       }
+      // The fake provider is on this computer: like Ollama, it runs the
+      // assistant only after the person confirms they run it.
+      const host = new URL(providerUrl).host;
+      const unconfirmed = assistant.state(w);
+      if (unconfirmed.configured || unconfirmed.error !== `Confirm in Settings that you run the server at ${host} yourself.`) {
+        throw new Error('custom on this computer before confirming: ' + JSON.stringify({ configured: unconfirmed.configured, error: unconfirmed.error }));
+      }
+      if (!info.localServer || info.localConfirmed) throw new Error('settingsInfo: ' + JSON.stringify({ localServer: info.localServer, localConfirmed: info.localConfirmed }));
+      const chatsBefore = fake.seen.requests.length;
+      let refused = '';
+      try { await assistant.send(w, 'hi'); } catch (err) { refused = err.message; }
+      if (refused !== 'Set up the assistant in Settings first.') throw new Error('send before confirming: ' + (refused || 'accepted'));
+      if (fake.seen.requests.length !== chatsBefore) throw new Error('the unconfirmed server got a chat request');
+      if (!assistant.save({ confirmLocal: true }).localConfirmed) throw new Error('confirmLocal not recorded');
       if (info.presets.length !== 7 || !info.presets.some((p) => p.id === 'anthropic' && p.needsKey)) throw new Error('presets: ' + JSON.stringify(info.presets));
       if (!info.keyStore || typeof info.keyStore.ok !== 'boolean') throw new Error('keyStore: ' + JSON.stringify(info.keyStore));
       settings.flush();
@@ -317,6 +346,99 @@ module.exports = async function assistantSmoke(ctx, { t, w, settle, waitLoad, sh
       const st = assistant.state(w);
       if (!st.configured) throw new Error('not configured: ' + st.error);
       await checkKeyStorage(info, settingsPath);
+    });
+
+    await t('assistant: a custom key goes only to the address it was saved for', async () => {
+      if (assistant.settingsInfo().keys.custom) {
+        console.log('  (skipped: this profile already has a custom key)');
+        return;
+      }
+      const a = modelServer();
+      const b = modelServer();
+      await new Promise((r) => a.server.listen(0, '127.0.0.1', r));
+      await new Promise((r) => b.server.listen(0, '127.0.0.1', r));
+      const urlA = `http://127.0.0.1:${a.server.address().port}/v1`;
+      const urlB = `http://127.0.0.1:${b.server.address().port}/v1`;
+      const secret = `sk-smoke-bound-${crypto.randomBytes(12).toString('hex')}`;
+      try {
+        assistant.save({ provider: 'custom', baseUrl: urlA, model: 'fake-model' });
+        assistant.setKey('custom', secret, { sessionOnly: true });
+        await assistant.models({ provider: 'custom', baseUrl: urlA });
+        if (a.seen.auth.at(-1) !== `Bearer ${secret}`) throw new Error('the key did not reach its own address');
+        assistant.save({ baseUrl: urlB });
+        const res = await assistant.test();
+        if (res.ok || !/saved for another address/.test(res.message)) throw new Error('test() at the new address: ' + JSON.stringify(res));
+        if (assistant.state(w).configured) throw new Error('configured with a key saved for another address');
+        if (!assistant.settingsInfo().keyElsewhere.custom) throw new Error('keyElsewhere not reported');
+        let message = '';
+        try { await assistant.models({ provider: 'custom', baseUrl: urlB }); } catch (err) { message = err.message; }
+        if (!/saved for another address/.test(message)) throw new Error('models() at the new address: ' + (message || 'no error'));
+        if (b.seen.auth.length) throw new Error('the new address got requests: ' + JSON.stringify(b.seen));
+      } finally {
+        assistant.clearKey('custom');
+        assistant.save({ provider: 'custom', baseUrl: providerUrl, model: 'fake-model' });
+        a.server.close();
+        b.server.close();
+      }
+    });
+
+    await t('assistant: a local preset is used only after the person confirms it in Settings', async () => {
+      const previous = assistant.saved();
+      let page = null;
+      try {
+        assistant.save({ provider: 'lmstudio', baseUrl: '', model: 'fake-model', confirmLocal: false });
+        page = w.tabs.create('biclutch://settings');
+        let st = assistant.state(w);
+        if (st.configured || !/Confirm in Settings that you run LM Studio/.test(st.error)) throw new Error('state before: ' + JSON.stringify({ configured: st.configured, error: st.error }));
+        let refused = '';
+        try { await assistant.send(w, 'hi'); } catch (err) { refused = err.message; }
+        if (refused !== 'Set up the assistant in Settings first.') throw new Error('send before confirming: ' + (refused || 'accepted'));
+        await settle(300);
+        await waitLoad(page.wc);
+        const wc = page.wc;
+        await waitFor(wc, 'document.getElementById("asProvider").value === "lmstudio" && !document.getElementById("asLocalRow").hidden', 'the local server row');
+        const before = await wc.executeJavaScript(`(() => {
+          const $ = (id) => document.getElementById(id);
+          return { button: !$('asLocalConfirm').hidden, text: $('asLocalRow').textContent, note: $('assistantCard').textContent };
+        })()`);
+        if (!before.button || !/decides what the assistant does/.test(before.text)) throw new Error('local row: ' + JSON.stringify(before));
+        if (!/page text and screenshots/.test(before.note) || !/tabs it or another connected agent opens/.test(before.note)) throw new Error('assistant note: ' + before.note);
+        await wc.executeJavaScript('document.getElementById("asLocalRow").scrollIntoView({ block: "center" }); true');
+        await settle(200);
+        await shot('assistant-settings-local.png', wc);
+        await wc.executeJavaScript('document.getElementById("asLocalConfirm").click(); true');
+        await waitFor(wc, 'document.getElementById("asLocalConfirm").hidden && document.getElementById("asLocalStatus").textContent === "You said you run this server."', 'the confirmation');
+        if (!assistant.settingsInfo().localConfirmed) throw new Error('not confirmed in settings');
+        st = assistant.state(w);
+        if (!st.configured) throw new Error('not configured after confirming: ' + st.error);
+      } finally {
+        if (page && !page.wc.isDestroyed()) w.tabs.close(page.id);
+        assistant.save({ provider: 'lmstudio', baseUrl: '', confirmLocal: false });
+        assistant.save(previous);
+      }
+    });
+
+    await t('assistant: a custom base URL on this computer gets the same row and confirmation', async () => {
+      const previous = assistant.saved();
+      const other = `http://localhost:${fake.server.address().port}/v1`;
+      let page = null;
+      try {
+        assistant.save({ provider: 'custom', baseUrl: other, model: 'fake-model', confirmLocal: false });
+        if (assistant.state(w).configured) throw new Error('custom at localhost ran without a confirmation');
+        page = w.tabs.create('biclutch://settings');
+        await settle(300);
+        await waitLoad(page.wc);
+        const wc = page.wc;
+        await waitFor(wc, 'document.getElementById("asProvider").value === "custom" && !document.getElementById("asLocalRow").hidden && !document.getElementById("asLocalConfirm").hidden', 'the local server row for custom');
+        await wc.executeJavaScript('document.getElementById("asLocalConfirm").click(); true');
+        await waitFor(wc, 'document.getElementById("asLocalConfirm").hidden && document.getElementById("asLocalStatus").textContent === "You said you run this server."', 'the confirmation');
+        const st = assistant.state(w);
+        if (!st.configured) throw new Error('not configured after confirming: ' + st.error);
+      } finally {
+        if (page && !page.wc.isDestroyed()) w.tabs.close(page.id);
+        assistant.save({ provider: 'custom', baseUrl: other, confirmLocal: false });
+        assistant.save(previous);
+      }
     });
 
     await t('assistant: Settings shows the key state, the risky-actions switch and the activity button', async () => {

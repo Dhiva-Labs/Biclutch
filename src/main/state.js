@@ -55,6 +55,7 @@ const SETTINGS_DEFAULTS = {
     model: '', // '' means the preset's default model
     effort: 'high', // low | medium | high | xhigh | max (Claude only)
     fallbacks: true, // Claude refusal fallbacks
+    localConfirmed: [], // local servers the person said they run: '<provider> <base URL>'
   },
 };
 

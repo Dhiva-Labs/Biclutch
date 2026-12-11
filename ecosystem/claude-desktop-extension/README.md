@@ -93,8 +93,14 @@ Desktop on that page.
   prefixed `[biclutch-mcp]`, to the server's `mcp-server-*.log`.
 - If Biclutch is open in Browse with agents mode and the log still says
   `agent-server.json` is missing, names a process that is not running, or
-  names another port, restart Biclutch. The bridge sends the token only to a
-  Biclutch that this file shows is running.
+  names another port, restart Biclutch. The bridge sends the token only when
+  this file shows Biclutch running and the program on its port then proves it
+  knows the token.
+- "Biclutch must be updated or restarted before it can connect.": the Biclutch
+  that is running is older than this extension. Update Biclutch, or quit and
+  reopen it if you just updated.
+- "The program on Biclutch's port did not prove it is Biclutch": the token was
+  not sent. Quit and reopen Biclutch.
 
 ## For maintainers
 

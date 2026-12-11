@@ -137,7 +137,9 @@ function makeHost({ settings = {}, steps = [], deps = {}, mode } = {}) {
   return { host, stores, agents, script, userData };
 }
 
-const CUSTOM = { provider: 'custom', baseUrl: 'http://127.0.0.1:9/v1', model: 'fake-model' };
+// A server on this computer: the person has confirmed they run it, as in
+// Settings ("I run this server"), or the assistant wouldn't use it.
+const CUSTOM = { provider: 'custom', baseUrl: 'http://127.0.0.1:9/v1', model: 'fake-model', localConfirmed: ['custom http://127.0.0.1:9/v1'] };
 
 async function runToEnd(host, win) {
   await host.idle(win);
@@ -400,6 +402,10 @@ describe('state and send', () => {
     assert.strictEqual(host.state(win).configured, false);
     stores.settings.data.assistant = { provider: 'custom', baseUrl: 'http://127.0.0.1:1/v1', model: '' };
     assert.strictEqual(host.state(win).configured, false);
+    stores.settings.data.assistant = { ...CUSTOM, localConfirmed: [] };
+    st = host.state(win);
+    assert.strictEqual(st.configured, false, 'a server on this computer needs the person\'s confirmation');
+    assert.strictEqual(st.error, 'Confirm in Settings that you run the server at 127.0.0.1:9 yourself.');
     stores.settings.data.assistant = { ...CUSTOM };
     st = host.state(win);
     assert.strictEqual(st.configured, true);
@@ -648,7 +654,7 @@ describe('providers, models and test', () => {
     const win = fakeWindow();
     await host.send(win, 'hi');
     await host.idle(win);
-    host.save({ provider: 'custom', baseUrl: 'http://127.0.0.1:2/v1', model: 'm' });
+    host.save({ provider: 'custom', baseUrl: 'http://127.0.0.1:2/v1', model: 'm', confirmLocal: true });
     await host.send(win, 'hi');
     await host.idle(win);
     assert.deepStrictEqual(made.map((m) => m.kind), ['anthropic', 'openai']);
@@ -870,8 +876,9 @@ describe('local presets', () => {
     for (const id of ['openai', 'gemini', 'openrouter', 'anthropic']) host.setKey(id, `${KEY}-${id}`);
     const win = fakeWindow();
     for (const settings of [
-      { provider: 'ollama', baseUrl: '', model: 'llama3' },
-      { provider: 'lmstudio', baseUrl: '', model: 'llama3' },
+      // The person confirms they run the local servers (docs/assistant.md).
+      { provider: 'ollama', baseUrl: '', model: 'llama3', confirmLocal: true },
+      { provider: 'lmstudio', baseUrl: '', model: 'llama3', confirmLocal: true },
       { provider: 'custom', baseUrl: 'https://gateway.example.com/v1', model: 'llama3' },
     ]) {
       host.save(settings);

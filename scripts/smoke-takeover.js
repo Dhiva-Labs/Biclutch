@@ -42,12 +42,22 @@ function freePort() {
   });
 }
 
+/**
+ * The pid of a child that has already exited. It runs the system shell by
+ * its full path (PATH is an empty folder during the smoke run), never the
+ * app binary: in a packaged build ELECTRON_RUN_AS_NODE is off, so that would
+ * start a second Biclutch.
+ */
 function deadPid() {
-  const res = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], {
-    encoding: 'utf8', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-  });
-  const pid = Number(res.stdout);
-  if (!Number.isInteger(pid) || pid <= 0) throw new Error('no pid from the child: ' + JSON.stringify(res.stdout) + res.stderr);
+  const shell = process.platform === 'win32'
+    ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe')
+    : '/bin/sh';
+  const args = process.platform === 'win32' ? ['/d', '/c', 'exit 0'] : ['-c', 'exit 0'];
+  const res = spawnSync(shell, args, { stdio: 'ignore', windowsHide: true });
+  const pid = res.pid;
+  if (res.error || !Number.isInteger(pid) || pid <= 0) {
+    throw new Error('no pid from the child: ' + ((res.error && res.error.message) || String(pid)));
+  }
   return pid;
 }
 
@@ -94,6 +104,14 @@ module.exports = async function takeoverSmoke(ctx, { t, w, settle, waitLoad, sho
       res.end('<!doctype html><html><head><title>Other site</title></head><body><p>Another site</p><p><a href="/home">Home</a></p></body></html>');
       return;
     }
+    if (route === '/slow') {
+      // Answers late: Chromium gives a shown tab keyboard focus when this page commits.
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<!doctype html><title>Slow page</title><input id="q" autofocus>');
+      }, 1500);
+      return;
+    }
     if (route === '/upload') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(UPLOAD_PAGE);
@@ -102,6 +120,21 @@ module.exports = async function takeoverSmoke(ctx, { t, w, settle, waitLoad, sho
     if (route === '/blocked') {
       res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(BLOCKED_PAGE);
+      return;
+    }
+    if (route === '/chips-top') {
+      // Served on localhost: its frame on 127.0.0.1 is another site.
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      const frame = req.url.includes('clear') ? 'chips-clear' : 'chips';
+      res.end(`<!doctype html><title>Embeds</title><iframe src="http://127.0.0.1:${req.socket.localPort}/${frame}"></iframe>`);
+      return;
+    }
+    if (route === '/chips' || route === '/chips-clear') {
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Set-Cookie': `chipsid=${route === '/chips' ? 'under-localhost' : '; Max-Age=0'}; Secure; SameSite=None; Partitioned; Path=/`,
+      });
+      res.end('<!doctype html><p>embedded</p>');
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -315,10 +348,74 @@ module.exports = async function takeoverSmoke(ctx, { t, w, settle, waitLoad, sho
       await settle(300);
       found.win.tabs.activate(other.id);
       if (found.win.tabs.active.id !== other.id) throw new Error('the other tab did not become active');
+      await waitLoad(other.wc);
+      // The person types in their own tab; the agent has focused a link in its tab.
+      other.wc.focus();
+      await settle(150);
+      // Only while this window has the keyboard: a page of a window in the background can still say it is focused.
+      const personHadFocus = other.wc.isFocused() && found.win.win.isFocused();
+      await found.tab.wc.executeJavaScript("document.querySelector('a').focus(); document.activeElement.tagName");
       const res = await callOk('bring_to_front', { tabId: id });
       if (found.win.tabs.active.id !== id) throw new Error('not active: ' + text(res));
       if (!/is now the active tab/.test(text(res))) throw new Error('result: ' + text(res));
       if (agents.accessOf(found.tab) !== 'agent') throw new Error('access changed');
+      await settle(300);
+      // The agent's tab never gets the keyboard, and what it focused is blurred.
+      const { webContents } = require('electron');
+      if (found.tab.wc.isFocused() || webContents.getFocusedWebContents() === found.tab.wc) throw new Error('the agent\'s tab took keyboard focus');
+      if (personHadFocus && webContents.getFocusedWebContents() === found.tab.wc) throw new Error('focus moved to the agent\'s tab');
+      const active = await found.tab.wc.executeJavaScript('document.activeElement && document.activeElement.tagName');
+      if (active !== 'BODY') throw new Error('the agent\'s focused element kept focus: ' + active);
+      // Where the keyboard went instead: the toolbar's spot that acts on no key.
+      if (found.win === w && personHadFocus) {
+        const parked = await chrome('document.activeElement && document.activeElement.id');
+        if (parked !== 'focus-park') {
+          const now = require('electron').webContents.getFocusedWebContents();
+          throw new Error(`the toolbar's focus is on "${parked}" (focused page: ${now ? now.id : 'none'}, window focused: ${found.win.win.isFocused()})`);
+        }
+      }
+      // The person was typing in the address bar: their text never loads in
+      // the agent's tab. Only while this window has the keyboard: keys never
+      // reach a window without it.
+      if (found.win === w && w.win.isFocused()) {
+        found.win.tabs.activate(other.id);
+        w.focusOmni();
+        await settle(200);
+        await chrome("document.getElementById('omni').value = 'my private search'; document.getElementById('omni').dispatchEvent(new Event('input'))");
+        const omniHadFocus = await chrome("document.activeElement === document.getElementById('omni')");
+        const urlBefore = found.tab.wc.getURL();
+        await callOk('bring_to_front', { tabId: id });
+        await settle(300);
+        const still = await chrome("document.activeElement === document.getElementById('omni')");
+        if (omniHadFocus && still) throw new Error('the address bar kept the keyboard after the agent switched tabs');
+        // Enter now reaches nothing that navigates.
+        w.chromeView.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
+        w.chromeView.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
+        await settle(500);
+        if (found.tab.wc.getURL() !== urlBefore) throw new Error('the agent\'s tab loaded ' + found.tab.wc.getURL());
+      }
+      // From the assistant panel too: the panel keeps the keyboard.
+      found.win.tabs.activate(other.id);
+      found.win.togglePanel(true);
+      await settle(400);
+      const panelWc = found.win.panelView.webContents;
+      const panelHadFocus = panelWc.isFocused() && found.win.win.isFocused();
+      await callOk('bring_to_front', { tabId: id });
+      await settle(300);
+      if (found.tab.wc.isFocused()) throw new Error('the agent\'s tab took focus from the panel');
+      if (panelHadFocus && !panelWc.isFocused()) throw new Error('the panel lost focus');
+      // Its next page commits well after that (the agent's navigate to a page
+      // that answers late): the panel still keeps the keyboard.
+      if (panelHadFocus) {
+        await settle(1800);
+        const went = text(await callOk('navigate', { tabId: id, url: `${base}/slow` }));
+        await settle(400);
+        if (found.tab.wc.isFocused() || webContents.getFocusedWebContents() === found.tab.wc) {
+          throw new Error('the agent\'s tab took focus from the panel when its next page came: ' + went);
+        }
+        if (!panelWc.isFocused()) throw new Error('the panel lost focus when the agent\'s next page came');
+      }
+      found.win.togglePanel(false);
       const refused = await call('bring_to_front', { tabId: other.id });
       if (!refused.isError || found.win.tabs.active.id !== id) throw new Error('a tab the agent cannot use was brought forward: ' + text(refused));
       await call('release_tab', { tabId: id });
@@ -364,7 +461,7 @@ module.exports = async function takeoverSmoke(ctx, { t, w, settle, waitLoad, sho
         { name: 'tother', value: '1', domain: 'elsewhere-smoke.example', path: '/', expires: -1, session: true, secure: true, httpOnly: false, sameSite: 'Lax' },
       ];
       try {
-        const res = await copyCookiesBack(ses, engineJar, site);
+        const res = await copyCookiesBack(ses, engineJar, site, { cookieJar: () => agents._cookieJar() });
         if (res.copied !== 3 || res.failed !== 0) throw new Error('copied: ' + JSON.stringify(res));
         const all = await ses.cookies.get({});
         const mine = all.filter((c) => /takeover-smoke\.example$/.test(c.domain.replace(/^\./, '')));
@@ -385,6 +482,34 @@ module.exports = async function takeoverSmoke(ctx, { t, w, settle, waitLoad, sho
           ['https://www.takeover-smoke.example/', 'thost'], ['https://elsewhere-smoke.example/', 'tother']]) {
           await ses.cookies.remove(url, name).catch(() => { });
         }
+      }
+    });
+
+    await t('take over: a partitioned cookie is never copied: the cookie jar read through Biclutch\'s own page names its partition', async () => {
+      const { collectCookies } = require('../src/main/agent/background/session-transfer');
+      const top = w.tabs.create(`http://localhost:${port}/chips-top`, { background: true });
+      opened.push(top.id);
+      await waitLoad(top.wc);
+      await settle(800);
+      try {
+        // Electron's own cookie list has it, with nothing saying it is partitioned.
+        const plain = await ses.cookies.get({ url: `${base}/` });
+        if (!plain.some((c) => c.name === 'chipsid')) throw new Error('the partitioned cookie was not set: ' + plain.map((c) => c.name).join(', '));
+        const jar = await agents._cookieJar();
+        const chips = jar.find((c) => c.name === 'chipsid');
+        if (!chips || !chips.partitionKey) throw new Error('no partition key: ' + JSON.stringify(chips));
+        const copied = await collectCookies(ses, `${base}/`, { cookieJar: () => agents._cookieJar() });
+        const names = copied.map((c) => c.name);
+        if (names.includes('chipsid')) throw new Error('the partitioned cookie would be copied: ' + names.join(', '));
+        if (!names.includes('sid')) throw new Error('the site\'s own cookie is missing: ' + names.join(', '));
+        // Nothing is left attached to the toolbar.
+        if (w.chromeView.webContents.debugger.isAttached()) throw new Error('the debugger is still attached to the toolbar');
+      } finally {
+        // The partitioned cookie goes, inside its own partition, so later tests do not see it.
+        top.load(`http://localhost:${port}/chips-top?clear`);
+        await settle(300);
+        await waitLoad(top.wc).catch(() => { });
+        await settle(500);
       }
     });
 
@@ -467,13 +592,19 @@ module.exports = async function takeoverSmoke(ctx, { t, w, settle, waitLoad, sho
       await shot('takeover-visible.png', tab.wc);
     });
 
-    await t('take over: bring to front (promote) keeps the agent on the visible tab', async () => {
+    await t('take over: bring to front (promote) keeps the agent on the visible tab, shown without keyboard focus', async () => {
       const r = text(await callOk('open_tab', { url: `${base}/home`, background: true }));
       const id = Number((r.match(/^Opened tabId (\d+) \(background\)/) || [])[1]);
       if (!id) throw new Error('open_tab: ' + r);
+      const mine = w.tabs.active;
+      if (mine) mine.wc.focus();
       const moved = await agents.promote(id);
       opened.push(moved.tabId);
       const found = agents.findTab(moved.tabId);
+      if (found && found.win.tabs.active.id !== moved.tabId) throw new Error('the new tab is not shown');
+      if (found && found.tab.wc.isFocused()) throw new Error('the new tab took keyboard focus');
+      await settle(300);
+      if (found && found.tab.wc.isFocused()) throw new Error('the new tab took keyboard focus after its first page');
       // promote resolves once the page has committed, so the agent can use it at once.
       if (!found || agents.accessOf(found.tab) !== 'agent') {
         throw new Error('not the agent\'s: ' + JSON.stringify(moved) + ' at ' + (found && found.tab.currentUrl()));
@@ -501,3 +632,6 @@ module.exports = async function takeoverSmoke(ctx, { t, w, settle, waitLoad, sho
     site.close();
   }
 };
+
+// For test/r3-bridge.test.js.
+module.exports.deadPid = deadPid;

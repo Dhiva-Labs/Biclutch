@@ -14,6 +14,7 @@
 //      them. youtube.js adds a fallback that ends any ad that still slips in.
 
 const fs = require('fs');
+const crypto = require('crypto');
 const { FiltersEngine, Request } = require('@ghostery/adblocker');
 const { parse } = require('tldts-experimental');
 const youtube = require('./youtube');
@@ -40,7 +41,22 @@ const COSMETIC_CACHE_MAX = 64;
 // resource loaded neither break nor detect the blocker. Chromium refuses to
 // redirect web requests to data: URLs (ERR_UNSAFE_REDIRECT), so the stand-ins
 // are served from this privileged scheme instead (registered in pages.js).
+//
+// A page can read the stand-in address it was sent to, so each redirect gets
+// a new random id (biclutch-res://stub/<32 hex>), served only in the session
+// that made it. A page can't guess another id, so it can't load stand-ins
+// made for other pages, and a window of another session (a private one) can
+// load none of them. No id is shared between sites, so none can serve to
+// follow a person across sites.
+// Anything else on the scheme gets a network error, as an unknown scheme
+// does. A session keeps its last STUBS_KEPT ids, so a page can still load its
+// stand-in again (a media file asks for it in parts).
 const STUB_SCHEME = 'biclutch-res';
+const STUB_PATH = /^\/([0-9a-f]{32})$/;
+const STUBS_KEPT = 2000;
+// Where stubUrl keeps ids made without a session (only direct calls); no
+// session serves them.
+const NO_SESSION = Object.freeze({});
 
 /** Parse a `data:` URL into a body and content type. */
 function decodeDataUrl(dataUrl) {
@@ -63,27 +79,51 @@ class AdBlocker {
     this.totalBlocked = 0;
     // hostname -> { styles, scripts } for the document-start payload.
     this._cosmeticCache = new Map();
-    // dataUrl -> stub id, and stub id -> { body, contentType }.
-    this._stubIds = new Map();
-    this._stubs = [];
+    // dataUrl -> { body, contentType }, decoded once.
+    this._decoded = new Map();
+    // session -> Map(id -> { body, contentType }): the ids each session made.
+    this._stubsBySession = new WeakMap();
   }
 
-  /** The biclutch-res:// URL serving a redirect resource. */
-  stubUrl(dataUrl) {
-    let id = this._stubIds.get(dataUrl);
-    if (id === undefined) {
-      const stub = decodeDataUrl(dataUrl);
-      if (!stub) return null;
-      id = this._stubs.push(stub) - 1;
-      this._stubIds.set(dataUrl, id);
+  /** The ids `ses` made (stubUrl), created on first use. */
+  _stubsOf(ses) {
+    const key = ses || NO_SESSION;
+    let stubs = this._stubsBySession.get(key);
+    if (!stubs) {
+      stubs = new Map();
+      this._stubsBySession.set(key, stubs);
     }
+    return stubs;
+  }
+
+  /**
+   * A new biclutch-res:// URL serving the redirect resource `dataUrl` in
+   * session `ses` only, under an id of its own. null for a bad data: URL.
+   */
+  stubUrl(dataUrl, ses) {
+    let stub = this._decoded.get(dataUrl);
+    if (!stub) {
+      stub = decodeDataUrl(dataUrl);
+      if (!stub) return null;
+      this._decoded.set(dataUrl, stub);
+    }
+    const stubs = this._stubsOf(ses);
+    const id = crypto.randomBytes(16).toString('hex');
+    stubs.set(id, stub);
+    if (stubs.size > STUBS_KEPT) stubs.delete(stubs.keys().next().value);
     return `${STUB_SCHEME}://stub/${id}`;
   }
 
-  _serveStub(request) {
+  /** Answers a biclutch-res:// request in session `ses`: its stand-in, or a network error. */
+  _serveStub(request, ses) {
     let stub = null;
-    try { stub = this._stubs[Number(new URL(request.url).pathname.slice(1))]; } catch { /* bad url */ }
-    if (!stub) return new Response('', { status: 404 });
+    try {
+      const u = new URL(request.url);
+      const m = STUB_PATH.exec(u.pathname);
+      const stubs = this._stubsBySession.get(ses);
+      if (u.hostname === 'stub' && !u.search && m && stubs) stub = stubs.get(m[1]) || null;
+    } catch { /* not a URL */ }
+    if (!stub) return Promise.reject(new Error('not available'));
     const origin = request.headers.get('origin');
     return new Response(stub.body, {
       headers: {
@@ -135,7 +175,7 @@ class AdBlocker {
 
   attach(ses) {
     if (!ses.protocol.isProtocolHandled(STUB_SCHEME)) {
-      ses.protocol.handle(STUB_SCHEME, (request) => this._serveStub(request));
+      ses.protocol.handle(STUB_SCHEME, (request) => this._serveStub(request, ses));
     }
     ses.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }, (details, callback) => {
       try {
@@ -159,7 +199,7 @@ class AdBlocker {
         if (match) {
           this.totalBlocked++;
           if (this.onBlocked && details.webContentsId) this.onBlocked(details.webContentsId);
-          const stub = redirect && redirect.dataUrl && this.stubUrl(redirect.dataUrl);
+          const stub = redirect && redirect.dataUrl && this.stubUrl(redirect.dataUrl, ses);
           if (stub) return callback({ redirectURL: stub });
           return callback({ cancel: true });
         }

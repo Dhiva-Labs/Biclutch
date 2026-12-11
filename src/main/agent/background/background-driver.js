@@ -27,6 +27,7 @@ const vm = require('vm');
 const zlib = require('zlib');
 
 const policy = require('../policy');
+const pageDriver = require('../page-driver');
 const { CdpConnection } = require('./cdp');
 const { collectSession, applySession, siteOf } = require('./session-transfer');
 
@@ -95,6 +96,30 @@ function pressStateOp() {
 
 function locationOp() {
   return { url: location.href, title: document.title || '' };
+}
+
+// Where the keyboard focus is, for pressKey, in the form page-driver's
+// keyFocusRefusal reads: the focused element (lib.activeInfo: redacted for a
+// password or payment field), or { frame: true } for a frame element, or
+// { none: true }; and `selection`, true when the page's selection takes in
+// such a field (or might: a walk that could not finish). Obscura sends keys
+// to the main frame's focused element.
+function keyFocusOp(lib) {
+  lib.markPasswords();
+  let selection = false;
+  try {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount && (!sel.isCollapsed || sel.type === 'Range')) {
+      const ranges = [];
+      for (let i = 0; i < sel.rangeCount; i++) ranges.push(sel.getRangeAt(i));
+      // Where the ranges cannot say what they hold, the whole page counts.
+      const placed = !sel.isCollapsed && ranges.every((r) => !r.collapsed);
+      selection = lib.secretWithin(document.documentElement, placed ? ranges : null);
+    }
+  } catch (err) { /* no selection API here */ }
+  const el = lib.deepActive();
+  if (!el || el === document.body || el === document.documentElement) return { none: true, selection };
+  return lib.activeInfo(el, selection);
 }
 
 // What a page that turns away automated browsers looks like: a challenge or
@@ -244,6 +269,12 @@ function keyName(key) {
 function describeTarget(at) {
   return `${at.role || at.tag || 'element'}${at.name ? ` "${at.name}"` : ''}`;
 }
+
+// What the in-page coveredBy names when a frame element is on top: "iframe#ad", "embed".
+const FRAME_COVER_RE = /^(iframe|frame|object|embed)\b/;
+// A frame turned up on the page while the element was being pressed.
+const FRAME_DURING_PRESS = 'An embedded frame appeared on the page during the click, so the click was stopped. '
+  + 'Take a new snapshot, or call bring_to_front to use the page in a visible tab.';
 
 // ---------------------------------------------------------------------------
 // Image handling: Obscura's PNG is decoded, the sensitive regions are painted
@@ -750,6 +781,29 @@ try {
   }
 
   /**
+   * What the page's own code says its address is (each op returns
+   * location.href, run in the page's main world, which the page controls).
+   * Whatever events said, the document the op ran in must be one agents may
+   * use, so an address agents may not use blocks the tab. Otherwise it is
+   * taken only within the tab's current origin (history.pushState, a hash),
+   * which is all a real same-document change can do: it never sets another
+   * site's address, and never clears a block. Engine events set the rest.
+   */
+  function pageSaysHref(tab, href) {
+    const check = policy.checkAgentUrl(href, blockedHosts());
+    if (!check.ok && href !== 'about:blank') {
+      tab.blockedReason = `This background tab went to a page agents cannot use, so you cannot use it. ${check.reason}`;
+      tab.emit('navigated', tab.url);
+      return;
+    }
+    let same = false;
+    try { same = new URL(href).origin === new URL(tab.url).origin && new URL(href).origin !== 'null'; } catch { same = false; }
+    if (!same || tab.blockedReason) return;
+    tab.url = href;
+    tab.emit('navigated', href);
+  }
+
+  /**
    * The tab a page event is about. Each tab has a single session, but Obscura
    * sends a page's frame events to whichever of its sessions it finds first,
    * so the main frame's id (Obscura's frame id is the target id) is matched
@@ -771,6 +825,14 @@ try {
       // From another session, only a change of address counts (no double counting).
       if (!hit.own && frame.url === hit.tab.url) return;
       onNavigated(hit.tab, frame.url);
+    });
+    // A same-document change (history.pushState, a hash): same origin by
+    // the engine's rules, so the address is followed and checked.
+    c.on('Page.navigatedWithinDocument', (params, sessionId) => {
+      if (!params || typeof params.url !== 'string' || !params.frameId) return;
+      const hit = tabForFrame(sessionId, params.frameId);
+      if (!hit || params.url === hit.tab.url) return;
+      onNavigated(hit.tab, params.url);
     });
     c.on('Page.lifecycleEvent', (params, sessionId) => {
       const hit = params && params.frameId ? tabForFrame(sessionId, params.frameId) : null;
@@ -879,9 +941,8 @@ try {
       throw new Error(`The page could not run the action (${String(detail).split('\n')[0]}).`);
     }
     const wrapped = res && res.result && res.result.value;
-    // Whatever events said, the document the op ran in must be one agents may use.
     if (wrapped && typeof wrapped === 'object' && typeof wrapped.href === 'string' && wrapped.href !== tab.url) {
-      onNavigated(tab, wrapped.href);
+      pageSaysHref(tab, wrapped.href);
     }
     checkTab(tab);
     const value = wrapped && typeof wrapped === 'object' ? wrapped.result : null;
@@ -890,11 +951,38 @@ try {
     return value.value;
   }
 
-  async function mouseClick(tab, x, y, signal) {
+  /** How many child frames the engine says the page has (Page.getFrameTree); Infinity when it cannot say. */
+  function frameCount(reply) {
+    const kids = reply && reply.frameTree && reply.frameTree.childFrames;
+    return Array.isArray(kids) ? kids.length : Infinity;
+  }
+
+  /**
+   * A real mouse click at (x, y), only where no frame can take it. The
+   * engine's hit test sends a press into whatever child frame is at the
+   * point, and what the page says is on top (coveredBy) comes from its own
+   * code, which it can change. So the engine is asked whether the page has
+   * any child frame: after the mouse moves there (a page can add one on
+   * mousemove), and again sent together with the press, which Obscura
+   * normally handles with no page code run in between (its message loop
+   * takes queued messages before timers). Resolves true when it clicked,
+   * false when the page has a frame (nothing pressed). A frame that turned
+   * up with the press throws FRAME_DURING_PRESS, and the button is never
+   * released, so no click lands in it.
+   */
+  async function pressAt(tab, x, y, signal) {
     const opts = { signal, timeoutMs: NAV_TIMEOUT_MS };
     await send(tab, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' }, opts);
-    await send(tab, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 }, opts);
+    const before = await send(tab, 'Page.getFrameTree', {}, { signal }).then(frameCount, () => Infinity);
+    throwIfAborted(signal);
+    if (before > 0) return false;
+    const [, after] = await Promise.all([
+      send(tab, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 }, opts),
+      send(tab, 'Page.getFrameTree', {}, { signal }).then(frameCount, () => Infinity),
+    ]);
+    if (after > 0) throw new Error(FRAME_DURING_PRESS);
     await send(tab, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 }, opts);
+    return true;
   }
 
   async function sendKey(tab, spec, signal) {
@@ -927,7 +1015,8 @@ try {
     if (Number.isSafeInteger(next) && next > (tab.refFloor || 1)) tab.refFloor = next;
     return {
       title: value.title || tab.title || '',
-      url: value.url || tab.url || '',
+      // The engine's address, never the page's own word for it.
+      url: tab.url || value.url || '',
       elements: Array.isArray(value.elements) ? value.elements : [],
       text: value.text || '',
       truncated: !!value.truncated,
@@ -936,6 +1025,11 @@ try {
 
   async function elementCenter(tab, ref, { signal } = {}) {
     const info = await run(tab, inPage.centerOp, { ref: String(ref) }, { signal });
+    // A frame on top would take the press, and what it shows cannot be checked here.
+    if (info && typeof info.coveredBy === 'string' && FRAME_COVER_RE.test(info.coveredBy)) {
+      throw new Error(`Element ${ref} (${describeTarget(info)}) has an embedded frame on top of it (${info.coveredBy}), so it `
+        + 'was not used: background tabs cannot check what a frame shows. Call bring_to_front to use it in a visible tab.');
+    }
     return {
       ...info,
       x: Math.round(info.x),
@@ -959,12 +1053,19 @@ try {
     const at = await elementCenter(tab, ref, { signal });
     throwIfAborted(signal);
     const armed = await run(tab, inPage.armPressOp, { ref: String(ref) }, { signal }).catch(() => null);
-    await mouseClick(tab, at.x, at.y, signal);
     let via = 'mouse';
-    if (armed) {
+    if (!(await pressAt(tab, at.x, at.y, signal))) {
+      // The page has a frame, which a press could reach: click the element itself in the page.
+      await run(tab, pressStateOp, {}, { signal }).catch(() => null);
+      throwIfAborted(signal);
+      await run(tab, inPage.domClickOp, { ref: String(ref) }, { signal });
+      via = 'dom';
+    } else if (armed) {
       const press = await run(tab, pressStateOp, {}, { signal }).catch(() => ({ armed: false, down: true }));
-      if (press.armed && !press.down) {
-        // The engine's hit test missed the element: click it in the page instead.
+      // The engine's hit test missed the element: click it in the page instead.
+      // Not when something on the page was on top: the press went to it, and
+      // a second click would be a second action.
+      if (press.armed && !press.down && !at.coveredBy) {
         throwIfAborted(signal);
         await run(tab, inPage.domClickOp, { ref: String(ref) }, { signal });
         via = 'dom';
@@ -1009,8 +1110,9 @@ try {
       throw new Error(`Element ${ref} (${describeTarget(at)}) is not a text field. ${NOT_TEXT_HINT}`);
     }
     throwIfAborted(signal);
-    await mouseClick(tab, at.x, at.y, signal);
-    await sleep(FOCUS_DELAY_MS, signal);
+    // The click that puts the cursor in the field, unless the page has a
+    // frame a press could reach: focusOp then focuses the field itself.
+    if (await pressAt(tab, at.x, at.y, signal)) await sleep(FOCUS_DELAY_MS, signal);
     const focus = await run(tab, inPage.focusOp, { ref: String(ref), clear: !!clear }, { signal });
     // Checked again on what actually has focus.
     if (focus.redacted || policy.isSensitiveField(focus)) throw new Error(policy.SENSITIVE_FIELD_MESSAGE);
@@ -1041,9 +1143,41 @@ try {
     return { ...at, typed: value.length, submitted: !!submit };
   }
 
+  /**
+   * Why key `name` must not be pressed where the focus is now, or ''. Tab,
+   * Escape and Enter move the focus away or submit, so they need no lookup
+   * (keyOkInSecret). Any other key could change or select what a password or
+   * payment field holds: it is pressed only when the focus, and the
+   * selection, are known to be outside one (keyFocusRefusal). A lookup that
+   * fails refuses the key.
+   */
+  async function keyRefusal(tab, name, signal) {
+    const k = pageDriver.parseKey(name);
+    if (k && pageDriver.keyOkInSecret(k)) return '';
+    let found;
+    try {
+      found = await run(tab, keyFocusOp, {}, { signal });
+    } catch (err) {
+      throwIfAborted(signal);
+      checkTab(tab);
+      return `Biclutch could not check where the keyboard focus is (${err.message}), so ${name} was not pressed.`;
+    }
+    if (!k || !found || typeof found !== 'object') {
+      return `Biclutch could not check where the keyboard focus is, so ${name} was not pressed.`;
+    }
+    const focus = found.frame
+      ? { info: null, frame: { key: '', url: '', name: found.name || '', inspectable: false, usable: true }, selection: !!found.selection }
+      : { info: found.info || null, frame: null, selection: !!found.selection };
+    return pageDriver.keyFocusRefusal(focus, k);
+  }
+
   async function pressKey(tab, key, { signal, settleMs = 500 } = {}) {
     const name = keyName(key);
     if (!name) throw new Error(`Unknown key ${JSON.stringify(String(key))}. Allowed keys: ${KEY_NAMES.join(', ')}.`);
+    checkTab(tab);
+    throwIfAborted(signal);
+    const why = await keyRefusal(tab, name, signal);
+    if (why) throw new Error(why);
     checkTab(tab);
     throwIfAborted(signal);
     await sendKey(tab, CDP_KEYS[name], signal);
@@ -1073,7 +1207,8 @@ try {
     const value = await run(tab, inPage.readOp, { maxChars: Math.floor(clampNumber(maxChars, 0, 1000000, 20000)) }, { signal });
     return {
       title: value.title || tab.title || '',
-      url: value.url || tab.url || '',
+      // The engine's address, never the page's own word for it.
+      url: tab.url || value.url || '',
       text: value.text || '',
       truncated: !!value.truncated,
     };
@@ -1193,9 +1328,14 @@ try {
     await settle(tab, 300, { signal });
     if (tab.closed) throw new Error(tab.closedReason);
     if (tab.blockedReason) throw new Error(tab.blockedReason);
+    // The engine's word for where the tab is, should an event have gone missing.
+    const engineUrl = await currentUrl(tab, { signal }).catch(() => '');
+    throwIfAborted(signal);
+    if (engineUrl && engineUrl !== tab.url && !tab.closed) onNavigated(tab, engineUrl);
     const where = await run(tab, locationOp, {}, { signal }).catch(() => null);
     if (where) {
-      if (where.url && where.url !== tab.url) onNavigated(tab, where.url);
+      // The page's own word: it can only block the tab, or move it within its origin.
+      if (where.url && where.url !== tab.url) pageSaysHref(tab, where.url);
       if (where.title) tab.title = where.title;
     }
     // run() fails, and so leaves `where` empty, on a tab that reached a blocked page.
@@ -1315,10 +1455,13 @@ try {
 
   /**
    * Opens `url` in a new background tab with the person's session for that
-   * site copied in. `sessionFrom` is { session, url, webContents }: the
-   * Electron session to copy from, the URL whose site's session is copied
-   * (default: `url`; it must be the same site), and optionally the person's
-   * tab, whose localStorage is copied when it shows the same origin as `url`.
+   * site copied in. `sessionFrom` is { session, url, webContents, cookieJar }:
+   * the Electron session to copy from, the URL whose site's session is copied
+   * (default: `url`; it must be the same site), optionally the person's
+   * tab, whose localStorage is copied when it shows the same origin as `url`,
+   * and the reader of that session's cookies with their partitions
+   * (session-transfer's collectCookies; without it nothing is copied and
+   * the tab does not open).
    * `collected` (a collectSession result) may be given instead of `sessionFrom`.
    */
   async function openTab({ url, sessionFrom, collected: given, signal } = {}) {
@@ -1339,7 +1482,7 @@ try {
         }
         // Collected for the target's own URL: its site's cookies, and its origin's storage.
         collected = await collectSession({
-          session: sessionFrom.session, url: check.url, webContents: sessionFrom.webContents, signal,
+          session: sessionFrom.session, url: check.url, webContents: sessionFrom.webContents, signal, cookieJar: sessionFrom.cookieJar,
         });
       }
       throwIfAborted(signal);
@@ -1375,6 +1518,20 @@ try {
       opening--;
       if (!tab || tab.closed) maybeStop().catch(() => { });
     }
+  }
+
+  /**
+   * The tab's address as the engine itself reports it (Target.getTargetInfo),
+   * for take-over: never what the page's own code says.
+   */
+  async function currentUrl(tab, { signal } = {}) {
+    if (!(tab instanceof BackgroundTab)) throw new Error('Not a background tab.');
+    if (tab.closed) throw new Error(tab.closedReason || 'The tab was closed.');
+    if (tab.conn.closed) throw new Error(ENGINE_GONE);
+    const res = await tab.conn.send('Target.getTargetInfo', { targetId: tab.targetId }, undefined, { signal, timeoutMs: 5000 });
+    const url = res && res.targetInfo && res.targetInfo.url;
+    if (typeof url !== 'string' || !url) throw new Error('The engine did not say where the tab is.');
+    return url;
   }
 
   /**
@@ -1421,6 +1578,7 @@ try {
     closeTab,
     navigate,
     getCookies,
+    currentUrl,
     shutdown,
     tabs: () => [...tabs.values()],
     snapshot,

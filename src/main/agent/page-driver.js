@@ -23,6 +23,19 @@ const FOCUS_DELAY_MS = 100;
 const KEY_DELAY_MS = 50;
 // How long a click waits before checking that its mouse press reached the page.
 const PRESS_CHECK_MS = 150;
+// After the pointer reaches an element, before it is measured again and
+// pressed: time for hover menus and anything else the move sets off.
+const HOVER_SETTLE_MS = 60;
+// How long a click waits for its mouse move to reach the page (a script sent
+// after the move can run first, and a busy computer delays the move), how
+// often it looks, and how near (client px) the move the page got must be.
+const MOVE_SEEN_MS = 3000;
+const MOVE_POLL_MS = 20;
+const MOVE_SEEN_TOLERANCE = 8;
+// How far (DIP) an element may move between two measurements and count as staying put,
+// and how many times the pointer follows an element that moved before giving up.
+const MOVE_TOLERANCE = 2;
+const MOVE_ATTEMPTS = 3;
 // Bounds one snapshot's DOM walk so a giant page cannot stall the call.
 const SCAN_LIMIT = 50000;
 // A screenshot must find every sensitive field, so its walk may go further.
@@ -128,11 +141,102 @@ function pageLib(cfg, isSensitiveField) {
     try { return view.getComputedStyle(el); } catch { return null; }
   }
 
+  // Selectors of style rules that mask text (-webkit-text-security), per
+  // document or shadow root, read once per call (sheetMasked).
+  const maskSelectors = new Map();
+
+  function maskRulesOf(root) {
+    if (maskSelectors.has(root)) return maskSelectors.get(root);
+    const out = [];
+    const valueIn = (rule) => {
+      const style = rule.style;
+      let v = '';
+      try {
+        v = (typeof style.getPropertyValue === 'function'
+          && (style.getPropertyValue('-webkit-text-security') || style.getPropertyValue('text-security'))) || style.webkitTextSecurity || '';
+      } catch { v = ''; }
+      if (!v) {
+        const m = /(?:^|[;{\s])(?:-webkit-)?text-security\s*:\s*([a-z-]+)/i.exec(String(rule.cssText || ''));
+        v = m ? m[1] : '';
+      }
+      return String(v).trim().toLowerCase();
+    };
+    const visit = (rules, depth) => {
+      let list = [];
+      try { list = Array.from(rules || []); } catch { list = []; }
+      for (const rule of list) {
+        try {
+          // @media, @supports and @layer blocks hold rules of their own.
+          if (!rule.selectorText && rule.cssRules && depth < 6) visit(rule.cssRules, depth + 1);
+          if (!rule.selectorText || !rule.style) continue;
+          const v = valueIn(rule);
+          if (v && v !== 'none') out.push(String(rule.selectorText));
+        } catch { /* a rule this engine cannot read */ }
+      }
+    };
+    let sheets = [];
+    try { sheets = [...Array.from(root.styleSheets || []), ...Array.from(root.adoptedStyleSheets || [])]; } catch { sheets = []; }
+    for (const sheet of sheets) {
+      let rules = null;
+      try { rules = sheet.cssRules; } catch { rules = null; /* another site's stylesheet */ }
+      if (rules) visit(rules, 0);
+    }
+    maskSelectors.set(root, out);
+    return out;
+  }
+
+  /**
+   * 'disc' when a style rule masks `el`'s text, else ''. For engines whose
+   * getComputedStyle leaves -webkit-text-security out (Obscura answers ''
+   * when the mask comes from a stylesheet); Chromium answers 'none' or the
+   * mask itself, and never gets here.
+   */
+  function sheetMasked(el) {
+    const roots = [];
+    const root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+    if (root && root !== document) roots.push(root);
+    roots.push(document);
+    for (const r of roots) {
+      for (const selector of maskRulesOf(r)) {
+        try { if (el.matches(selector)) return 'disc'; } catch { /* a selector this engine cannot match */ }
+      }
+    }
+    return '';
+  }
+
+  /**
+   * True when `el` is rich text the person can edit: isContentEditable, or,
+   * where an engine has no such property (Obscura), the contenteditable
+   * attribute of `el` or the nearest element above it that has one.
+   */
+  function editableText(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (typeof el.isContentEditable === 'boolean') return el.isContentEditable;
+    for (let n = el, i = 0; n && n.nodeType === 1 && i < 100; n = n.parentElement, i++) {
+      const v = typeof n.getAttribute === 'function' ? n.getAttribute('contenteditable') : null;
+      if (v == null) continue;
+      const s = String(v).trim().toLowerCase();
+      if (s === 'false') return false;
+      if (s === '' || s === 'true' || s === 'plaintext-only') return true;
+    }
+    return false;
+  }
+
+  /** The maxlength of an input: the property, or the attribute where an engine has no property (Obscura). */
+  function maxLengthOf(el) {
+    if (typeof el.maxLength === 'number') return el.maxLength;
+    const n = parseInt(typeof el.getAttribute === 'function' ? el.getAttribute('maxlength') : '', 10);
+    return Number.isFinite(n) ? n : -1;
+  }
+
   /** What policy.isSensitiveField looks at, for `el`. */
   function fieldOf(el, withGroup = true) {
     const tag = el.localName || '';
     const input = tag === 'input';
     const style = styleOf(el);
+    const computed = style ? (style.webkitTextSecurity
+      || (typeof style.getPropertyValue === 'function' && style.getPropertyValue('-webkit-text-security'))) || '' : '';
+    const maxLength = input ? maxLengthOf(el) : undefined;
     const field = {
       tag,
       type: input ? el.type : (el.getAttribute('type') || ''),
@@ -141,12 +245,14 @@ function pageLib(cfg, isSensitiveField) {
       id: el.getAttribute('id') || '',
       label: clean([el.getAttribute('aria-label'), labelledBy(el), labelText(el)].join(' ')),
       placeholder: el.getAttribute('placeholder') || '',
-      textSecurity: (style && (style.webkitTextSecurity
-        || (typeof style.getPropertyValue === 'function' && style.getPropertyValue('-webkit-text-security')))) || '',
-      maxLength: input ? el.maxLength : undefined,
+      textSecurity: computed || sheetMasked(el),
+      maxLength,
+      // Rich-text boxes and ARIA text fields hold typed text too.
+      role: explicitRole(el),
+      editable: !input && tag !== 'textarea' && editableText(el),
     };
     // Segmented code entry: one box per character, next to each other.
-    if (withGroup && input && Number(el.maxLength) === 1) {
+    if (withGroup && input && maxLength === 1) {
       let box = el.parentElement;
       for (let i = 0; box && i < 3 && !field.group; i++, box = box.parentElement) {
         if (typeof box.querySelectorAll !== 'function') break;
@@ -170,12 +276,17 @@ function pageLib(cfg, isSensitiveField) {
     for (const el of document.querySelectorAll('input[type=password]')) state.secret.add(el);
   }
 
-  /** Form fields, and editing hosts, that can hold what the person typed. */
+  // ARIA roles of elements that stand for a text field (a code box drawn with
+  // a <div>): what they show is a field's value.
+  const FIELD_ROLES = new Set(['textbox', 'searchbox', 'spinbutton', 'combobox']);
+
+  /** Form fields, editing hosts, and ARIA text fields, that can hold what the person typed. */
   function isField(el) {
     const tag = el.localName;
     if (tag === 'input') return el.type !== 'hidden';
     if (tag === 'textarea' || tag === 'select') return true;
-    return !!el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable);
+    if (editableText(el)) return !editableText(el.parentElement);
+    return FIELD_ROLES.has(explicitRole(el));
   }
 
   function explicitRole(el) {
@@ -200,7 +311,7 @@ function pageLib(cfg, isSensitiveField) {
       if (TEXT_INPUTS.has(t)) return 'textbox';
       return t || 'textbox';
     }
-    if (el.isContentEditable) return 'textbox';
+    if (editableText(el)) return 'textbox';
     return explicit || tag;
   }
 
@@ -212,7 +323,7 @@ function pageLib(cfg, isSensitiveField) {
       default: break;
     }
     // Only the editing host, not every node inside a rich-text editor.
-    if (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable)) return true;
+    if (editableText(el) && !editableText(el.parentElement)) return true;
     return roles.has(explicitRole(el));
   }
 
@@ -240,9 +351,10 @@ function pageLib(cfg, isSensitiveField) {
 
   /**
    * Visits every element of `doc` (default: this document) in document order,
-   * open shadow roots included. False when it stopped at the scan limit.
+   * open shadow roots included; with `start`, only those below that element
+   * (and in its open shadow root). False when it stopped at the scan limit.
    */
-  function walk(visit, doc = document, limit = cfg.scanLimit) {
+  function walk(visit, doc = document, limit = cfg.scanLimit, start = null) {
     let count = 0;
     const maker = typeof doc.createTreeWalker === 'function' ? doc : document;
     const go = (root) => {
@@ -254,7 +366,65 @@ function pageLib(cfg, isSensitiveField) {
       }
       return true;
     };
+    if (start) {
+      if (start.nodeType === 1) {
+        count++;
+        visit(start);
+      }
+      return go(start) && (!start.shadowRoot || go(start.shadowRoot));
+    }
     return doc.documentElement ? go(doc.documentElement) : true;
+  }
+
+  /** The element in its document's own tree that `node` is, or is inside (through shadow roots). */
+  function inDocumentTree(node) {
+    let n = node;
+    for (let i = 0; n && i < 50; i++) {
+      const root = typeof n.getRootNode === 'function' ? n.getRootNode() : null;
+      if (!root || root.nodeType !== 11 || !root.host) return n;
+      n = root.host;
+    }
+    return n;
+  }
+
+  /**
+   * True when a password or payment field (open shadow roots included) is
+   * inside `scope` and, given `ranges` (a selection's), in one of them:
+   * a copy or a drag of that selection would carry its value out, as
+   * Chromium copies what text fields hold along with the page. True too when
+   * the walk stopped at the scan limit, as what is past it cannot be told.
+   */
+  function secretWithin(scope, ranges) {
+    let found = false;
+    const doc = (scope && scope.ownerDocument) || document;
+    const visit = (el) => {
+      if (found || !isField(el) || !sensitive(el)) return;
+      if (!ranges) {
+        found = true;
+        return;
+      }
+      // The field itself, and each shadow host it is inside: a range lies in
+      // one tree, the document's or a shadow root's.
+      const targets = [el];
+      for (let n = el, i = 0; i < 50; i++) {
+        const root = typeof n.getRootNode === 'function' ? n.getRootNode() : null;
+        if (!root || root.nodeType !== 11 || !root.host) break;
+        n = root.host;
+        targets.push(n);
+      }
+      for (const range of ranges) {
+        for (const target of targets) {
+          let hit = true;
+          try { hit = !!range.intersectsNode(target); } catch { hit = true; }
+          if (hit) {
+            found = true;
+            return;
+          }
+        }
+      }
+    };
+    const complete = walk(visit, doc, cfg.scanLimit, scope);
+    return found || !complete;
   }
 
   function labelledBy(el) {
@@ -296,7 +466,7 @@ function pageLib(cfg, isSensitiveField) {
       name = clean(el.value) || (type === 'submit' ? 'Submit' : type === 'reset' ? 'Reset' : '');
     }
     if (!name && type === 'image') name = clean(el.getAttribute('alt'));
-    if (!name && !field && !el.isContentEditable) name = textOf(el);
+    if (!name && !field && !editableText(el)) name = textOf(el);
     if (!name) name = clean(el.getAttribute('placeholder') || el.getAttribute('aria-placeholder'));
     if (!name) name = clean(el.getAttribute('title'));
     if (!name) name = clean(el.getAttribute('alt'));
@@ -316,7 +486,7 @@ function pageLib(cfg, isSensitiveField) {
     if (tag === 'select') return Array.from(el.selectedOptions || []).map((o) => o.label || o.text).join(', ');
     if (tag === 'textarea') return el.value;
     if (tag === 'input') return NO_VALUE_INPUTS.has(el.type) ? '' : el.value;
-    if (el.isContentEditable) return el.innerText;
+    if (editableText(el)) return el.innerText;
     if (role === 'slider' || role === 'spinbutton') {
       return el.getAttribute('aria-valuetext') || el.getAttribute('aria-valuenow') || '';
     }
@@ -393,7 +563,7 @@ function pageLib(cfg, isSensitiveField) {
     if (!el) return false;
     if (el.localName === 'textarea') return true;
     if (el.localName === 'input') return TEXT_INPUTS.has(el.type);
-    return !!el.isContentEditable;
+    return editableText(el);
   }
 
   /** What a click at (x, y) would hit instead of `el`, or ''. */
@@ -405,6 +575,29 @@ function pageLib(cfg, isSensitiveField) {
     if (el.labels && Array.from(el.labels).some((l) => owns(l, hit))) return '';
     const name = nameOf(hit);
     return cut(hit.localName + (hit.id ? '#' + hit.id : '') + (name ? ' "' + name + '"' : ''), 120);
+  }
+
+  // Elements page code may attach a shadow root to (custom elements too).
+  const HOSTS = new Set(['article', 'aside', 'blockquote', 'body', 'div', 'footer', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+    'header', 'main', 'nav', 'p', 'section', 'span']);
+
+  /**
+   * True when what a click at (x, y) on `el` hits is `el` or something in
+   * it that may hold a closed shadow root (which no world sees into): the
+   * protocol then looks at the point (elementCenter).
+   */
+  function mayHostAt(el, x, y) {
+    const root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+    const scope = root && typeof root.elementFromPoint === 'function' ? root : document;
+    let hit = typeof scope.elementFromPoint === 'function' ? scope.elementFromPoint(x, y) : null;
+    for (let i = 0; hit && hit.shadowRoot && i < 30; i++) {
+      const inner = typeof hit.shadowRoot.elementFromPoint === 'function' ? hit.shadowRoot.elementFromPoint(x, y) : null;
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    if (!hit || !owns(el, hit) || hit.shadowRoot) return false;
+    const tag = String(hit.localName || '');
+    return tag.includes('-') || HOSTS.has(tag);
   }
 
   function scrollContainer(sign) {
@@ -450,10 +643,159 @@ function pageLib(cfg, isSensitiveField) {
     return null;
   }
 
+  /** The password or payment field `el` is, or is inside (a rich-text box's text), else null. */
+  function secretHost(el) {
+    for (let n = el, i = 0; n && i < 50; n = n.parentElement, i++) {
+      if (n.nodeType === 1 && isField(n)) return sensitive(n) ? n : null;
+    }
+    return null;
+  }
+
+  /**
+   * The page's text (innerText of `root`), without what password and payment
+   * text areas, rich-text boxes and ARIA text fields hold. Chromium leaves a
+   * <textarea>'s text out of innerText and draws masked text as dots, but
+   * shows a <div role=spinbutton>'s text; other engines (Obscura) put all of
+   * them in as they are.
+   */
+  function pageText(root) {
+    return withoutSecrets(String((root && root.innerText) || ''));
+  }
+
+  // What the page's password and payment text areas, rich-text boxes and
+  // ARIA text fields hold, as patterns that match it whatever the spacing
+  // (read once per call).
+  let secretPatterns = null;
+
+  /** `text` with what any password or payment text area, rich-text box or ARIA text field holds taken out. */
+  function withoutSecrets(text) {
+    if (!text) return text;
+    if (!secretPatterns) {
+      secretPatterns = [];
+      // Inputs and lists are left out: their values are not page text, and a
+      // card-expiry list's options would take every month out of the page.
+      const hosts = new Set();
+      const take = (el) => {
+        if (hosts.size >= 500 || el.localName === 'input' || el.localName === 'select') return;
+        if (isField(el) && sensitive(el)) hosts.add(el);
+      };
+      walk(take);
+      // Past the walk's limit, those the document lists (not in shadow roots).
+      try { for (const el of Array.from(document.querySelectorAll('textarea, [contenteditable], [role]'))) take(el); } catch { /* no selector API here */ }
+      for (const el of hosts) {
+        const aria = (name) => (typeof el.getAttribute === 'function' ? el.getAttribute(name) : null);
+        for (const v of [el.value, el.textContent, el.innerText, aria('aria-valuetext'), aria('aria-valuenow')]) {
+          const words = String(v == null ? '' : v).trim().split(/\s+/).filter(Boolean);
+          if (!words.length) continue;
+          const body = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+');
+          // A value of a few characters only as a word of its own, so a
+          // one-digit code does not take every digit out of the page.
+          secretPatterns.push(new RegExp(body.length < 4 ? `(?<!\\S)${body}(?!\\S)` : body, 'g'));
+        }
+      }
+    }
+    let out = text;
+    for (const re of secretPatterns) out = out.replace(re, ' ');
+    return out;
+  }
+
+  /**
+   * What is at (x, y) of `scope` (a document or a shadow root, in its
+   * document's client px): see pointOp. The element hit is kept in this
+   * world's globals (__biclutchHit for a frame element, __biclutchPoint for
+   * any other), where the caller can match it against the frame tree or ask
+   * the protocol whether it hosts a closed shadow root.
+   */
+  function pointIn(scope, px, py, descend) {
+    let doc = scope;
+    let x = px;
+    let y = py;
+    for (let depth = 0; depth < 10; depth++) {
+      let hit = typeof doc.elementFromPoint === 'function' ? doc.elementFromPoint(x, y) : null;
+      for (let i = 0; hit && hit.shadowRoot && i < 30; i++) {
+        const inner = typeof hit.shadowRoot.elementFromPoint === 'function' ? hit.shadowRoot.elementFromPoint(x, y) : null;
+        if (!inner || inner === hit) break;
+        hit = inner;
+      }
+      if (!hit) return { none: true };
+      if (FRAMES.has(hit.localName)) {
+        const r = hit.getBoundingClientRect();
+        const style = styleOf(hit) || {};
+        const lx = x - r.left - (hit.clientLeft || 0) - (parseFloat(style.paddingLeft) || 0);
+        const ly = y - r.top - (hit.clientTop || 0) - (parseFloat(style.paddingTop) || 0);
+        const off = (box, size) => typeof size === 'number' && size > 0 && Math.abs(box - size) > 1;
+        const scaled = off(r.width, hit.offsetWidth) || off(r.height, hit.offsetHeight);
+        const inner = descend && !scaled ? frameDocument(hit) : null;
+        if (inner) {
+          doc = inner;
+          x = lx;
+          y = ly;
+          continue;
+        }
+        globalThis.__biclutchHit = hit;
+        return { frame: true, x: lx, y: ly, scaled, name: nameOf(hit) };
+      }
+      globalThis.__biclutchPoint = hit;
+      const target = actionable(hit) || hit;
+      const field = fieldOf(target);
+      return {
+        info: {
+          tag: field.tag,
+          type: field.type,
+          autocomplete: field.autocomplete,
+          role: roleOf(target),
+          name: nameOf(target),
+          editable: isEditable(target),
+          redacted: isField(target) && sensitive(target),
+          text: cut(clean(hit.innerText != null ? hit.innerText : hit.textContent), 80),
+        },
+      };
+    }
+    return { frame: true, deep: true };
+  }
+
+  /**
+   * activeOp's answer for the focused element `el`: the frame element focus
+   * went into (kept in __biclutchFocus), or what `el` is (kept in
+   * __biclutchActive, for the protocol to look for a closed shadow root in).
+   */
+  function activeInfo(el, selectionIn) {
+    let selection = !!selectionIn;
+    if (FRAMES.has(el.localName)) {
+      globalThis.__biclutchFocus = el;
+      return { frame: true, name: nameOf(el), selection };
+    }
+    globalThis.__biclutchActive = el;
+    const field = fieldOf(el);
+    const redacted = isField(el) && sensitive(el);
+    if (redacted && (el.localName === 'input' || el.localName === 'textarea')) {
+      let start = null;
+      let end = null;
+      try {
+        start = el.selectionStart;
+        end = el.selectionEnd;
+      } catch { start = null; }
+      if (typeof start !== 'number' || typeof end !== 'number' || start !== end) selection = true;
+    }
+    return {
+      info: {
+        tag: field.tag,
+        type: field.type,
+        autocomplete: field.autocomplete,
+        role: roleOf(el),
+        name: nameOf(el),
+        editable: isEditable(el),
+        redacted,
+      },
+      selection,
+    };
+  }
+
   return {
     state, clean, cut, get, prune, fieldOf, sensitive, markPasswords, isField, roleOf, nameOf, isCandidate,
     visibleRect, walk, describe, frameDocument, deepActive, owns, isEditable, coveredBy, scrollContainer, styleOf,
-    fileInputOf, actionable, FRAMES, DATE_INPUTS,
+    fileInputOf, actionable, secretHost, pageText, withoutSecrets, secretWithin, pointIn, activeInfo, mayHostAt, FRAMES,
+    DATE_INPUTS,
   };
 }
 
@@ -494,7 +836,7 @@ function snapshotOp(lib, args) {
     return item;
   });
   const body = document.body || document.documentElement;
-  let text = lib.clean(body ? body.innerText : '');
+  let text = lib.clean(lib.pageText(body));
   if (text.length > args.maxText) {
     text = text.slice(0, args.maxText).trimEnd() + ' …';
     truncated = true;
@@ -541,6 +883,7 @@ function centerOp(lib, args) {
     role,
     name,
     coveredBy: lib.coveredBy(el, x, y),
+    mayHost: lib.mayHostAt(el, x, y),
   };
 }
 
@@ -603,8 +946,14 @@ function focusOp(lib, args) {
  * world's global for the caller to match against the frame tree). With
  * args.descend, same-origin frames are looked into here instead. `selection`
  * is true when text in a password or payment field is selected (or might
- * be: inputs without a selection API count), which a drag or a copy would
- * carry out of it.
+ * be: inputs without a selection API count), or the selection takes one in
+ * (Control+A on the page, Shift+arrows): a drag or a copy would carry its
+ * value out. With args.all (the key is Control+A), `selectAll` is true when
+ * selecting all where the focus is would take one in. `wide` (the
+ * selection) and `wideAll` (what Control+A would select) are true when that
+ * was checked here but may hold closed shadow roots, which only the protocol
+ * can look into: the element it covers is kept in this world's
+ * __biclutchScope and __biclutchAllScope.
  */
 function activeOp(lib, args) {
   lib.markPasswords();
@@ -618,43 +967,133 @@ function activeOp(lib, args) {
     }
     return null;
   };
+  const doc = (el && el.ownerDocument) || document;
   let selection = false;
+  let selectAll = false;
+  let wide = false;
+  let wideWhole = false;
+  let wideAll = false;
+  globalThis.__biclutchScope = null;
+  globalThis.__biclutchAllScope = null;
   try {
-    const doc = (el && el.ownerDocument) || document;
     const sel = (doc.defaultView || window).getSelection();
-    if (sel && sel.rangeCount && !sel.isCollapsed) {
+    // Text selected inside a shadow root shows to the document as a
+    // collapsed selection at its host, of type 'Range'.
+    if (sel && sel.rangeCount && (!sel.isCollapsed || sel.type === 'Range')) {
       const host = fieldAround(sel.anchorNode) || fieldAround(sel.focusNode);
       if (host && lib.sensitive(host)) selection = true;
+      else {
+        const ranges = [];
+        for (let i = 0; i < sel.rangeCount; i++) ranges.push(sel.getRangeAt(i));
+        // Where the ranges cannot say what they hold (collapsed at a host),
+        // everything around them counts as selected.
+        const placed = !sel.isCollapsed && ranges.every((r) => !r.collapsed);
+        const common = ranges.length === 1 ? ranges[0].commonAncestorContainer : null;
+        const anchor = placed ? common : sel.anchorNode;
+        // A range in a shadow root: from its host, whose root (open) the walk
+        // enters and (closed) the protocol looks into.
+        const scope = (anchor && (anchor.nodeType === 1 ? anchor : anchor.nodeType === 11 ? anchor.host : anchor.parentElement))
+          || doc.documentElement;
+        if (lib.secretWithin(scope, placed ? ranges : null)) selection = true;
+        else {
+          globalThis.__biclutchScope = scope;
+          wide = true;
+          if (!placed) wideWhole = true;
+        }
+      }
     }
   } catch { /* no selection API here */ }
-  if (!el || el === document.body || el === document.documentElement) return { none: true, selection };
-  if (lib.FRAMES.has(el.localName)) {
-    globalThis.__biclutchFocus = el;
-    return { frame: true, name: lib.nameOf(el), selection };
+  // Control+A selects all of a text field, of a rich-text box, or else of the
+  // whole page, the fields' values included.
+  const tag = el ? el.localName : '';
+  const textField = (tag === 'input' || tag === 'textarea') && lib.isEditable(el);
+  if (args.all && !selection && !lib.FRAMES.has(tag) && !textField) {
+    let scope = doc.documentElement;
+    if (el && lib.isEditable(el)) {
+      scope = el;
+      for (let n = el.parentElement, i = 0; n && lib.isEditable(n) && i < 50; n = n.parentElement, i++) scope = n;
+    }
+    if (scope && lib.secretWithin(scope, null)) selectAll = true;
+    else if (scope) {
+      globalThis.__biclutchAllScope = scope;
+      wideAll = true;
+    }
   }
-  const field = lib.fieldOf(el);
-  const redacted = lib.isField(el) && lib.sensitive(el);
-  if (redacted && (el.localName === 'input' || el.localName === 'textarea')) {
-    let start = null;
-    let end = null;
-    try {
-      start = el.selectionStart;
-      end = el.selectionEnd;
-    } catch { start = null; }
-    if (typeof start !== 'number' || typeof end !== 'number' || start !== end) selection = true;
-  }
-  return {
-    info: {
-      tag: field.tag,
-      type: field.type,
-      autocomplete: field.autocomplete,
-      role: lib.roleOf(el),
-      name: lib.nameOf(el),
-      editable: lib.isEditable(el),
-      redacted,
-    },
-    selection,
+  const marks = { selectAll, wide, wideWhole, wideAll };
+  if (!el || el === document.body || el === document.documentElement) return { none: true, selection, ...marks };
+  return { ...lib.activeInfo(el, selection), ...marks };
+}
+
+/**
+ * Whether a closed shadow root (`root`, which the protocol handed to this
+ * world) holds a password or payment field that the selection (args.all:
+ * selecting all) takes in: { secret }. Chromium copies what closed roots
+ * show along with the page.
+ */
+function closedSelectionOp(lib, root, args) {
+  const fields = [];
+  let count = 0;
+  let incomplete = false;
+  const go = (scope) => {
+    const walker = document.createTreeWalker(scope, 1 /* NodeFilter.SHOW_ELEMENT */);
+    for (let node = walker.nextNode(); node && !incomplete; node = walker.nextNode()) {
+      if (++count > args.scanLimit) {
+        incomplete = true;
+        return;
+      }
+      if (lib.isField(node) && lib.sensitive(node)) fields.push(node);
+      else if (node.shadowRoot) go(node.shadowRoot);
+    }
   };
+  go(root);
+  if (incomplete) return { secret: true };
+  if (!fields.length) return { secret: false };
+  if (args.all) return { secret: true };
+  // Each field, and each shadow host above it up to the document's own tree:
+  // a range lies in one tree, the document's or a shadow root's (text
+  // selected inside this root has its ranges there).
+  const targets = [];
+  for (const field of fields) {
+    targets.push(field);
+    for (let n = field, i = 0; i < 50; i++) {
+      const r = typeof n.getRootNode === 'function' ? n.getRootNode() : null;
+      if (!r || r.nodeType !== 11 || !r.host) break;
+      n = r.host;
+      targets.push(n);
+    }
+  }
+  const doc = (root.host && root.host.ownerDocument) || document;
+  const sel = (doc.defaultView || window).getSelection();
+  if (!sel || !sel.rangeCount) return { secret: false };
+  for (let i = 0; i < sel.rangeCount; i++) {
+    let range;
+    try { range = sel.getRangeAt(i); } catch { return { secret: true }; }
+    // Collapsed at a host: the text is selected inside a shadow root, which may be this one.
+    if (!range || range.collapsed) return { secret: true };
+    for (const target of targets) {
+      let hit = true;
+      try { hit = !!range.intersectsNode(target); } catch { hit = true; }
+      if (hit) return { secret: true };
+    }
+  }
+  return { secret: false };
+}
+
+/**
+ * activeOp inside a closed shadow root (`root`, which the protocol handed to
+ * this world): where the focus is in it. { same: true } when nothing in it
+ * has focus. With `contextOf` (submitContextOp), also the focused element's
+ * form and its submit buttons, as `context`.
+ */
+function closedActiveOp(lib, root, contextOf) {
+  let el = root && root.activeElement;
+  for (let i = 0; el && el.shadowRoot && el.shadowRoot.activeElement && i < 30; i++) el = el.shadowRoot.activeElement;
+  if (!el) return { same: true };
+  const out = lib.activeInfo(el, false);
+  if (typeof contextOf === 'function' && out.info) {
+    try { out.context = contextOf('', '', el); } catch { out.context = null; }
+  }
+  return out;
 }
 
 // Click delivery check. Chromium can drop mouse input sent to a tab that sits
@@ -664,17 +1103,41 @@ function armPressOp(lib, args) {
   const el = lib.get(args.ref);
   const prev = globalThis.__biclutchPress;
   if (prev && typeof prev.off === 'function') prev.off();
-  const probe = { down: false };
+  const probe = { down: false, moves: 0, at: [] };
   const onDown = () => { probe.down = true; };
+  // The mouse moves the page got (client px), newest last: the click waits
+  // for its own move to arrive before it measures the element again.
+  const onMove = (e) => {
+    probe.moves++;
+    probe.at.push([probe.moves, Number(e.clientX), Number(e.clientY)]);
+    if (probe.at.length > 16) probe.at.shift();
+  };
   window.addEventListener('pointerdown', onDown, true);
   window.addEventListener('mousedown', onDown, true);
+  window.addEventListener('pointermove', onMove, true);
+  window.addEventListener('mousemove', onMove, true);
   probe.off = () => {
     window.removeEventListener('pointerdown', onDown, true);
     window.removeEventListener('mousedown', onDown, true);
+    window.removeEventListener('pointermove', onMove, true);
+    window.removeEventListener('mousemove', onMove, true);
   };
   probe.el = el;
   globalThis.__biclutchPress = probe;
   return { hidden: document.visibilityState === 'hidden' };
+}
+
+/**
+ * Whether the page got a mouse move within args.tol of (args.x, args.y)
+ * (client px) after the probe's move number args.since: { near, moves,
+ * hidden }, or { gone: true } when there is no probe (a new document).
+ */
+function movedOp(lib, args) {
+  const probe = globalThis.__biclutchPress;
+  if (!probe || !Array.isArray(probe.at)) return { gone: true };
+  const near = probe.at.some(([n, x, y]) => n > args.since && Math.abs(x - args.x) <= args.tol
+    && Math.abs(y - args.y) <= args.tol);
+  return { near, moves: probe.moves, hidden: document.visibilityState === 'hidden' };
 }
 
 function checkPressOp(lib, args) {
@@ -689,6 +1152,37 @@ function checkPressOp(lib, args) {
 
 function visibilityOp() {
   return { hidden: document.visibilityState === 'hidden' };
+}
+
+/**
+ * Takes the keyboard focus off what has it, and keeps that element for
+ * restoreFocusOp. Blurring the outermost focused element also takes the
+ * focus out of a frame or a closed shadow root. { parked }: true when
+ * nothing has focus now.
+ */
+function parkFocusOp(lib) {
+  globalThis.__biclutchParked = null;
+  const none = (n) => !n || n === document.body || n === document.documentElement;
+  const top = document.activeElement;
+  if (none(top)) return { parked: true };
+  const deep = lib.deepActive();
+  globalThis.__biclutchParked = { top, deep };
+  if (deep && deep !== top && typeof deep.blur === 'function') deep.blur();
+  if (document.activeElement === top && typeof top.blur === 'function') top.blur();
+  return { parked: none(document.activeElement) };
+}
+
+/** Puts the focus back where parkFocusOp took it from: { restored }. */
+function restoreFocusOp(lib) {
+  const kept = globalThis.__biclutchParked;
+  globalThis.__biclutchParked = null;
+  if (!kept) return { restored: false };
+  for (const el of [kept.deep, kept.top]) {
+    if (!el || !el.isConnected || typeof el.focus !== 'function') continue;
+    el.focus({ preventScroll: true });
+    if (lib.deepActive() === kept.deep) return { restored: true };
+  }
+  return { restored: false };
 }
 
 function domClickOp(lib, args) {
@@ -773,6 +1267,52 @@ function maskOp(lib, args) {
   };
 }
 
+/**
+ * maskOp inside a closed shadow root (`root`, which the protocol handed to
+ * this world): its sensitive fields and its frames, each frame blacked out
+ * whole. With args.whole, `root` is instead a frame element whose own page
+ * holds such a root, blacked out whole.
+ */
+function closedMaskOp(lib, root, args) {
+  const vv = window.visualViewport;
+  const scale = vv && vv.scale > 0 ? vv.scale : 1;
+  const ox = vv ? vv.offsetLeft : 0;
+  const oy = vv ? vv.offsetTop : 0;
+  const rects = [];
+  let fields = 0;
+  let frames = 0;
+  let count = 0;
+  let complete = true;
+  const add = (r) => {
+    const box = [(r.left - ox) * scale, (r.top - oy) * scale, r.width * scale, r.height * scale];
+    if (!box.every(Number.isFinite) || !(box[2] > 0 && box[3] > 0)) return false;
+    if (box[0] + box[2] < 0 || box[1] + box[3] < 0 || box[0] > innerWidth || box[1] > innerHeight) return false;
+    rects.push(box);
+    return true;
+  };
+  if (args.whole) {
+    if (add(root.getBoundingClientRect())) frames++;
+    return { complete, rects, fields, frames };
+  }
+  const go = (scope) => {
+    const walker = document.createTreeWalker(scope, 1 /* NodeFilter.SHOW_ELEMENT */);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (++count > args.scanLimit) {
+        complete = false;
+        return;
+      }
+      if (lib.FRAMES.has(node.localName)) {
+        if (add(node.getBoundingClientRect())) frames++;
+        continue;
+      }
+      if (lib.isField(node) && lib.sensitive(node) && add(node.getBoundingClientRect())) fields++;
+      if (node.shadowRoot) go(node.shadowRoot);
+    }
+  };
+  go(root);
+  return { complete, rects, fields, frames };
+}
+
 function selectOp(lib, args) {
   const el = lib.get(args.ref);
   const role = lib.roleOf(el);
@@ -834,7 +1374,7 @@ function scrollOp(lib, args) {
 
 function readOp(lib, args) {
   const body = document.body || document.documentElement;
-  let text = String((body && body.innerText) || '')
+  let text = lib.pageText(body)
     .replace(/[ \t\f\v ]+/g, ' ')
     .replace(/ ?\n ?/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
@@ -849,7 +1389,7 @@ function readOp(lib, args) {
 
 function hasTextOp(lib, args) {
   const body = document.body || document.documentElement;
-  return lib.clean(body ? body.innerText : '').toLowerCase().includes(args.needle);
+  return lib.clean(lib.pageText(body)).toLowerCase().includes(args.needle);
 }
 
 /** The viewport: its size, scroll position and pinch zoom, for turning screenshot pixels into page points. */
@@ -877,50 +1417,17 @@ function viewportOp() {
  * can match it against the frame tree.
  */
 function pointOp(lib, args) {
-  let doc = document;
-  let x = args.x;
-  let y = args.y;
-  for (let depth = 0; depth < 10; depth++) {
-    let hit = typeof doc.elementFromPoint === 'function' ? doc.elementFromPoint(x, y) : null;
-    for (let i = 0; hit && hit.shadowRoot && i < 30; i++) {
-      const inner = typeof hit.shadowRoot.elementFromPoint === 'function' ? hit.shadowRoot.elementFromPoint(x, y) : null;
-      if (!inner || inner === hit) break;
-      hit = inner;
-    }
-    if (!hit) return { none: true };
-    if (lib.FRAMES.has(hit.localName)) {
-      const r = hit.getBoundingClientRect();
-      const style = lib.styleOf(hit) || {};
-      const lx = x - r.left - (hit.clientLeft || 0) - (parseFloat(style.paddingLeft) || 0);
-      const ly = y - r.top - (hit.clientTop || 0) - (parseFloat(style.paddingTop) || 0);
-      const off = (box, size) => typeof size === 'number' && size > 0 && Math.abs(box - size) > 1;
-      const scaled = off(r.width, hit.offsetWidth) || off(r.height, hit.offsetHeight);
-      const inner = args.descend && !scaled ? lib.frameDocument(hit) : null;
-      if (inner) {
-        doc = inner;
-        x = lx;
-        y = ly;
-        continue;
-      }
-      globalThis.__biclutchHit = hit;
-      return { frame: true, x: lx, y: ly, scaled, name: lib.nameOf(hit) };
-    }
-    const target = lib.actionable(hit) || hit;
-    const field = lib.fieldOf(target);
-    return {
-      info: {
-        tag: field.tag,
-        type: field.type,
-        autocomplete: field.autocomplete,
-        role: lib.roleOf(target),
-        name: lib.nameOf(target),
-        editable: lib.isEditable(target),
-        redacted: lib.isField(target) && lib.sensitive(target),
-        text: lib.cut(lib.clean(hit.innerText != null ? hit.innerText : hit.textContent), 80),
-      },
-    };
-  }
-  return { frame: true, deep: true };
+  return lib.pointIn(document, args.x, args.y, !!args.descend);
+}
+
+/**
+ * pointOp inside a closed shadow root (`root`, which the protocol handed to
+ * this world). { same: true } when the point is on nothing of its own.
+ */
+function closedPointOp(lib, root, args) {
+  const hit = root && typeof root.elementFromPoint === 'function' ? root.elementFromPoint(args.x, args.y) : null;
+  if (!hit || hit === root.host) return { same: true };
+  return lib.pointIn(root, args.x, args.y, false);
 }
 
 /** Visible elements whose text, label or title contains args.needle (lower case), each with a ref. */
@@ -932,7 +1439,7 @@ function findOp(lib, args) {
   const seen = new Set();
   const skip = new Set(['script', 'style', 'noscript', 'template', 'head', 'title', 'svg']);
   const norm = (s) => lib.clean(s).toLowerCase();
-  const textOf = (el) => norm(el.innerText != null ? el.innerText : el.textContent);
+  const textOf = (el) => norm(lib.withoutSecrets(el.innerText != null ? el.innerText : el.textContent));
   const own = (el) => {
     let s = '';
     for (const n of Array.from(el.childNodes || [])) if (n.nodeType === 3) s += ' ' + n.data;
@@ -945,8 +1452,11 @@ function findOp(lib, args) {
   let more = false;
   const complete = lib.walk((el) => {
     if (skip.has(el.localName)) return;
-    let match = labels(el).includes(needle) || own(el).includes(needle);
-    if (!match) {
+    // What a password or payment field holds (a text area's text, a masked
+    // rich-text box's) is never matched: the results would spell it out.
+    const secret = !!lib.secretHost(el);
+    let match = labels(el).includes(needle) || (!secret && own(el).includes(needle));
+    if (!match && !secret) {
       // Text split over several nodes ("Sign <b>in</b>"): the smallest element holding all of it.
       const all = textOf(el);
       match = all.length <= 300 && all.includes(needle)
@@ -961,7 +1471,7 @@ function findOp(lib, args) {
       return;
     }
     const item = lib.describe(target);
-    const text = lib.clean(target.innerText != null ? target.innerText : target.textContent);
+    const text = lib.clean(lib.withoutSecrets(target.innerText != null ? target.innerText : target.textContent));
     if (text && text !== item.name) item.text = lib.cut(text, 100);
     out.push(item);
   });
@@ -1085,6 +1595,8 @@ const MODIFIER_NAMES = {
 const KEY_ALIASES = {
   esc: 'Escape', return: 'Enter', del: 'Delete', up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight',
   pgup: 'PageUp', pgdn: 'PageDown', pagedn: 'PageDown', spacebar: 'Space', plus: '+', minus: '-',
+  // The keypad's Enter submits and presses buttons like Enter, so it is Enter, with Enter's question.
+  numpadenter: 'Enter', kpenter: 'Enter',
 };
 const CHAR_KEYS = '0123456789abcdefghijklmnopqrstuvwxyz-=[]\\;\',./`+';
 const PUNCT_CODES = {
@@ -1670,10 +2182,14 @@ function coverName(info) {
  * use, or one that cannot be checked, would take the click, or when what is
  * there cannot be told.
  */
-async function frameCover(wc, ref, client, label, { signal, blockedHosts = [] } = {}) {
+async function frameCover(wc, ref, client, label, { signal, blockedHosts = [], inside = null } = {}) {
   const { key } = splitRef(ref);
   const hit = await hitTest(wc, client, { signal, blockedHosts });
-  if (hit.frame && hit.frame.key === key && hit.frame.usable !== false) return '';
+  if (hit.frame && hit.frame.key === key && hit.frame.usable !== false) {
+    // In the frame itself, but inside a closed shadow root: what is really there.
+    if (inside && hit.closed && hit.info) inside.name = coverName(hit.info);
+    return '';
+  }
   if (hit.frame && hit.frame.usable === false) {
     throw new Error(`Element ${ref} (${label}) is covered by an embedded frame showing a page agents cannot use, so it was not used.`);
   }
@@ -1706,7 +2222,10 @@ async function frameCenter(wc, ref, { signal, blockedHosts = [], noScroll = fals
   if (cx < 0 || cy < 0 || cx > vp.width || cy > vp.height) {
     throw new Error(`Element ${ref} (${label}) is outside the visible part of the page and could not be scrolled into view.`);
   }
-  const above = await frameCover(wc, ref, { x: cx, y: cy }, label, { signal, blockedHosts });
+  const inside = { name: '' };
+  const above = await frameCover(wc, ref, { x: cx, y: cy }, label, { signal, blockedHosts, inside });
+  const own = coverName({ tag: info.role || info.tag, name: info.name });
+  delete info.mayHost;
   const css = { x: (cx - vp.ox) * vp.scale, y: (cy - vp.oy) * vp.scale };
   const zoom = zoomOf(wc);
   return {
@@ -1716,7 +2235,7 @@ async function frameCenter(wc, ref, { signal, blockedHosts = [], noScroll = fals
     css,
     frame: key,
     frameUrl: target.frame.url,
-    coveredBy: above || info.coveredBy || '',
+    coveredBy: above || (inside.name && inside.name !== own ? inside.name : '') || info.coveredBy || '',
     coverAbove: !!above,
     redacted: !!info.redacted || policy.isSensitiveField(info),
   };
@@ -1725,14 +2244,21 @@ async function frameCenter(wc, ref, { signal, blockedHosts = [], noScroll = fals
 async function elementCenter(wc, ref, { signal, blockedHosts = [], noScroll = false } = {}) {
   if (splitRef(ref).key) return frameCenter(wc, ref, { signal, blockedHosts, noScroll });
   const info = await run(wc, centerOp, noScroll ? { ref: String(ref), noScroll: true } : { ref: String(ref) }, { signal });
-  // A frame on top of the element takes the click: never one showing a page agents cannot use.
-  if (info.coveredBy && FRAME_COVER_RE.test(info.coveredBy) && cdpTab.peek(wc) && Number.isFinite(info.cx)) {
+  // Something on top of the element takes the click: never a frame showing a
+  // page agents cannot use. It may be a frame, or sit inside a closed shadow
+  // root that only names its host here (the element's own, too), so the
+  // protocol looks at the point.
+  if ((info.coveredBy || info.mayHost) && cdpTab.peek(wc) && Number.isFinite(info.cx)) {
     const hit = await hitTest(wc, { x: info.cx, y: info.cy }, { signal, blockedHosts });
     if (hit.frame && hit.frame.usable === false) {
       throw new Error(`Element ${ref} (${describeTarget(info)}) is covered by an embedded frame showing a page agents cannot use, `
         + 'so it was not used.');
     }
+    const inner = hit.closed && hit.info ? coverName(hit.info) : '';
+    if (inner && inner !== coverName({ tag: info.role || info.tag, name: info.name })) info.coveredBy = inner;
+    else if (hit.closed && hit.frame) info.coveredBy = `iframe ${info.coveredBy || '(inside the element)'}`;
   }
+  delete info.mayHost;
   const zoom = zoomOf(wc);
   return {
     ...info,
@@ -1795,14 +2321,84 @@ function inputFor(wc, ref) {
   };
 }
 
-async function click(wc, ref, { signal, settleMs = 800, blockedHosts = [] } = {}) {
+/**
+ * Clicks `ref` with a trusted mouse click. The pointer goes there first, and
+ * once the page has the move, the element is measured again before the
+ * press: a hover menu, a banner or a layout shift that the move set off
+ * would otherwise take the click. A page that does not get the move in time
+ * (MOVE_SEEN_MS) is not clicked. An
+ * element that moved (a banner pushed it down, its :hover style lifts it)
+ * has the pointer follow it, up to MOVE_ATTEMPTS times; one that never
+ * stays put is not clicked. `check(now)` (from tools.js) says how a new
+ * measurement makes the click do something risky nobody was asked about, or
+ * '' to go ahead.
+ */
+async function click(wc, ref, { signal, settleMs = 800, blockedHosts = [], check = null } = {}) {
   const opts = { signal, blockedHosts };
-  const at = await elementCenter(wc, ref, opts);
+  let at = await elementCenter(wc, ref, opts);
   throwIfAborted(signal);
   const inFrame = !!splitRef(ref).key;
+  const changed = (now) => {
+    const why = typeof check === 'function' ? check(now) : '';
+    if (why) throw new Error(`The page changed just before the click: ${why}. Nothing was clicked; take a new snapshot and try again.`);
+  };
+  changed(at);
   const armed = await runFor(wc, ref, armPressOp, {}, opts).catch(() => null);
-  if (inFrame) await inputFor(wc, ref).click(at, signal);
-  else sendMouseClick(wc, at.x, at.y);
+  const cdp = inFrame ? needCdp(wc, 'elements inside frames cannot be used') : null;
+  // A tab that is shown gets the move (one in the background may not: the
+  // press is checked there instead). A script sent after the move can run
+  // before it, so what the move sets off is waited for, not guessed at.
+  const watch = !!armed && !armed.hidden;
+  const reached = async (p, since) => {
+    const until = Date.now() + MOVE_SEEN_MS;
+    for (;;) {
+      const r = await runFor(wc, ref, movedOp, { since, x: p.cx, y: p.cy, tol: MOVE_SEEN_TOLERANCE }, opts);
+      // A new document, or a tab sent to the background: the measuring that
+      // follows says what happens next.
+      if (!r || r.gone || r.hidden || r.near) return;
+      if (Date.now() >= until) {
+        throw new Error(`Element ${ref} (${describeTarget(at)}) did not get the mouse move in time (the page or the `
+          + 'computer is busy), so it was not clicked. Try again.');
+      }
+      await sleep(MOVE_POLL_MS, signal);
+    }
+  };
+  const moveTo = async (p) => {
+    let since = null;
+    if (watch && Number.isFinite(p.cx) && Number.isFinite(p.cy)) {
+      const r = await runFor(wc, ref, movedOp, { since: 0, x: 0, y: 0, tol: 0 }, opts);
+      since = r && Number.isFinite(r.moves) ? r.moves : 0;
+    }
+    if (cdp) await cdp.mouse('mouseMoved', p.css.x, p.css.y, { signal });
+    else {
+      checkAlive(wc);
+      wc.sendInputEvent({ type: 'mouseMove', x: p.x, y: p.y });
+    }
+    if (since !== null) await reached(p, since);
+    await sleep(HOVER_SETTLE_MS, signal);
+  };
+  let aim = at;
+  let now = null;
+  for (let attempt = 1; ; attempt++) {
+    await moveTo(aim);
+    now = await elementCenter(wc, ref, { ...opts, noScroll: true });
+    changed(now);
+    if (Math.abs(now.x - aim.x) <= MOVE_TOLERANCE && Math.abs(now.y - aim.y) <= MOVE_TOLERANCE) break;
+    if (attempt >= MOVE_ATTEMPTS) {
+      throw new Error(`Element ${ref} (${describeTarget(at)}) kept moving when the mouse reached it (the page changed under the `
+        + 'pointer), so it was not clicked. Take a new snapshot and try again.');
+    }
+    aim = now;
+  }
+  at = { ...now, coveredBy: now.coveredBy || at.coveredBy || '' };
+  if (cdp) {
+    await cdp.mouse('mousePressed', at.css.x, at.css.y, { signal });
+    await cdp.mouse('mouseReleased', at.css.x, at.css.y, { signal });
+  } else {
+    checkAlive(wc);
+    wc.sendInputEvent({ type: 'mouseDown', x: at.x, y: at.y, button: 'left', clickCount: 1 });
+    wc.sendInputEvent({ type: 'mouseUp', x: at.x, y: at.y, button: 'left', clickCount: 1 });
+  }
   let via = 'mouse';
   if (armed && armed.hidden) {
     // Background tab: make sure the press landed before reporting success.
@@ -1810,7 +2406,10 @@ async function click(wc, ref, { signal, settleMs = 800, blockedHosts = [] } = {}
       await sleep(PRESS_CHECK_MS, signal);
       return (await runFor(wc, ref, checkPressOp, {}, opts).catch(() => ({ down: true }))).down;
     };
-    if (!(await pressed())) {
+    // Not when something was on top of the element (a frame from another
+    // site, whose presses this page never sees): the press went to it, and
+    // another press or a simulated click would be a second action.
+    if (!(await pressed()) && !at.coveredBy) {
       const zoom = zoomOf(wc);
       if (!inFrame && await devtoolsClick(wc, at.x / zoom, at.y / zoom) && await pressed()) {
         via = 'devtools';
@@ -1915,17 +2514,45 @@ async function typeText(wc, ref, text, { clear = true, submit = false, signal, b
   return { ...at, typed: value.length, submitted: !!submit };
 }
 
-/** True for the keys that copy or cut the selection: Control+C, Control+X (Meta on macOS). */
+/**
+ * True for the keys that copy or cut the selection: Control+C and Control+X
+ * (Meta on macOS), with or without other modifiers, Control+Insert, and
+ * Shift+Delete (Windows and Linux cut with it).
+ */
 function copyKey(k) {
-  return !!k && (k.control || k.meta) && !k.alt && !k.shift && (k.char === 'c' || k.char === 'x');
+  if (!k) return false;
+  const primary = k.control || k.meta;
+  return (primary && (k.char === 'c' || k.char === 'x' || k.name === 'Insert'))
+    || (k.shift && !primary && k.name === 'Delete');
+}
+
+/**
+ * Keys that may still be pressed while the focus or a selection is in a
+ * password or payment field: Tab and Shift+Tab, Escape, and Enter, which move
+ * the focus away or submit the form. Any other key could copy or cut the
+ * value (Control+C, Shift+Delete), put it in the system's selection
+ * (Control+A, Shift+arrows), or type into or change the field (Space,
+ * Backspace).
+ */
+function keyOkInSecret(k) {
+  if (!k || k.control || k.meta || k.alt) return false;
+  if (k.name === 'Tab') return true;
+  return !k.shift && (k.name === 'Escape' || k.name === 'Enter');
+}
+
+/** True for Control+A and Meta+A (with any other modifier): select all. */
+function selectAllKey(k) {
+  return !!k && !!(k.control || k.meta) && k.char === 'a';
 }
 
 /**
  * Why a key must not go where the keyboard focus is (`focus` from
  * focusedElement), or ''. Keys reach focus wherever it is, frames from other
  * sites included: never a frame showing a page agents cannot use, nor one
- * Biclutch cannot identify; and a copy or cut never takes a password or
- * payment field's value.
+ * Biclutch cannot identify; while the focus is in a password or payment
+ * field, or the selection takes one in, only keys that move the focus away
+ * or submit (keyOkInSecret); and never Control+A where it would select one
+ * along with the rest of the page.
  */
 function keyFocusRefusal(focus, k) {
   const frame = focus && focus.frame;
@@ -1938,8 +2565,26 @@ function keyFocusRefusal(focus, k) {
     return `The keyboard focus is inside an embedded frame Biclutch cannot check, so ${label} was not pressed. Click an `
       + 'element on the page to move the focus first.';
   }
-  if (copyKey(k) && focus && ((focus.info && focus.info.redacted) || focus.selection)) {
+  const inField = !!focus && !!focus.info && !!focus.info.redacted;
+  const secret = inField || (!!focus && !!focus.selection);
+  if (secret && copyKey(k)) {
     return `${label} would copy from a password or payment field, which agents cannot do. Those fields are for the person.`;
+  }
+  if (secret && !keyOkInSecret(k)) {
+    if (inField) {
+      return `The keyboard focus is in a password or payment field, so ${label} was not pressed: those fields are for `
+        + 'the person. Press Tab, or click somewhere else on the page, to move the focus first.';
+    }
+    return `The selection takes in a password or payment field, so ${label} was not pressed: those fields are for the `
+      + 'person. Click some plain text or a text field on the page to clear the selection first.';
+  }
+  if (focus && focus.selectAll && selectAllKey(k)) {
+    return `${label} would select the whole page, a password or payment field included, which agents cannot do. `
+      + 'Use read_page for the page\'s text.';
+  }
+  if (focus && focus.unchecked && (copyKey(k) || selectAllKey(k))) {
+    return `${label} was not pressed: without Biclutch's DevTools connection to the tab, it cannot check whether the `
+      + 'selection would take in a password or payment field.';
   }
   return '';
 }
@@ -1947,12 +2592,29 @@ function keyFocusRefusal(focus, k) {
 /**
  * Why key `k` (parseKey) must not be pressed where the focus is now, or ''
  * (keyFocusRefusal). The focus is looked up only when that can matter: the
- * page has frames, or `k` copies or cuts. Other keys on a page without frames
- * cost nothing, and never wait for a loading page.
+ * page has frames, or `k` is a key a password or payment field does not take
+ * (keyOkInSecret). Tab, Escape and Enter on a page without frames cost
+ * nothing, and never wait for a loading page.
  */
 async function keyFocusCheck(wc, k, { signal, blockedHosts = [] } = {}) {
-  if (!copyKey(k) && !hasChildFrames(wc)) return '';
-  return keyFocusRefusal(await focusedElement(wc, { signal, blockedHosts }), k);
+  if (keyOkInSecret(k) && !hasChildFrames(wc)) return '';
+  return keyFocusRefusal(await focusedElement(wc, { signal, blockedHosts, selectAll: selectAllKey(k) }), k);
+}
+
+/**
+ * Takes the keyboard focus off the element that has it (tools.js, when a
+ * Tab put it on a Buy or Delete button), so no key the person presses there
+ * presses it. Resolves true when nothing in the page has focus now.
+ */
+async function parkFocus(wc, { signal } = {}) {
+  const r = await run(wc, parkFocusOp, {}, { signal });
+  return !!(r && r.parked);
+}
+
+/** Gives the focus back to the element parkFocus took it from; resolves true when it has it. */
+async function restoreFocus(wc, { signal } = {}) {
+  const r = await run(wc, restoreFocusOp, {}, { signal });
+  return !!(r && r.restored);
 }
 
 /**
@@ -2044,13 +2706,82 @@ async function waitFor(wc, { text, timeoutMs = 10000, signal } = {}) {
   }
 }
 
-/** The regions a screenshot must black out right now (see maskOp). */
-async function measureMasks(wc, signal) {
-  const res = await run(wc, maskOp, { scanLimit: MASK_SCAN_LIMIT }, { signal });
-  if (!res || !res.complete) {
-    throw new Error('The page is too large to check for password and payment fields, so no screenshot was taken. Use snapshot instead.');
+const TOO_LARGE_SHOT = 'The page is too large to check for password and payment fields, so no screenshot was taken. Use snapshot instead.';
+const NO_CDP_SHOT = 'Without Biclutch\'s DevTools connection to the tab, the screenshot could not be checked for password and '
+  + 'payment fields inside the page\'s components, so none was taken. Use snapshot instead.';
+
+/**
+ * What a screenshot must black out inside closed shadow roots, which maskOp
+ * cannot see into: { rects, fields, frames }. The protocol lists the main
+ * page's closed roots (DOM.getDocument, pierce); each is handed to our
+ * isolated world and looked through there (closedMaskOp). A frame of the
+ * page's own process with a closed root in its page is blacked out whole.
+ */
+async function closedMasks(wc, cdp, signal) {
+  let doc;
+  try {
+    doc = await cdp.send('DOM.getDocument', { depth: -1, pierce: true }, '', { signal });
+  } finally {
+    // getDocument also starts DOM events for every node it returned, which nothing here needs.
+    cdp.send('DOM.disable').catch(() => { });
   }
+  if (!doc || !doc.root) throw new Error(UNSAFE_SHOT);
+  const roots = new Set();
+  const owners = new Set();
+  const stack = [{ node: doc.root, owner: 0 }];
+  for (let seen = 0; stack.length; seen++) {
+    if (seen > MASK_SCAN_LIMIT * 2) throw new Error(TOO_LARGE_SHOT);
+    const { node, owner } = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    for (const r of Array.isArray(node.shadowRoots) ? node.shadowRoots : []) {
+      if (r && r.shadowRootType === 'closed') {
+        if (owner) owners.add(owner);
+        else roots.add(r.backendNodeId);
+      }
+      stack.push({ node: r, owner });
+    }
+    for (const c of Array.isArray(node.children) ? node.children : []) stack.push({ node: c, owner });
+    if (node.contentDocument) stack.push({ node: node.contentDocument, owner: owner || node.backendNodeId });
+  }
+  const out = { rects: [], fields: 0, frames: 0 };
+  if (!roots.size && !owners.size) return out;
+  const main = (await cdp.frames({ signal })).find((f) => f.main);
+  if (!main) throw new Error(UNSAFE_SHOT);
+  const contextId = await cdp.world(main, { signal });
+  const jobs = [...[...roots].map((id) => [id, false]), ...[...owners].map((id) => [id, true])];
+  for (const [backendNodeId, whole] of jobs) {
+    const node = await cdp.send('DOM.resolveNode', { backendNodeId, executionContextId: contextId }, '', { signal });
+    const objectId = node && node.object && node.object.objectId;
+    if (!objectId) throw new Error(UNSAFE_SHOT);
+    let r;
+    try {
+      r = await callOn(cdp, main, objectId, onObject(closedMaskOp), [{ scanLimit: MASK_SCAN_LIMIT, whole }], { signal });
+    } finally {
+      cdp.release(objectId, '');
+    }
+    if (!r || !Array.isArray(r.rects)) throw new Error(UNSAFE_SHOT);
+    if (r.complete === false) throw new Error(TOO_LARGE_SHOT);
+    out.rects.push(...r.rects);
+    out.fields += Number(r.fields) || 0;
+    out.frames += Number(r.frames) || 0;
+  }
+  return out;
+}
+
+/**
+ * The regions a screenshot must black out right now (see maskOp), closed
+ * shadow roots included (closedMasks), which needs the DevTools connection.
+ */
+async function measureMasks(wc, signal) {
+  const cdp = cdpTab.peek(wc);
+  if (!cdp) throw new Error(NO_CDP_SHOT);
+  const res = await run(wc, maskOp, { scanLimit: MASK_SCAN_LIMIT }, { signal });
+  if (!res || !res.complete) throw new Error(TOO_LARGE_SHOT);
   if (!(res.width > 0 && res.height > 0) || !Array.isArray(res.rects)) throw new Error(UNSAFE_SHOT);
+  const closed = await closedMasks(wc, cdp, signal);
+  if (closed.rects.length) res.rects = [...res.rects, ...closed.rects];
+  res.fields += closed.fields;
+  res.frames += closed.frames;
   return res;
 }
 
@@ -2165,41 +2896,218 @@ async function hitChild(cdp, parent, kids, signal, slot = '__biclutchHit') {
   return null;
 }
 
+// ---------- closed shadow roots ----------
+//
+// Page code can attach a shadow root in "closed" mode: no world can then
+// reach inside it through the page (el.shadowRoot is null), so the walks,
+// hit tests and focus lookups above stop at its host. The protocol sees
+// such roots, and hands one to our isolated world as an object; page-driver's
+// code then runs on it there (Runtime.callFunctionOn), out of the page's reach.
+
+// How many closed roots inside each other a hit test or a focus lookup follows.
+const MAX_CLOSED_DEPTH = 8;
+
+let closedActive = null;
+/** closedActiveOp as a function declaration, with tools.js's submitContextOp for the focused element's form. */
+function closedActiveFn() {
+  if (!closedActive) {
+    const contextOf = require('./tools').submitContextOp.toString();
+    closedActive = `function () { 'use strict';\n${PRELUDE}\nreturn (${closedActiveOp.toString()})(lib, this, ${contextOf}); }`;
+  }
+  return closedActive;
+}
+
+/** A function declaration that runs `op(lib, this, ...arguments)` with page-driver's in-page code. */
+function onObject(op, extra = '') {
+  return `function () { 'use strict';\n${PRELUDE}\n${extra}\nreturn (${op.toString()})(lib, this, ...arguments); }`;
+}
+
+/** Calls `fn` (a function declaration) on the remote object `objectId` in `frame`; resolves the returned value. */
+async function callOn(cdp, frame, objectId, fn, args, { signal } = {}) {
+  const res = await cdp.send('Runtime.callFunctionOn', {
+    objectId, functionDeclaration: fn, arguments: (args || []).map((value) => ({ value })), returnByValue: true, silent: true,
+  }, frame.sessionId, { signal });
+  if (res && res.exceptionDetails) {
+    const ex = res.exceptionDetails;
+    const detail = (ex.exception && ex.exception.description) || ex.text || 'error';
+    throw new Error(`The page could not run the action (${String(detail).split('\n')[0]}).`);
+  }
+  return res && res.result ? res.result.value : undefined;
+}
+
 /**
- * Where the keyboard focus is: { info, frame, selection }. info describes
- * the focused element (tag, type, autocomplete, role, name, editable,
- * redacted), or is null when nothing in particular has focus or it cannot
- * be told; frame is null for the main frame, { key, url, inspectable: true,
- * usable: true } for a frame agents may use, { usable: false } for one
+ * The closed shadow root of the element `expression` names in our isolated
+ * world in `frame`, handed to that world: its object id, or null when the
+ * element hosts none (or is gone). The caller releases it.
+ */
+async function closedRootOf(cdp, frame, expression, { signal } = {}) {
+  const el = await cdp.evaluate(frame, expression, { signal, byValue: false });
+  if (!el || !el.objectId) return null;
+  try {
+    if (el.subtype !== 'node') return null;
+    const desc = await cdp.send('DOM.describeNode', { objectId: el.objectId, depth: 1 }, frame.sessionId, { signal });
+    const roots = desc && desc.node && Array.isArray(desc.node.shadowRoots) ? desc.node.shadowRoots : [];
+    const root = roots.find((r) => r && r.shadowRootType === 'closed');
+    if (!root) return null;
+    const contextId = await cdp.world(frame, { signal });
+    const node = await cdp.send('DOM.resolveNode', { backendNodeId: root.backendNodeId, executionContextId: contextId }, frame.sessionId, { signal });
+    return (node && node.object && node.object.objectId) || null;
+  } finally {
+    cdp.release(el.objectId, frame.sessionId);
+  }
+}
+
+/**
+ * Follows `r` (pointOp's or activeOp's answer in `frame`) into the closed
+ * shadow roots its element hosts: `slot` names the global the op kept the
+ * element in, `fn` the op to run on each root. Resolves the deepest answer,
+ * with `closed: true` when it came from inside one.
+ */
+async function intoClosedRoots(cdp, frame, r, slot, fn, args, { signal } = {}) {
+  let out = r;
+  for (let depth = 0; out && out.info && depth < MAX_CLOSED_DEPTH; depth++) {
+    const rootId = await closedRootOf(cdp, frame, `globalThis.${slot}`, { signal });
+    if (!rootId) return out;
+    let inner;
+    try {
+      inner = await callOn(cdp, frame, rootId, fn, args, { signal });
+    } finally {
+      cdp.release(rootId, frame.sessionId);
+    }
+    if (!inner || typeof inner !== 'object') throw new Error('Biclutch could not look inside a part of the page, so nothing was done. Take a new snapshot.');
+    if (inner.same) return out;
+    out = { ...inner, closed: true };
+  }
+  if (out && out.info && out.closed) {
+    // Deeper than Biclutch follows: what is there cannot be told.
+    const rootId = await closedRootOf(cdp, frame, `globalThis.${slot}`, { signal });
+    if (rootId) {
+      cdp.release(rootId, frame.sessionId);
+      return { info: null, frame: true, closed: true, deep: true };
+    }
+  }
+  return out;
+}
+
+// How many closed shadow roots a selection is looked through for (closedSelection).
+const MAX_SELECTION_ROOTS = 200;
+
+/**
+ * Whether the closed shadow roots below the element activeOp kept in `slot`
+ * (in `frame`) hold a password or payment field that the selection takes in
+ * (`all`: that selecting all there would). True too when that cannot be told.
+ */
+async function closedSelection(cdp, frame, slot, all, { signal } = {}) {
+  try {
+    return await lookIntoClosedRoots(cdp, frame, slot, all, { signal });
+  } catch (err) {
+    // A page that changed under the lookup: what the selection holds cannot be told.
+    throwIfAborted(signal);
+    if (err && err.dialog) throw err;
+    return true;
+  }
+}
+
+async function lookIntoClosedRoots(cdp, frame, slot, all, { signal } = {}) {
+  const scope = await cdp.evaluate(frame, `globalThis.${slot}`, { signal, byValue: false }).catch(() => null);
+  if (!scope || !scope.objectId) return true;
+  const ids = [];
+  try {
+    const desc = await cdp.send('DOM.describeNode', { objectId: scope.objectId, depth: -1, pierce: true }, frame.sessionId, { signal });
+    if (!desc || !desc.node) return true;
+    // Frames' own documents are left out: a selection stays in its document.
+    const stack = [desc.node];
+    for (let seen = 0; stack.length; seen++) {
+      if (seen > MASK_SCAN_LIMIT * 2) return true;
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      for (const r of Array.isArray(node.shadowRoots) ? node.shadowRoots : []) {
+        if (r && r.shadowRootType === 'closed') ids.push(r.backendNodeId);
+        stack.push(r);
+      }
+      for (const c of Array.isArray(node.children) ? node.children : []) stack.push(c);
+    }
+  } finally {
+    cdp.release(scope.objectId, frame.sessionId);
+  }
+  if (!ids.length) return false;
+  if (ids.length > MAX_SELECTION_ROOTS) return true;
+  const contextId = await cdp.world(frame, { signal });
+  for (const backendNodeId of ids) {
+    const node = await cdp.send('DOM.resolveNode', { backendNodeId, executionContextId: contextId }, frame.sessionId, { signal });
+    const objectId = node && node.object && node.object.objectId;
+    if (!objectId) return true;
+    let r;
+    try {
+      r = await callOn(cdp, frame, objectId, onObject(closedSelectionOp), [{ all: !!all, scanLimit: MASK_SCAN_LIMIT }], { signal });
+    } finally {
+      cdp.release(objectId, frame.sessionId);
+    }
+    if (!r || r.secret !== false) return true;
+  }
+  return false;
+}
+
+/**
+ * Where the keyboard focus is: { info, frame, selection, selectAll }. info
+ * describes the focused element (tag, type, autocomplete, role, name,
+ * editable, redacted), or is null when nothing in particular has focus or it
+ * cannot be told; frame is null for the main frame, { key, url, inspectable:
+ * true, usable: true } for a frame agents may use, { usable: false } for one
  * showing a page agents cannot use, and { inspectable: false } for a frame
  * that cannot be identified (without the DevTools connection, any frame from
- * another site). selection: see activeOp.
+ * another site). selection and selectAll: see activeOp (selectAll only with
+ * the `selectAll` option, for Control+A), closed shadow roots included. Without
+ * the DevTools connection those cannot be looked into: `unchecked` is then
+ * true when the selection, or what Control+A would select, may hold one.
  */
-async function focusedElement(wc, { signal, blockedHosts = [] } = {}) {
+async function focusedElement(wc, { signal, blockedHosts = [], selectAll: wantAll = false } = {}) {
   checkAlive(wc);
   // Through the protocol when it is there: it walks frames from other sites,
   // and does not wait for a loading page as Electron's isolated world does.
   const cdp = cdpTab.peek(wc);
   if (!cdp) {
-    const r = await run(wc, activeOp, { descend: true }, { signal });
-    if (r.frame) return { info: null, frame: { key: '', url: '', name: r.name || '', inspectable: false, usable: true }, selection: !!r.selection };
-    return { info: r.info || null, frame: null, selection: !!r.selection };
+    const r = await run(wc, activeOp, { descend: true, all: !!wantAll }, { signal });
+    const marks = { selection: !!r.selection, ...(wantAll ? { selectAll: !!r.selectAll } : {}), ...(r.wide || r.wideAll ? { unchecked: true } : {}) };
+    if (r.frame) return { info: null, frame: { key: '', url: '', name: r.name || '', inspectable: false, usable: true }, ...marks };
+    return { info: r.info || null, frame: null, ...marks };
   }
   if (cdp.dialog) throw dialogError(cdp.dialog);
   const all = framesWithVerdicts(await cdp.frames({ signal }), blockedHosts);
   let frame = all.find((f) => f.main);
   let selection = false;
+  let selectAll = false;
+  let closed = false;
+  let context;
   for (let depth = 0; frame && depth < 10; depth++) {
-    const r = await runInFrame(wc, { cdp, frame, all }, activeOp, { descend: false }, { signal, blockedHosts });
-    selection = selection || !!r.selection;
+    let r = await runInFrame(wc, { cdp, frame, all }, activeOp, { descend: false, all: !!wantAll }, { signal, blockedHosts });
+    // The selection, and what Control+A would select, through closed shadow roots.
+    let sel = !!r.selection;
+    let selAll = !!r.selectAll;
+    if (r.wide && !sel && await closedSelection(cdp, frame, '__biclutchScope', !!r.wideWhole, { signal })) sel = true;
+    if (r.wideAll && !sel && !selAll && await closedSelection(cdp, frame, '__biclutchAllScope', true, { signal })) selAll = true;
+    // Focus inside a closed shadow root: activeOp sees only its host. The
+    // selection found above stays, whatever the root's own answer.
+    r = await intoClosedRoots(cdp, frame, r, '__biclutchActive', closedActiveFn(), [], { signal });
+    if (r.closed) {
+      closed = true;
+      if (r.info) context = r.context || null;
+      // Control+A in a text field selects only that field's text.
+      if (r.info && (r.info.tag === 'input' || r.info.tag === 'textarea') && r.info.editable && !r.info.redacted) selAll = false;
+    }
+    selection = selection || sel || !!r.selection;
+    selectAll = selectAll || selAll;
+    const marks = { selection, ...(wantAll ? { selectAll } : {}) };
     const here = frame.main ? null : { key: frame.key, url: frame.url, inspectable: true, usable: true };
-    if (!r.frame) return { info: r.info || null, frame: here, selection };
+    const extra = closed ? { closed: true, ...(context !== undefined ? { context } : {}) } : {};
+    if (r.deep) return { info: null, frame: { key: '', url: '', inspectable: false, usable: true }, ...marks, ...extra };
+    if (!r.frame) return { info: r.info || null, frame: here, ...marks, ...extra };
     const child = await hitChild(cdp, frame, all.filter((f) => f.parentId === frame.frameId), signal, '__biclutchFocus');
-    if (!child) return { info: null, frame: { key: '', url: '', name: r.name || '', inspectable: false, usable: true }, selection };
-    if (!child.verdict.ok) return { info: null, frame: { key: child.key, url: '', inspectable: true, usable: false }, selection };
+    if (!child) return { info: null, frame: { key: '', url: '', name: r.name || '', inspectable: false, usable: true }, ...marks };
+    if (!child.verdict.ok) return { info: null, frame: { key: child.key, url: '', inspectable: true, usable: false }, ...marks };
     frame = child;
   }
-  return { info: null, frame: { key: '', url: '', inspectable: false, usable: true }, selection };
+  return { info: null, frame: { key: '', url: '', inspectable: false, usable: true }, selection, ...(wantAll ? { selectAll } : {}) };
 }
 
 /**
@@ -2221,9 +3129,15 @@ async function hitTest(wc, client, { signal, blockedHosts = [] } = {}) {
   const all = framesWithVerdicts(await cdp.frames({ signal }), blockedHosts);
   let frame = all.find((f) => f.main);
   let { x, y } = client;
+  let closed = false;
   for (let depth = 0; frame && depth < 10; depth++) {
-    const r = await runInFrame(wc, { cdp, frame, all }, pointOp, { x, y, descend: false }, { signal, blockedHosts });
-    if (r.info) return { info: r.info, frame: frame.main ? null : { key: frame.key, url: frame.url, inspectable: true, usable: true } };
+    let r = await runInFrame(wc, { cdp, frame, all }, pointOp, { x, y, descend: false }, { signal, blockedHosts });
+    // A point inside a closed shadow root: pointOp sees only its host.
+    r = await intoClosedRoots(cdp, frame, r, '__biclutchPoint', onObject(closedPointOp), [{ x, y }], { signal });
+    if (r.closed) closed = true;
+    const mark = closed ? { closed: true } : {};
+    if (r.deep) return { info: null, frame: { key: '', url: '', inspectable: false, usable: true }, ...mark };
+    if (r.info) return { info: r.info, frame: frame.main ? null : { key: frame.key, url: frame.url, inspectable: true, usable: true }, ...mark };
     if (!r.frame) return { info: null, frame: null };
     const child = await hitChild(cdp, frame, all.filter((f) => f.parentId === frame.frameId), signal);
     if (!child) return { info: null, frame: { key: '', url: '', name: r.name || '', inspectable: false, usable: true } };
@@ -2298,18 +3212,43 @@ async function hover(wc, target, { signal, blockedHosts = [] } = {}) {
 
 /**
  * Why a drag must not start, or '': from a password or payment field (`source`,
- * what is at the start), or while text in one is selected (`focus` from
- * focusedElement). Dropped elsewhere, its value would show in a plain field.
+ * what is at the start), or while the selection takes one in (`focus` from
+ * focusedElement), which a drag of it would carry out. Dropped elsewhere, the
+ * value would show in a plain field.
  */
 function dragRefusal(source, focus) {
   if (source && (source.redacted || policy.isSensitiveField(source))) {
     return 'The drag would start on a password or payment field, which agents cannot drag from. Those fields are for the person.';
   }
-  if (focus && focus.selection) {
-    return 'Text in a password or payment field is selected, and a drag could carry it out, so nothing was dragged. '
-      + 'Click somewhere else on the page first.';
+  if (focus && (focus.selection || focus.unchecked)) {
+    return 'The selection takes in a password or payment field (or may), and a drag could carry it out, so nothing was '
+      + 'dragged. Click some plain text or a text field on the page to clear the selection first.';
   }
   return '';
+}
+
+/**
+ * Why a drag must not end on `target` (what is at the drop point: an
+ * elementCenter or hitTest description), or '': a password or payment field,
+ * which agents never fill, would take the dropped text.
+ */
+function dropRefusal(target) {
+  if (target && (target.redacted || policy.isSensitiveField(target))) {
+    return 'The drop would land in a password or payment field, which agents cannot fill. Those fields are for the person.';
+  }
+  return '';
+}
+
+/**
+ * Why a drop at `client` (the main frame's CSS px) must not happen now, or '':
+ * what is there, looked up just before the drop, is a password or payment
+ * field, inside a frame of a blocked site, or in a frame Biclutch cannot check.
+ */
+async function dropCheck(wc, client, { signal, blockedHosts = [] } = {}) {
+  const hit = await hitTest(wc, client, { signal, blockedHosts });
+  if (hit.frame && hit.frame.usable === false) return 'The drop would land inside a frame showing a page agents cannot use, so nothing was dropped.';
+  if (hit.frame && !hit.frame.inspectable) return 'The drop would land inside an embedded frame Biclutch cannot check, so nothing was dropped.';
+  return dropRefusal(hit.info);
 }
 
 const DRAG_STEPS = 12;
@@ -2330,8 +3269,17 @@ async function drag(wc, from, to, { signal, blockedHosts = [] } = {}) {
   const noScroll = !!(from.point || to.point);
   const a = await placeOf(wc, from, { signal, blockedHosts, noScroll });
   const b = await placeOf(wc, to, { signal, blockedHosts, noScroll: true });
-  const why = dragRefusal(from.point ? from.point.info : a, await focusedElement(wc, { signal, blockedHosts }));
+  const why = dragRefusal(from.point ? from.point.info : a, await focusedElement(wc, { signal, blockedHosts }))
+    || dropRefusal(to.point ? to.point.info : b);
   if (why) throw new Error(why);
+  // The drop point in the main frame's client px, where it is looked at again
+  // just before the drop (a frame ref's own cx, cy are its frame's).
+  let client = to.point ? to.point.client : null;
+  if (!client && !splitRef(to.ref).key && Number.isFinite(b.cx) && Number.isFinite(b.cy)) client = { x: b.cx, y: b.cy };
+  if (!client) {
+    const vp = await viewport(wc, signal);
+    client = { x: b.css.x / vp.scale + vp.ox, y: b.css.y / vp.scale + vp.oy };
+  }
   await cdp.send('Input.setInterceptDrags', { enabled: true }, '', { signal });
   let data = null;
   const onMessage = (method, params) => { if (method === 'Input.dragIntercepted') data = params && params.data; };
@@ -2349,9 +3297,20 @@ async function drag(wc, from, to, { signal, blockedHosts = [] } = {}) {
     }
     for (let waited = 0; !data && waited < DRAG_START_MS; waited += 50) await sleep(50, signal);
     if (data) {
-      for (const type of ['dragEnter', 'dragOver', 'drop']) {
-        await cdp.send('Input.dispatchDragEvent', { type, x: b.css.x, y: b.css.y, data, modifiers: 0 }, '', { signal });
+      // Dropped text goes into whatever field is at the drop point: never a
+      // password or payment field, even one that moved there meanwhile.
+      const drop = async (type) => cdp.send('Input.dispatchDragEvent', { type, x: b.css.x, y: b.css.y, data, modifiers: 0 }, '', { signal });
+      let stop = await dropCheck(wc, client, { signal, blockedHosts });
+      if (!stop) {
+        await drop('dragEnter');
+        await drop('dragOver');
+        stop = await dropCheck(wc, client, { signal, blockedHosts });
       }
+      if (stop) {
+        await drop('dragCancel').catch(() => { });
+        throw new Error(stop);
+      }
+      await drop('drop');
     } else {
       await cdp.mouse('mouseMoved', b.css.x, b.css.y, { buttons: 1, signal });
     }
@@ -2496,10 +3455,15 @@ module.exports = {
   splitRef,
   frameVerdict,
   focusedElement,
+  parkFocus,
+  restoreFocus,
   keyFocusCheck,
   keyFocusRefusal,
   dragRefusal,
+  dropRefusal,
   copyKey,
+  selectAllKey,
+  keyOkInSecret,
   // page-driver's in-page code, for background-driver.js (which otherwise compiles this file again).
   inPage: {
     pageScript, snapshotOp, centerOp, focusOp, armPressOp, domClickOp, setValueOp, maskOp,

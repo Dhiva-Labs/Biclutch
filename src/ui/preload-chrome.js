@@ -13,7 +13,7 @@ const INVOKE = new Set(['omni:suggest', 'tab:star', 'shield:info', 'shield:toggl
 const ON = new Set([
   'chrome:init', 'chrome:maximized', 'chrome:focus-omni', 'chrome:blur-omni', 'chrome:find-open',
   'tabs:update', 'active:update', 'find:result', 'downloads:badge', 'toast',
-  'agent:state', 'panel:state', 'chrome:settings',
+  'agent:state', 'panel:state', 'chrome:settings', 'chrome:park-focus',
 ]);
 
 contextBridge.exposeInMainWorld('biclutch', {

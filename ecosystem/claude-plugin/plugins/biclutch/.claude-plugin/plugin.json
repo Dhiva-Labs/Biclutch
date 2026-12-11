@@ -12,6 +12,6 @@
   "license": "MIT",
   "keywords": ["biclutch", "browser", "mcp", "automation", "web"],
   "network": {
-    "hosts": ["127.0.0.1", "registry.npmjs.org"]
+    "hosts": ["127.0.0.1"]
   }
 }

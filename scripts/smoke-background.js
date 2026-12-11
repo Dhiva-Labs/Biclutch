@@ -36,6 +36,22 @@ const SHOP_PAGE = `<!doctype html>
   <p id="out"></p>
 </body></html>`;
 
+// A "Next page" button with a nearly transparent frame from another site
+// on top of it; with `hide`, the page also hides the frame from
+// elementFromPoint, as a hostile page could.
+const FRAMED_PAGE = (frameUrl, hide) => `<!doctype html>
+<html><head><meta charset="utf-8"><title>Framed</title></head>
+<body style="margin:0">
+  <button id="next" style="position:absolute;left:20px;top:20px;width:300px;height:80px" onclick="fetch('/hit?next')">Next page</button>
+  <iframe src="${frameUrl}" style="position:absolute;left:20px;top:20px;width:300px;height:80px;border:0;opacity:0.01"></iframe>
+  ${hide ? "<script>Document.prototype.elementFromPoint = function () { return document.getElementById('next'); };</script>" : ''}
+</body></html>`;
+
+const FRAME_PAGE = `<!doctype html><body style="margin:0">
+  <button style="width:300px;height:80px" onclick="fetch('/hit?frame-click')">Delete my account</button>
+  <script>document.addEventListener('mousedown', () => fetch('/hit?frame-mousedown'));</script>
+</body>`;
+
 function freePort() {
   return new Promise((resolve, reject) => {
     const s = net.createServer();
@@ -67,9 +83,24 @@ module.exports = async function backgroundSmoke(ctx, { t, w, settle, waitLoad, s
   const allowBefore = process.env.BICLUTCH_OBSCURA_ALLOW_PRIVATE;
   process.env.BICLUTCH_OBSCURA_ALLOW_PRIVATE = '1';
 
+  // What the framed pages saw: a press in the frame, a click on the button under it.
+  const hits = [];
   const site = http.createServer((req, res) => {
     const signedIn = /(?:^|;\s*)sid=abc123(?:;|$)/.test(req.headers.cookie || '');
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (req.url.startsWith('/hit?')) {
+      hits.push(req.url.slice(5));
+      res.end('ok');
+      return;
+    }
+    if (req.url.startsWith('/framed')) {
+      res.end(FRAMED_PAGE(`http://localhost:${req.socket.localPort}/frame`, req.url.includes('hide')));
+      return;
+    }
+    if (req.url.startsWith('/frame')) {
+      res.end(FRAME_PAGE);
+      return;
+    }
     res.end(req.url.startsWith('/shop') ? SHOP_PAGE : HOME_PAGE(signedIn));
   });
   await new Promise((r) => site.listen(0, '127.0.0.1', r));
@@ -209,6 +240,30 @@ module.exports = async function backgroundSmoke(ctx, { t, w, settle, waitLoad, s
         if (second) await call('release_tab', { tabId: second });
         agents.takeBack(tab, 'person');
         w.tabs.close(tab.id);
+      }
+    });
+
+    await t('background: a click never lands in a frame on top of the element: refused, or a click on the element itself', async () => {
+      const framed = await openBackground(`${base}/framed`);
+      try {
+        await callOk('wait_for', { tabId: framed, text: 'Next page', timeoutMs: 5000 });
+        await settle(500);
+        hits.length = 0;
+        const s1 = text(await callOk('snapshot', { tabId: framed }));
+        const refused = await call('click', { tabId: framed, ref: refOf(s1, /button "Next page"/) });
+        if (!refused.isError || !/embedded frame/.test(text(refused))) throw new Error('not refused: ' + text(refused));
+        await settle(400);
+        if (hits.length) throw new Error('something was pressed: ' + hits.join(', '));
+        // The page hides its frame from elementFromPoint: the engine still says it has one.
+        await callOk('navigate', { tabId: framed, url: `${base}/framed?hide` });
+        await settle(500);
+        const s2 = text(await callOk('snapshot', { tabId: framed }));
+        const clicked = text(await callOk('click', { tabId: framed, ref: refOf(s2, /button "Next page"/) }));
+        await settle(400);
+        if (hits.some((h) => h.startsWith('frame'))) throw new Error('the frame was pressed: ' + hits.join(', ') + '\n' + clicked);
+        if (hits.join(',') !== 'next') throw new Error('the button was not clicked once: ' + hits.join(', '));
+      } finally {
+        await call('release_tab', { tabId: framed });
       }
     });
 

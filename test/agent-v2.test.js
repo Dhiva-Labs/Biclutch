@@ -204,7 +204,7 @@ describe('policy.checkUploadPath', () => {
     const linked = (dir) => (dir === '/home/ada/.aws' ? ['/home/ada/dotfiles/aws/credentials'] : []);
     const opts = { ...linux, realpath, linked };
     for (const [p, why] of [
-      ['/home/ada/dotfiles/ssh/id_ed25519', /~\/\.ssh/], ['/home/ada/dotfiles/netrc', /~\/\.netrc/],
+      ['/home/ada/dotfiles/ssh/known_hosts', /~\/\.ssh/], ['/home/ada/dotfiles/netrc', /~\/\.netrc/],
       ['/home/ada/dotfiles/aws/credentials', /~\/\.aws/],
     ]) {
       assert.equal(policy.checkUploadPath(p, linux).ok, true, `${p} without the resolvers`);
@@ -300,7 +300,11 @@ describe('key combinations', () => {
 
   test('pressKey sends a combination with modifiers, and refuses browser shortcuts before sending anything', async () => {
     const events = [];
-    const wc = { isDestroyed: () => false, isLoading: () => false, sendInputEvent: (e) => events.push(e) };
+    // Nothing in particular has focus (Control+A looks: a password field would refuse it).
+    const wc = {
+      isDestroyed: () => false, isLoading: () => false, getURL: () => 'https://shop.example/', sendInputEvent: (e) => events.push(e),
+      executeJavaScriptInIsolatedWorld: async () => ({ ok: true, value: { none: true, selection: false } }),
+    };
     assert.deepStrictEqual(await driver.pressKey(wc, 'control+a', { settleMs: 0 }), { key: 'Control+A' });
     assert.deepStrictEqual(events, [
       { type: 'keyDown', keyCode: 'A', modifiers: ['control'] }, { type: 'keyUp', keyCode: 'A', modifiers: ['control'] },
@@ -1051,21 +1055,22 @@ describe('dialogs through the tools', () => {
 
 describe('list_downloads and bring_to_front', () => {
   test('list_downloads shows only downloads caused by agent tabs, optionally for one tab', async () => {
+    const ts = Date.now();
     const records = [
-      { filename: 'report.txt', size: 360, received: 360, state: 'done', path: '/dl/report.txt', tabId: 7, byAgent: true },
-      { filename: 'mine.zip', size: 10, state: 'done', path: '/dl/mine.zip', tabId: 7, byAgent: false },
-      { filename: 'big.iso', size: 4 * 1024 * 1024, received: 1024 * 1024, state: 'running', path: '/dl/big.iso', tabId: 9, byAgent: true },
-      { filename: 'old.pdf', size: 1, state: 'done', path: '/dl/old.pdf' },
+      { filename: 'report.txt', size: 360, received: 360, state: 'done', path: '/dl/report.txt', tabId: 7, byAgent: true, ts },
+      { filename: 'mine.zip', size: 10, state: 'done', path: '/dl/mine.zip', tabId: 7, byAgent: false, ts },
+      { filename: 'big.iso', size: 4 * 1024 * 1024, received: 1024 * 1024, state: 'running', path: '/dl/big.iso', tabId: 9, byAgent: true, ts },
+      { filename: 'old.pdf', size: 1, state: 'done', path: '/dl/old.pdf', ts },
     ];
     const { call } = setupTools({ options: { downloads: { list: () => records } } });
     assert.equal(textOf(await call('list_downloads', {})), [
-      'Downloads caused by tabs you could use (newest first):',
+      'Downloads by agents in this run of Biclutch (newest first):',
       '- "report.txt" (360 B, finished, from tab 7) saved to /dl/report.txt',
       '- "big.iso" (4.0 MB, downloading, 25%, from tab 9) saved to /dl/big.iso',
     ].join('\n'));
     assert.equal(textOf(await call('list_downloads', { tabId: 9 })),
-      'Downloads from tab 9 caused by tabs you could use (newest first):\n- "big.iso" (4.0 MB, downloading, 25%) saved to /dl/big.iso');
-    assert.equal(textOf(await call('list_downloads', { tabId: 3 })), 'No downloads from tab 3 were caused by tabs you could use.');
+      'Downloads from tab 9 by agents in this run of Biclutch (newest first):\n- "big.iso" (4.0 MB, downloading, 25%) saved to /dl/big.iso');
+    assert.equal(textOf(await call('list_downloads', { tabId: 3 })), 'No downloads from tab 3 by agents in this run of Biclutch.');
     const none = setupTools({ bridgeExtra: { ctx: {} } });
     await assert.rejects(none.call('list_downloads', {}), /not available/);
     const fromCtx = setupTools({ bridgeExtra: { ctx: { dl: { list: () => records.slice(0, 1) } } } });
@@ -1324,12 +1329,17 @@ describe('page-driver in frames', () => {
     assert.equal(keys().length, 2);
     const focus = await driver.focusedElement(wc, opts);
     assert.deepStrictEqual([focus.frame.key, focus.info.name, focus.info.redacted], ['f1', 'Frame search', false]);
-    // In its password field: Control+A selects, copy and cut are refused.
+    // In its password field: copy and cut are refused, and so is every key
+    // but Tab, Escape and Enter (selecting, deleting, typing a space).
     other.doc.activeElement = other.doc.getElementById('pw');
-    await driver.pressKey(wc, 'Control+A', { ...opts, settleMs: 0 });
-    for (const key of ['Control+C', 'Control+X', 'Meta+C']) {
+    for (const key of ['Control+C', 'Control+X', 'Meta+C', 'Shift+Delete', 'Control+Shift+X', 'Alt+Control+X']) {
       await assert.rejects(driver.pressKey(wc, key, { ...opts, settleMs: 0 }), /would copy from a password or payment field/, key);
     }
+    for (const key of ['Control+A', 'Shift+ArrowLeft', 'Space', 'Backspace', 'Delete', 'Shift+Enter', 'Control+Z']) {
+      await assert.rejects(driver.pressKey(wc, key, { ...opts, settleMs: 0 }), /in a password or payment field, so .* was not pressed/, key);
+    }
+    assert.equal(keys().length, 2);
+    await driver.pressKey(wc, 'Tab', { ...opts, settleMs: 0 });
     assert.equal(keys().length, 4);
     // A focused frame element that matches no frame in the tree cannot be checked.
     main.doc.activeElement = main.el('iframe', {}, {});
@@ -1350,7 +1360,7 @@ describe('page-driver in frames', () => {
     blocked.doc.activeElement = blocked.body.children[0];
     await assert.rejects(driver.pressKey(wc, 'Enter', { ...opts, settleMs: 0 }), /inside a frame showing a page agents cannot use/);
     assert.ok(Date.now() - started < 1000, `took ${Date.now() - started} ms`);
-    // Without frames, keys other than copy and cut never look.
+    // Without frames, the keys a password field allows (Tab, Escape, Enter) never look.
     wc.mainFrame = { framesInSubtree: [{}] };
     assert.equal(await driver.keyFocusCheck(wc, driver.parseKey('Enter'), opts), '');
   });
@@ -1388,7 +1398,7 @@ describe('page-driver in frames', () => {
     // Focus (with its text selected, as far as can be told) in the frame's password field.
     frames.MAIN.page.doc.activeElement = frames.OOP.owner;
     other.doc.activeElement = other.doc.getElementById('pw');
-    await assert.rejects(driver.drag(wc, { ref: 'f1:e1' }, { ref: 'f1:e2' }, opts), /Text in a password or payment field is selected/);
+    await assert.rejects(driver.drag(wc, { ref: 'f1:e1' }, { ref: 'f1:e2' }, opts), /The selection takes in a password or payment field/);
     assert.deepStrictEqual(sent(), []);
     assert.equal(driver.dragRefusal({ tag: 'input', type: 'text', autocomplete: 'cc-number' }, null).length > 0, true);
     assert.equal(driver.dragRefusal({ tag: 'div', role: 'listitem', name: 'Report' }, { info: null, selection: false }), '');
@@ -1446,7 +1456,11 @@ describe('page-driver by position', () => {
       capturePage: async () => ({ isEmpty: () => false, getSize: () => ({ width: 800, height: 400 }), toJPEG: () => Buffer.from('jpg') }),
     };
     await assert.rejects(driver.pointAt(wc, 10, 10), /Take a screenshot of this tab first/);
+    // The screenshot needs the DevTools connection; the point is then looked up without it.
+    wc.debugger = new FakeDebugger({ handlers: { 'DOM.getDocument': () => ({ root: { nodeId: 1, backendNodeId: 1, nodeType: 9, children: [] } }) } });
+    await cdpTab.attach(wc, { signal: new AbortController().signal });
     await driver.screenshot(wc);
+    cdpTab.detach(wc);
     const point = await driver.pointAt(wc, 400, 200);
     // The 800 px image shows the 400 CSS px viewport.
     assert.deepStrictEqual(point.css, { x: 200, y: 100 });

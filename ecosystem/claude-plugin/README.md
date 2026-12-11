@@ -22,7 +22,7 @@ It holds one plugin, `biclutch`, which gives Claude Code:
   **Browse | Agents** switch in the toolbar, or press Ctrl+Shift+M
   (Cmd+Shift+M on a Mac).
 - **Node.js 18 or later**, so that Claude Code can start the connection with
-  `npx`.
+  `node`.
 - **Claude Code** with plugin support.
 
 ## Install
@@ -71,12 +71,19 @@ alone while it reads.
 
 ## How the connection works
 
-The plugin runs `npx -y biclutch-mcp`, a small stdio bridge published on npm
-as [`biclutch-mcp`](https://www.npmjs.com/package/biclutch-mcp). For each
-message it reads Biclutch's `settings.json` for this install's port and
-connection token, and forwards the message to Biclutch on `127.0.0.1` only.
+The plugin starts its own copy of a small stdio bridge, the same code as the
+npm package [`biclutch-mcp`](https://www.npmjs.com/package/biclutch-mcp),
+with `node` from the plugin's `server/` folder. It never uses `npx`: Claude
+Code starts plugin servers in the folder you work in, and there `npx` would
+run whatever `biclutch-mcp` that folder provides. For each message the bridge
+reads Biclutch's `settings.json` for this install's port and connection token,
+and forwards the message to Biclutch on `127.0.0.1` only, never through a
+proxy.
 
 - Your token is never written into Claude Code's config or onto a command line.
+- Before the token is sent, the program on Biclutch's port must prove that it
+  knows the token. If it cannot (an older Biclutch, or another program left on
+  the port after Biclutch crashed), nothing is sent.
 - If Biclutch is not running in Browse with agents mode, the bridge sends
   nothing anywhere and answers with a message asking you to turn it on. When
   that happens as the session starts, Claude Code marks the server as failed
@@ -131,13 +138,14 @@ session with the same `CLAUDE_CONFIG_DIR`, and the next run tries again.
   `claude mcp remove biclutch` (run it in the same folder if you added it
   without `--scope user`), or uninstall this plugin.
 - **The server fails to start**: check that `node --version` prints 18 or
-  later and that `npx` is on the `PATH` Claude Code starts with, then
+  later and that `node` is on the `PATH` Claude Code starts with, then
   reconnect it as described above.
-- **The first start times out**: `npx` downloads `biclutch-mcp` the first
-  time. Fetch it once in a shell with `npx -y biclutch-mcp --version` (it
-  prints the version and exits), then reconnect the server as described above.
-  Or start Claude Code with a startup timeout above the 30-second default, for
-  example `MCP_TIMEOUT=90000 claude`.
+- **"Biclutch must be updated or restarted before it can connect."**: the
+  Biclutch that is running is older than this plugin. Update Biclutch, or quit
+  and reopen it if you just updated.
+- **"The program on Biclutch's port did not prove it is Biclutch"**: the token
+  was not sent. Quit and reopen Biclutch; if the port is taken, it moves to a
+  new one and makes a new token.
 
 ## License
 

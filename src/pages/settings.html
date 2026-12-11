@@ -127,8 +127,19 @@
         <select id="asProvider"></select>
       </div>
       <div class="row" id="asBaseUrlRow" hidden>
-        <div class="grow"><div class="label">Base URL</div><div class="sub" id="asBaseUrlSub"></div></div>
+        <div class="grow">
+          <div class="label">Base URL</div><div class="sub" id="asBaseUrlSub"></div>
+          <div class="sub multiline warn" id="asBaseUrlPlain" hidden>This address isn't encrypted (http://), so your chats, the pages the assistant reads and any API key can be read on the network.</div>
+        </div>
         <input type="url" id="asBaseUrl" class="wide" spellcheck="false" autocomplete="off">
+      </div>
+      <div class="row" id="asLocalRow" hidden>
+        <div class="grow">
+          <div class="label">Server on this computer</div>
+          <div class="sub multiline warn">Whatever program answers at this address runs the assistant. It gets your chats and the pages the assistant reads, and it decides what the assistant does, including opening and reading sites you're signed in to. When your server isn't running, any program on this computer can take its place. Use this only with a server you run yourself.</div>
+          <div class="sub status" id="asLocalStatus"></div>
+        </div>
+        <button type="button" id="asLocalConfirm" class="small primary" hidden>I run this server</button>
       </div>
       <div class="row">
         <div class="grow">
@@ -178,7 +189,7 @@
         <div class="grow"><div class="sub status bad" id="asError"></div></div>
       </div>
       <div class="row">
-        <div class="grow"><div class="sub multiline">Your API key stays on this computer and goes only to the provider you choose. The assistant uses only tabs you hand over and never sees passwords.</div></div>
+        <div class="grow"><div class="sub multiline">The provider you choose gets your messages and the page text and screenshots the assistant reads, and decides what the assistant does. Your API key goes only to that provider. The assistant works in tabs you hand over and in tabs it or another connected agent opens, where your sign-ins apply. It never sees passwords or cookies.</div></div>
       </div>
     </div>
 
@@ -249,6 +260,10 @@
           <a id="updateLink" class="small-link" target="_blank" rel="noopener noreferrer" hidden>See what's new</a>
         </div>
         <label class="switch"><input type="checkbox" id="updateCheck"><span class="knob"></span></label>
+      </div>
+      <div class="row">
+        <div class="grow"><div class="label">Spellcheck</div><div class="sub multiline">Turning it on downloads dictionaries for your language from Google.</div></div>
+        <label class="switch"><input type="checkbox" id="spellcheck"><span class="knob"></span></label>
       </div>
       <div class="row">
         <div class="grow"><div class="label">Clear browsing data</div><div class="sub">Cache, cookies and site data, history</div></div>

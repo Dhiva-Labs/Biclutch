@@ -36,6 +36,11 @@ function fakeSession(jar) {
   };
 }
 
+/** The same cookies as the DevTools protocol reports them (Storage.getCookies), none partitioned. */
+function jarOf(list) {
+  return async () => list.map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path || '/' }));
+}
+
 function fakeCdp() {
   const sent = [];
   return {
@@ -161,7 +166,7 @@ describe('collectCookies', () => {
 
   test('copies the url\'s cookies plus the rest of its site, and nothing else', async () => {
     const ses = fakeSession(jar);
-    const cookies = await st.collectCookies(ses, 'https://mail.example.com/inbox');
+    const cookies = await st.collectCookies(ses, 'https://mail.example.com/inbox', { cookieJar: jarOf(jar) });
     assert.deepStrictEqual(cookies.map((c) => c.name).sort(), ['host', 'sso', 'wide']);
     assert.deepStrictEqual(ses.calls[0], { url: 'https://mail.example.com/inbox' });
     const host = cookies.find((c) => c.name === 'host');
@@ -177,12 +182,12 @@ describe('collectCookies', () => {
       electronCookie({ name: 'bbc', domain: '.bbc.co.uk', hostOnly: false }),
       electronCookie({ name: 'shop', domain: 'shop.co.uk' }),
     ];
-    const gh = await st.collectCookies(fakeSession(suffixJar), 'https://github.io/');
+    const gh = await st.collectCookies(fakeSession(suffixJar), 'https://github.io/', { cookieJar: jarOf(suffixJar) });
     assert.deepStrictEqual(gh.map((c) => c.name), ['own']);
-    const uk = await st.collectCookies(fakeSession(suffixJar), 'https://co.uk/');
+    const uk = await st.collectCookies(fakeSession(suffixJar), 'https://co.uk/', { cookieJar: jarOf(suffixJar) });
     assert.deepStrictEqual(uk.map((c) => c.name), []);
     // A real site under the suffix keeps its own subdomains, and only those.
-    const alice = await st.collectCookies(fakeSession(suffixJar), 'https://www.alice.github.io/');
+    const alice = await st.collectCookies(fakeSession(suffixJar), 'https://www.alice.github.io/', { cookieJar: jarOf(suffixJar) });
     assert.deepStrictEqual(alice.map((c) => c.name), ['alice']);
   });
 
@@ -271,7 +276,8 @@ describe('localStorage', () => {
   });
 
   test('collectSession without a tab copies cookies only', async () => {
-    const out = await st.collectSession({ session: fakeSession([electronCookie()]), url: 'https://example.com/a' });
+    const cookies = [electronCookie()];
+    const out = await st.collectSession({ session: fakeSession(cookies), url: 'https://example.com/a', cookieJar: jarOf(cookies) });
     assert.strictEqual(out.origin, 'https://example.com');
     assert.strictEqual(out.site, 'example.com');
     assert.strictEqual(out.cookies.length, 1);
@@ -435,9 +441,11 @@ describe('electronCookiesFor (take over)', () => {
   test('copyCookiesBack sets the site\'s cookies in the session, counts refusals, and never removes any', async () => {
     const set = [];
     const removed = [];
+    const own = [electronCookie({ name: 'sid', domain: '.example.com', hostOnly: false }), electronCookie({ name: 'x', domain: 'other.test' })];
+    const cookieJar = jarOf(own);
     const session = {
       cookies: {
-        async get() { return [electronCookie({ name: 'sid', domain: '.example.com', hostOnly: false }), electronCookie({ name: 'x', domain: 'other.test' })]; },
+        async get() { return own; },
         async set(details) {
           if (details.name === 'refused') throw new Error('Failed to set cookie');
           set.push(details);
@@ -446,13 +454,13 @@ describe('electronCookiesFor (take over)', () => {
       },
     };
     const jar = [engineCookie({ name: 'sid' }), engineCookie({ name: 'refused' }), engineCookie({ name: 'track', domain: 'ads.example' })];
-    assert.deepStrictEqual(await st.copyCookiesBack(session, jar, 'https://example.com/'), { copied: 1, failed: 1 });
+    assert.deepStrictEqual(await st.copyCookiesBack(session, jar, 'https://example.com/', { cookieJar }), { copied: 1, failed: 1 });
     assert.deepStrictEqual(set.map((d) => [d.name, d.domain]), [['sid', 'example.com']]);
     assert.deepStrictEqual(removed, []);
     await assert.rejects(st.copyCookiesBack(null, jar, 'https://example.com/'), /no browser session/);
     await assert.rejects(st.copyCookiesBack(session, jar, 'file:///etc/passwd'), /http and https/);
     const ac = new AbortController();
     ac.abort(new Error('stopped'));
-    await assert.rejects(st.copyCookiesBack(session, jar, 'https://example.com/', { signal: ac.signal }), /stopped/);
+    await assert.rejects(st.copyCookiesBack(session, jar, 'https://example.com/', { signal: ac.signal, cookieJar }), /stopped/);
   });
 });

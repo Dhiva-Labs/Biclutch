@@ -72,8 +72,9 @@ test('youtube host matching covers subdomains and embeds only', () => {
 test('redirect stand-ins are served from biclutch-res:// with their real bytes', () => {
   const b = blocker();
   const js = b.stubUrl('data:application/javascript,window.google_ad_status%20%3D%201%3B');
-  assert.equal(js, b.stubUrl('data:application/javascript,window.google_ad_status%20%3D%201%3B'), 'stable id');
-  assert.match(js, /^biclutch-res:\/\/stub\/\d+$/);
+  // A new unguessable id for every redirect (test/r3-asks.test.js covers serving).
+  assert.notEqual(js, b.stubUrl('data:application/javascript,window.google_ad_status%20%3D%201%3B'), 'fresh id');
+  assert.match(js, /^biclutch-res:\/\/stub\/[0-9a-f]{32}$/);
   const gif = b.stubUrl('data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7');
   assert.notEqual(gif, js);
   assert.equal(b.stubUrl('not a data url'), null);

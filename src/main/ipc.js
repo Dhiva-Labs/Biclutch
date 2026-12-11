@@ -12,6 +12,17 @@ const { createClients } = require('./agent/clients');
 const { cleanPrivacyPatch } = require('./hardening');
 
 const MODES = new Set(['browse', 'agents']);
+// "Clear browsing data > Cookies" and the shield's "Clear cookies & site
+// data" call clearStorageData() with no list of storage types: Electron then
+// clears every kind, including ones a list can't name (origin-private files,
+// extra storage buckets from navigator.storageBuckets), so no copy of a
+// tracking ID is left to bring the others back. The HTTP cache is separate.
+// Chromium can't clear one origin's sessionStorage, and the shield reloads
+// the same tab, which keeps it: the shield empties it from this isolated
+// world (the page's scripts can't replace clear() there), waiting at most
+// SESSION_CLEAR_MS, since Electron holds such calls while a page loads.
+const SESSION_CLEAR_WORLD = 1779;
+const SESSION_CLEAR_MS = 1500;
 const MODE_TOASTS = {
   browse: 'Agents are off. Biclutch is in Just browse mode.',
   agents: 'Agents are on.',
@@ -86,10 +97,17 @@ function registerIpc(ctx) {
     return true;
   }
 
+  /** In Just browse the assistant stops its runs and closes its panels (host.js modeChanged). */
+  function assistantModeChanged() {
+    if (!assistant || typeof assistant.modeChanged !== 'function') return;
+    try { assistant.modeChanged(); } catch (err) { console.error('[mode] assistant:', err.message); }
+  }
+
   /**
    * Just browse or Browse with agents, from the toolbar switch, the menus or
    * Ctrl+Shift+M. Saves settings.mode, starts or stops the agent connection
-   * (Just browse takes every tab back and stops the background engine), and
+   * (Just browse takes every tab back and stops the background engine, and
+   * the assistant stops and closes its panels), and
    * tells `w` (the window it came from, else the focused one) with a toast.
    * agent:state carries the new mode to every window. Resolves status().
    */
@@ -99,6 +117,7 @@ function registerIpc(ctx) {
     stores.settings.set({ mode });
     stores.settings.flush();
     await agents.applyMode();
+    assistantModeChanged();
     if (menus && typeof menus.syncMode === 'function') menus.syncMode();
     // A later switch already changed it again: that one tells the person.
     if (stores.settings.get().mode !== mode || before === mode) return agents.status();
@@ -235,10 +254,28 @@ function registerIpc(ctx) {
     const w = requireChrome(event);
     const t = w.tabs.active;
     if (!t) return null;
-    const site = await clearSiteData(t.wc.session, t.wc.getURL());
-    if (site) t.wc.reload();
+    const url = t.wc.getURL();
+    // The site's cookies and every kind of storage of the page's origin
+    // (sitedata.js names no storage types), then its sessionStorage.
+    const site = await clearSiteData(t.wc.session, url);
+    if (!site) return site;
+    await emptySessionStorage(t.wc);
+    t.wc.reload();
     return site;
   });
+
+  /** Empties the main frame's sessionStorage (see SESSION_CLEAR_WORLD); never throws or hangs. */
+  function emptySessionStorage(wc) {
+    let call;
+    try {
+      call = Promise.resolve(wc.executeJavaScriptInIsolatedWorld(SESSION_CLEAR_WORLD, [{ code: 'try { sessionStorage.clear(); } catch (e) { }' }]));
+    } catch {
+      return Promise.resolve();
+    }
+    let timer;
+    const late = new Promise((resolve) => { timer = setTimeout(resolve, SESSION_CLEAR_MS); });
+    return Promise.race([call.catch(() => { }), late]).finally(() => clearTimeout(timer));
+  }
 
   ipcMain.on('find:start', (event, { text, forward, first }) => {
     const w = requireChrome(event);
@@ -400,6 +437,7 @@ function registerIpc(ctx) {
     stores.settings.set({ mode });
     stores.settings.flush();
     await agents.applyMode();
+    assistantModeChanged();
     if (menus && typeof menus.syncMode === 'function') menus.syncMode();
     return agents.connectionInfo();
   });
@@ -506,9 +544,11 @@ function registerIpc(ctx) {
   ipcMain.handle('pages:bookmarks', (event) => { requirePages(event); return stores.bookmarks.list(); });
   ipcMain.handle('pages:bookmark-delete', (event, idOrUrl) => { requirePages(event); return stores.bookmarks.remove(idOrUrl); });
 
-  ipcMain.handle('pages:downloads', (event) => { requirePages(event); return dl.list(); });
-  ipcMain.handle('pages:download-action', (event, { id, action }) => { requirePages(event); return dl.action(id, action); });
-  ipcMain.handle('pages:downloads-clear', (event) => { requirePages(event); dl.clearFinished(); return true; });
+  // The page's own session: a private window's downloads page lists, acts on
+  // and clears that window's downloads, and no other page sees them.
+  ipcMain.handle('pages:downloads', (event) => { requirePages(event); return dl.list({ session: event.sender.session }); });
+  ipcMain.handle('pages:download-action', (event, { id, action }) => { requirePages(event); return dl.action(id, action, { session: event.sender.session }); });
+  ipcMain.handle('pages:downloads-clear', (event) => { requirePages(event); dl.clearFinished({ session: event.sender.session }); return true; });
 
   ipcMain.handle('pages:top-sites', (event) => { requirePages(event); return stores.history.topSites(8); });
   ipcMain.handle('pages:stats', (event) => {
@@ -545,7 +585,8 @@ function registerIpc(ctx) {
     requirePages(event);
     const ses = event.sender.session;
     if (what.cache) await ses.clearCache();
-    if (what.cookies) await ses.clearStorageData({ storages: ['cookies', 'localstorage', 'indexdb', 'serviceworkers', 'cachestorage'] });
+    // Cookies and every kind of site storage (see the note at the top).
+    if (what.cookies) await ses.clearStorageData();
     if (what.history) stores.history.clear();
     return true;
   });

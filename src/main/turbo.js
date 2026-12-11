@@ -1,7 +1,14 @@
 'use strict';
 
 // Turbo download: multi-connection segmented HTTP downloader with resume.
-// Pure Node module (global fetch) — unit tested against a local server.
+// Pure Node module, unit tested against a local server. In the app every
+// request goes through the tab's session (opts.fetch, session.fetch from
+// downloads.js), so Secure DNS, the proxy and the session's cookie rules
+// apply as for any other request; Node's global fetch is only the default
+// for tests. Only http(s) addresses are fetched (session.fetch also reads
+// file: and Biclutch's own pages); where the response names its final URL
+// (Node's fetch does, session.fetch doesn't), that must be http(s) too.
+// downloads.js keeps session.fetch's redirects off internal pages.
 
 const fs = require('fs');
 const path = require('path');
@@ -10,6 +17,11 @@ const { EventEmitter } = require('events');
 const MIN_SPLIT_SIZE = 8 * 1024 * 1024; // don't split below 8 MB
 const PROGRESS_INTERVAL = 200;
 
+/** True for an http: or https: address. */
+function isWebUrl(url) {
+  try { return /^https?:$/.test(new URL(String(url)).protocol); } catch { return false; }
+}
+
 class TurboDownload extends EventEmitter {
   constructor(url, destPath, opts = {}) {
     super();
@@ -17,6 +29,7 @@ class TurboDownload extends EventEmitter {
     this.destPath = destPath;
     this.metaPath = destPath + '.biclutchdl';
     this.headers = opts.headers || {};
+    this._fetch = typeof opts.fetch === 'function' ? opts.fetch : (input, init) => fetch(input, init);
     this.maxSegments = Math.max(1, Math.min(16, opts.segments || 6));
     this.state = 'pending'; // running | paused | done | cancelled | error
     this.size = 0;
@@ -31,11 +44,31 @@ class TurboDownload extends EventEmitter {
     this.speed = 0;
   }
 
+  /** A web request for this download: http(s) only (also after redirects, when the response says where it ended). */
+  async _get(init) {
+    if (!isWebUrl(this.url)) throw new Error('Only web addresses can be downloaded');
+    const res = await this._fetch(this.url, init);
+    if (res && res.url && !isWebUrl(res.url)) {
+      try { await res.body?.cancel(); } catch { /* closed */ }
+      throw new Error('Only web addresses can be downloaded');
+    }
+    return res;
+  }
+
   async _probe() {
-    const res = await fetch(this.url, {
-      headers: { ...this.headers, Range: 'bytes=0-0' },
-      redirect: 'follow',
-    });
+    // Aborted by pause() and cancel() like the segments' requests.
+    const ac = new AbortController();
+    this._aborts.add(ac);
+    let res;
+    try {
+      res = await this._get({
+        headers: { ...this.headers, Range: 'bytes=0-0' },
+        redirect: 'follow',
+        signal: ac.signal,
+      });
+    } finally {
+      this._aborts.delete(ac);
+    }
     const ok = res.status === 206;
     let size = 0;
     if (ok) {
@@ -110,9 +143,18 @@ class TurboDownload extends EventEmitter {
         this.segments = probe.ranges ? this._plan(probe.size) : [{ start: 0, end: probe.size ? probe.size - 1 : Infinity, done: 0, whole: true }];
       }
       this.received = this.segments.reduce((a, s) => a + s.done, 0);
+      // Paused or cancelled while the size was asked: no file, no more requests.
+      if (this.state !== 'running') return this.state;
 
       fs.mkdirSync(path.dirname(this.destPath), { recursive: true });
-      this._fh = await fs.promises.open(this.destPath, resume ? 'r+' : 'w');
+      const fh = await fs.promises.open(this.destPath, resume ? 'r+' : 'w');
+      if (this.state !== 'running') {
+        // Paused or cancelled while the file was being opened; a cancel found no file to delete then.
+        try { await fh.close(); } catch { /* closed */ }
+        if (this.state === 'cancelled') { try { fs.unlinkSync(this.destPath); } catch { /* gone */ } }
+        return this.state;
+      }
+      this._fh = fh;
 
       await Promise.all(this.segments.map((seg) => this._runSegment(seg)));
 
@@ -144,7 +186,7 @@ class TurboDownload extends EventEmitter {
     try {
       const headers = { ...this.headers };
       if (!seg.whole) headers.Range = `bytes=${from}-${seg.end}`;
-      const res = await fetch(this.url, { headers, redirect: 'follow', signal: ac.signal });
+      const res = await this._get({ headers, redirect: 'follow', signal: ac.signal });
       if (!seg.whole && res.status !== 206) throw new Error(`expected 206, got ${res.status}`);
       if (seg.whole && !res.ok) throw new Error(`HTTP ${res.status}`);
       const reader = res.body.getReader();
@@ -193,4 +235,4 @@ class TurboDownload extends EventEmitter {
   }
 }
 
-module.exports = { TurboDownload, MIN_SPLIT_SIZE };
+module.exports = { TurboDownload, MIN_SPLIT_SIZE, isWebUrl };

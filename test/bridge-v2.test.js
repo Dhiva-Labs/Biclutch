@@ -221,7 +221,13 @@ function setup({ engine = fakeEngine(), session = fakeSession(), saved = {}, win
   const [win, other] = wins || [fakeWin(), fakeWin()];
   const wm = { windows: [win, other], focused: () => win, create() { throw new Error('no new windows in tests'); } };
   const bridge = new AgentBridge({
-    wm, stores: { settings }, product: { name: 'Biclutch', version: '0.0.0' }, defaultSession: session, backgroundEngine: engine,
+    wm,
+    stores: { settings },
+    product: { name: 'Biclutch', version: '0.0.0' },
+    defaultSession: session,
+    backgroundEngine: engine,
+    // The session's cookies as the DevTools protocol reports them (none partitioned here).
+    cookieJar: async () => session.jar.map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path || '/' })),
   });
   // No real MCP server: share() only needs to see one.
   bridge.server = { port: 0, stop: async () => { } };
@@ -632,7 +638,7 @@ describe('promote (bring_to_front)', () => {
       const { signal } = bridge.requireTab(id);
       const res = await bridge.promote(id);
       const tab = win.created[0];
-      assert.deepStrictEqual(res, { tabId: tab.id, url: 'https://shop.example/checkout', title: 'Shop' });
+      assert.deepStrictEqual(res, { tabId: tab.id, url: 'https://shop.example/checkout', title: 'Shop', signIn: true });
       assert.equal(bridge.access.get(tab.id).access, 'agent');
       assert.equal(bridge.accessOf(tab, win), 'agent');
       assert.equal(win.activeId, tab.id);
@@ -640,7 +646,7 @@ describe('promote (bring_to_front)', () => {
       assert.equal(bridge.background.has(id), false);
       assert.equal(signal.reason.message, `This background tab moved to visible tab ${tab.id}; use tabId ${tab.id}.`);
       assert.deepStrictEqual(session.set.map((d) => d.name), ['sid']);
-      assert.deepStrictEqual(win.toasts().slice(-1), ['Your agent brought a background tab here']);
+      assert.deepStrictEqual(win.toasts().slice(-1), ['Your agent brought a background tab here. Click the page to type in it.']);
       assert.ok(bridge.log.some((e) => e.tabId === tab.id && e.kind === 'access' && e.text === `Your agent brought background tab ${id} to the front`));
       // The agent goes on in the visible tab.
       assert.equal(bridge.requireTab(tab.id).kind, 'tab');
@@ -683,7 +689,7 @@ describe('promote (bring_to_front)', () => {
       assert.ok(!res.isError, textOf(res));
       assert.match(textOf(res), new RegExp(`^Tab ${tab.id} is now the active tab`));
       assert.equal(win.activeId, tab.id);
-      assert.deepStrictEqual(win.toasts().slice(-1), ['Your agent brought this tab to the front']);
+      assert.deepStrictEqual(win.toasts().slice(-1), ['Your agent brought this tab forward. Click the page to type in it.']);
       assert.ok(bridge.log.some((e) => e.tabId === tab.id && e.kind === 'access' && e.text === 'Bringing the tab to the front'));
       assert.equal(bridge.access.get(tab.id).access, 'shared', 'still the person\'s shared tab');
       // Already in front: nothing changes, it still says so.
@@ -781,7 +787,7 @@ describe('pages that seem to block automated browsers', () => {
     }
   });
 
-  test('notes are added only to open_tab and navigate, never twice, and as text when the result has none', async () => {
+  test('notes are added only to open_tab, navigate and bring_to_front, never twice, and as text when the result has none', async () => {
     const { bridge, openBackground, engine, cleanup } = setup();
     try {
       await openBackground('https://shop.example/');
@@ -793,7 +799,9 @@ describe('pages that seem to block automated browsers', () => {
         { name: 'open_tab', handler: async () => { block(); return { content: [{ type: 'image', data: 'QUJD', mimeType: 'image/jpeg' }] }; } },
         snapshot,
       ]);
-      assert.equal(noted[2], snapshot, 'other tools are left as they are');
+      // Other tools are wrapped too (for the calls running on a tab), but their results get no notes.
+      assert.equal(noted[2].name, 'snapshot');
+      assert.deepStrictEqual((await noted[2].handler({}, {})).content, [{ type: 'text', text: 'Page' }], 'other tools get no notes');
       assert.deepStrictEqual((await noted[0].handler({}, {})).content, [{ type: 'text', text: `Now at x\n${BOT_BLOCK_NOTE}` }]);
       assert.deepStrictEqual((await noted[1].handler({}, {})).content, [
         { type: 'image', data: 'QUJD', mimeType: 'image/jpeg' },

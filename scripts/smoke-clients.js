@@ -185,6 +185,40 @@ module.exports = async function clientsSmoke(ctx, { t, w, settle, waitLoad, shot
       page = null;
     });
 
+    await t('clients: Connect over an old entry that holds the token leaves it in no file, backups included', async () => {
+      page = w.tabs.create('biclutch://connect');
+      await settle(300);
+      await waitLoad(page.wc);
+      await settle(300);
+      try {
+        const token = settings.get().agents.token || 'f0'.repeat(32);
+        // The HTTP form Settings > Agents offers, as a person may have added it before.
+        const httpEntry = `${JSON.stringify({ mcpServers: { other: { command: 'x' }, biclutch: { type: 'http', url: 'http://127.0.0.1:1/mcp', headers: { Authorization: `Bearer ${token}` } } } }, null, 2)}\n`;
+        fs.writeFileSync(claudeFile, httpEntry);
+        fs.writeFileSync(cursorFile, httpEntry);
+        let list = await invoke('pages:clients-connect', 'claude-code');
+        if (!row(list, 'claude-code').connected) throw new Error('claude-code: ' + JSON.stringify(row(list, 'claude-code')));
+        list = await invoke('pages:clients-connect', 'cursor');
+        if (!row(list, 'cursor').connected) throw new Error('cursor: ' + JSON.stringify(row(list, 'cursor')));
+        for (const f of [`${claudeFile}.bak`, `${cursorFile}.bak`]) {
+          if (!fs.existsSync(f)) throw new Error('no backup ' + f);
+          if (!JSON.parse(fs.readFileSync(f, 'utf8')).mcpServers.other) throw new Error('the backup lost the other server: ' + f);
+        }
+        const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+          const p = path.join(dir, e.name);
+          return e.isDirectory() ? walk(p) : e.isFile() ? [p] : [];
+        });
+        for (const f of walk(home)) {
+          if (fs.readFileSync(f, 'utf8').includes(token)) throw new Error('the token is in ' + f);
+        }
+        await invoke('pages:clients-disconnect', 'claude-code');
+        await invoke('pages:clients-disconnect', 'cursor');
+      } finally {
+        if (page && !page.wc.isDestroyed()) w.tabs.close(page.id);
+        page = null;
+      }
+    });
+
     // ---------------------------------------------------------------- mode switch
 
     const toasts = [];

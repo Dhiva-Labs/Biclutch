@@ -82,6 +82,89 @@ const CARD_PAGE = `<!doctype html><meta charset="utf-8"><title>Card</title>
 <label>Card number <input id="cc" autocomplete="cc-number" value="4111111111111111"></label>
 <label>Notes <input id="notes"></label>`;
 
+// Round 3 (docs/agent-mode.md): keys that press, other languages, drops, closed shadow roots.
+const PRESS_PAGE = `<!doctype html><meta charset="utf-8"><title>Press</title>
+<button id="del" onclick="document.getElementById('out').textContent += 'delete;'">Delete account</button>
+<label><input type="checkbox" id="agree"> I agree to the terms</label>
+<button id="pub" accesskey="s" onclick="document.getElementById('out').textContent += 'publish;'">Publish changes</button>
+<button id="buy" onclick="document.getElementById('out').textContent += 'kaufen;'">Jetzt kaufen</button>
+<textarea id="sum" aria-label="Edit summary"></textarea>
+<div id="out"></div>`;
+
+const DROP_PAGE = `<!doctype html><meta charset="utf-8"><title>Drop</title>
+<label>Notes <input id="notes" style="width:220px"></label><br><br>
+<label>Password <input id="pw" type="password" style="width:220px"></label>
+<div contenteditable="true" aria-label="Card number" style="border:1px solid #999">4242424242424242</div>
+<div role="textbox" contenteditable="true" aria-label="One-time code" style="border:1px solid #999">913377</div>`;
+
+// Review of round 3: a whole-page selection takes the fields' values with it; an ARIA code box.
+const CHECKOUT_PAGE = `<!doctype html><meta charset="utf-8"><title>Checkout</title>
+<h1>Checkout</h1><p>Please check your details. <a id="terms" href="#t">Terms</a></p>
+<label>Card number <input id="cc" autocomplete="cc-number" value="4111111111111111"></label><br>
+<label>CVV <input id="cvv" name="cvv" value="123"></label><br>
+<label>Code <input id="otp" autocomplete="one-time-code" value="987654"></label><br>
+<div id="spin" role="spinbutton" aria-label="Verification code" aria-valuenow="551234" tabindex="0"
+  style="width:200px; height:30px; background:#0f0; color:#000">551234</div>
+<label>Notes <textarea id="notes"></textarea></label>
+<div id="openhost"></div>
+<script>window.seen = []; for (const t of ['copy', 'cut', 'dragstart']) document.addEventListener(t, () => { window.seen.push(t); }, true);
+const oroot = document.getElementById('openhost').attachShadow({ mode: 'open' });
+oroot.innerHTML = '<p>Saved card</p><input autocomplete="cc-number" aria-label="Saved card number" value="5555555555554444"><p>End of saved card</p>';
+// Text selected inside the open root, across its card field, as a mouse drag over it would.
+window.selectInRoot = () => {
+  getSelection().setBaseAndExtent(oroot.firstChild.firstChild, 0, oroot.lastChild.firstChild, 3);
+  const s = getSelection();
+  return JSON.stringify({ collapsed: s.isCollapsed, type: s.type, ranges: s.rangeCount, chars: String(s).length });
+};</script>`;
+
+const SHIFT_PAGE = `<!doctype html><meta charset="utf-8"><title>Shift</title><style>body { margin: 0 }</style>
+<style>#lift { width:200px; height:40px; margin-top:20px; transition: transform 0.1s } #lift:hover { transform: translateY(-6px) }</style>
+<div id="slot"></div><button id="next" style="width:300px; height:60px">Next</button>
+<button id="lift">Save draft</button><div id="hits"></div>
+<script>
+let done = false;
+const hit = (what) => { document.getElementById('hits').textContent += what + ';'; };
+document.getElementById('next').addEventListener('click', () => hit('next'));
+document.getElementById('lift').addEventListener('click', () => hit('lift'));
+// A banner that the pointer arriving on Next brings in, pushing Next down.
+addEventListener('mousemove', (e) => {
+  if (done || !e.target || e.target.id !== 'next') return;
+  done = true;
+  const b = document.createElement('button');
+  b.textContent = 'Delete account';
+  b.style.cssText = 'width:300px; height:60px; display:block';
+  b.addEventListener('click', () => hit('delete'));
+  document.getElementById('slot').appendChild(b);
+}, true);
+</script>`;
+
+const closedPage = (portB) => `<!doctype html><meta charset="utf-8"><title>Closed</title><style>body { margin: 0; background: #fff }</style>
+<div id="host" style="position:relative; height:420px"></div>
+<div id="out"></div>
+<script>
+const root = document.getElementById('host').attachShadow({ mode: 'closed' });
+root.innerHTML = '<input id="cc" autocomplete="cc-number" value="4111111111111111" style="position:absolute; left:20px; top:20px; width:300px; height:40px; background:#0f0; color:#0f0; border:0">'
+  + '<iframe src="http://blocked.localhost:${portB}/frame?closed-blocked" style="position:absolute; left:20px; top:100px; width:300px; height:100px; border:0"></iframe>'
+  + '<iframe src="http://localhost:${portB}/frame?closed-other" style="position:absolute; left:400px; top:100px; width:300px; height:100px; border:0"></iframe>'
+  + '<button id="del" style="position:absolute; left:20px; top:250px; width:300px; height:50px">Delete account</button>'
+  + '<input id="pw" type="password" value="hunter2" style="position:absolute; left:20px; top:330px; width:300px; height:40px">';
+root.getElementById('del').addEventListener('click', () => { document.getElementById('out').textContent += 'delete;'; });
+window.focusIn = (id) => root.getElementById(id).focus();
+// Text selected inside the closed root, from the card field to the password field.
+window.selectInRoot = () => {
+  getSelection().setBaseAndExtent(root, 0, root, root.childNodes.length);
+  const s = getSelection();
+  return JSON.stringify({ collapsed: s.isCollapsed, type: s.type, ranges: s.rangeCount, chars: String(s).length });
+};
+// A control whose own label is inside its closed root.
+const action = document.createElement('div');
+action.setAttribute('role', 'button');
+action.style.cssText = 'position:absolute; left:400px; top:250px; width:300px; height:50px';
+action.attachShadow({ mode: 'closed' }).innerHTML = '<button style="width:300px; height:50px">Delete account</button>';
+action.addEventListener('click', () => { document.getElementById('out').textContent += 'action;'; });
+document.body.appendChild(action);
+</script>`;
+
 const blockedKeysPage = (portB) => `<!doctype html><meta charset="utf-8"><title>Blocked keys</title>
 <button id="mb" onclick="this.textContent = 'Main pressed'">Main button</button>
 <iframe id="bf" src="http://blocked.localhost:${portB}/keysframe" width="420" height="120"></iframe>`;
@@ -164,6 +247,7 @@ module.exports = async function agentsV2Smoke(ctx, { t, w, settle, waitLoad, sho
       '/upload': UPLOAD_PAGE, '/form': FORM_PAGE, '/canvas': CANVAS_PAGE, '/hover': HOVER_PAGE, '/drag': DRAG_PAGE,
       '/keys': KEYS_PAGE, '/dialogs': DIALOG_PAGE, '/frames': framesPage(portB), '/downloads': DOWNLOAD_PAGE,
       '/card': CARD_PAGE, '/blockedkeys': blockedKeysPage(portB), '/cover': coverPage(portB), '/fillblocked': fillBlockedPage(portB),
+      '/press': PRESS_PAGE, '/drop': DROP_PAGE, '/shift': SHIFT_PAGE, '/closed': closedPage(portB), '/checkout': CHECKOUT_PAGE,
     };
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(pages[route] || '<!doctype html><title>Blank</title><p>blank</p>');
@@ -423,9 +507,17 @@ module.exports = async function agentsV2Smoke(ctx, { t, w, settle, waitLoad, sho
       const card = refOf(s, /textbox "Card number"/);
       const notes = refOf(s, /textbox "Notes"/);
       await callOk('click', { tabId, ref: card });
-      await callOk('press_key', { tabId, key: 'Control+A' });
+      // Selecting in it is refused too (it would fill the system's selection); the person selects it here.
+      const selectAll = await call('press_key', { tabId, key: 'Control+A' });
+      if (!selectAll.isError || !/password or payment field/.test(text(selectAll))) throw new Error('Control+A: ' + text(selectAll));
+      await js('document.getElementById("cc").select()');
       const sel = await js('(() => { const c = document.getElementById("cc"); return document.activeElement.id + ":" + c.selectionStart + "-" + c.selectionEnd; })()');
       if (sel !== 'cc:0-16') throw new Error('precondition: selection ' + sel);
+      for (const key of ['Shift+Delete', 'Control+Shift+X', 'Shift+ArrowLeft', 'Backspace', 'Space']) {
+        const r = await call('press_key', { tabId, key });
+        if (!r.isError || !/password or payment field/.test(text(r))) throw new Error(`${key}: ${text(r)}`);
+      }
+      if (await js('document.getElementById("cc").value') !== '4111111111111111') throw new Error('the card field changed');
       const byRef = await call('drag', { tabId, from: card, to: notes });
       if (!byRef.isError || !/password or payment field/.test(text(byRef))) throw new Error('drag by ref: ' + text(byRef));
       const copy = await call('press_key', { tabId, key: 'Control+C' });
@@ -459,6 +551,173 @@ module.exports = async function agentsV2Smoke(ctx, { t, w, settle, waitLoad, sho
       }
       if (w.tabs.tabs.length !== tabsBefore) throw new Error('the tab count changed');
       if (settings.get().mode !== 'agents') throw new Error('the mode changed');
+    });
+
+    // ---------- round 3: keys that press, other languages, drops, page changes ----------
+    await t(P + 'Control+, Alt+ and Meta+Space on a focused "Delete account" button or "I agree" box ask; No presses nothing', async () => {
+      await go('/press');
+      const out = () => js('document.getElementById("out").textContent');
+      for (const [id, name] of [['del', 'Delete account'], ['agree', 'I agree to the terms']]) {
+        for (const key of ['Control+Space', 'Alt+Space', 'Meta+Space', 'Shift+Space']) {
+          await js(`document.getElementById(${JSON.stringify(id)}).focus()`);
+          const { ask, result } = await answer(call('press_key', { tabId, key }), false);
+          if (ask.text !== `press ${key} on “${name}”`) throw new Error('question: ' + ask.text);
+          if (!result.isError) throw new Error(`${key} pressed after No: ${text(result)}`);
+        }
+      }
+      if (await out() !== '' || await js('document.getElementById("agree").checked')) throw new Error('pressed: ' + await out());
+    });
+
+    await t(P + 'Alt+Shift+S, the accesskey of "Publish changes", and a click on "Jetzt kaufen" ask first', async () => {
+      await go('/press');
+      await js('document.getElementById("sum").focus()');
+      const { ask, result } = await answer(call('press_key', { tabId, key: 'Alt+Shift+S' }), false);
+      if (!/keyboard shortcut of “Publish changes”/.test(ask.text) || !result.isError) throw new Error(`question: ${ask.text}; ${text(result)}`);
+      const s = text(await callOk('snapshot', { tabId }));
+      const bought = await answer(call('click', { tabId, ref: refOf(s, /button "Jetzt kaufen"/) }), false);
+      if (bought.ask.text !== 'click “Jetzt kaufen”' || !bought.result.isError) throw new Error('question: ' + bought.ask.text);
+      if (await js('document.getElementById("out").textContent') !== '') throw new Error('pressed');
+    });
+
+    await t(P + 'a drag never drops text into a password field; rich-text card and code boxes are hidden', async () => {
+      await go('/drop');
+      const s = text(await callOk('snapshot', { tabId }));
+      if (/4242|913377/.test(s) || !/textbox "Card number" value=\[hidden\]/.test(s) || !/textbox "One-time code" value=\[hidden\]/.test(s)) {
+        throw new Error('rich-text fields not hidden:\n' + s);
+      }
+      const notes = refOf(s, /textbox "Notes"/);
+      await callOk('type', { tabId, ref: notes, text: 'agent-chosen-pw' });
+      await callOk('press_key', { tabId, key: 'Control+A' });
+      const r = await call('drag', { tabId, from: notes, to: refOf(s, /textbox "Password"/) });
+      if (!r.isError || !/drop would land in a password or payment field/.test(text(r))) throw new Error('drag: ' + text(r));
+      if (await js('document.getElementById("pw").value') !== '') throw new Error('the password field was filled');
+    });
+
+    await t(P + 'a click on "Next" that a banner pushes down as the mouse arrives presses Next, not the banner; a :hover lift still clicks', async () => {
+      w.tabs.activate(tabId);
+      await go('/shift');
+      const s = text(await callOk('snapshot', { tabId }));
+      const r = await call('click', { tabId, ref: refOf(s, /button "Next"/) });
+      const hits = await js('document.getElementById("hits").textContent');
+      if (hits !== 'next;') throw new Error(`the page got ${JSON.stringify(hits)}: ${text(r)}`);
+      if (!(await js('document.getElementById("slot").children.length'))) throw new Error('precondition: no banner came in');
+      const lifted = await call('click', { tabId, ref: refOf(s, /button "Save draft"/) });
+      if (lifted.isError || await js('document.getElementById("hits").textContent') !== 'next;lift;') throw new Error('lift: ' + text(lifted));
+    });
+
+    // ---------- round 3: closed shadow roots ----------
+    await t(P + 'inside a closed shadow root: card field and frames blacked out, blocked frame refused, Delete asks, password keys refused', async () => {
+      agents.setBlockedHosts([...saved.blocked, 'blocked.localhost']);
+      w.tabs.activate(tabId);
+      try {
+        await go('/closed');
+        await settle(800);
+        const shotRes = await callOk('screenshot', { tabId });
+        const note = text(shotRes);
+        const img = nativeImage.createFromBuffer(Buffer.from(shotRes.content.find((c) => c.type === 'image').data, 'base64'));
+        const { width } = img.getSize();
+        const bitmap = img.toBitmap();
+        const scale = width / await js('innerWidth');
+        const px = (x, y) => {
+          const i = (Math.round(y * scale) * width + Math.round(x * scale)) * 4;
+          return [bitmap[i], bitmap[i + 1], bitmap[i + 2]];
+        };
+        const dark = (x, y) => px(x, y).every((c) => c < 50);
+        const bad = [];
+        if (!dark(170, 40)) bad.push(`card field ${px(170, 40)}`);
+        if (!dark(170, 150)) bad.push(`blocked frame ${px(170, 150)}`);
+        if (!dark(550, 150)) bad.push(`other site's frame ${px(550, 150)}`);
+        if (!dark(170, 350)) bad.push(`password ${px(170, 350)}`);
+        if (dark(900, 300)) bad.push('the whole page is dark');
+        if (bad.length) throw new Error(`not blacked out: ${bad.join('; ')} (note: ${note})`);
+        const at = (x, y) => ({ x: Math.round(x * scale), y: Math.round(y * scale) });
+        const blocked = await call('click_at', { tabId, ...at(170, 150) });
+        if (!blocked.isError || !/frame showing a page agents cannot use/.test(text(blocked))) throw new Error('click_at blocked frame: ' + text(blocked));
+        const del = await answer(call('click_at', { tabId, ...at(170, 275) }), false);
+        if (del.ask.text !== 'click “Delete account”' || !del.result.isError) throw new Error('click_at Delete: ' + del.ask.text);
+        await js('focusIn("del")');
+        const enter = await answer(call('press_key', { tabId, key: 'Enter' }), false);
+        if (enter.ask.text !== 'press Enter on “Delete account”' || !enter.result.isError) throw new Error('Enter: ' + enter.ask.text);
+        const closedSnap = text(await callOk('snapshot', { tabId }));
+        const action = await answer(call('click', { tabId, ref: refOf(closedSnap, /^\[e\d+\] button/) }), false);
+        if (!/Delete account/.test(action.ask.text) || !action.result.isError) throw new Error('click on the host: ' + action.ask.text);
+        await js('focusIn("pw")');
+        for (const key of ['Control+A', 'Shift+Delete', 'Backspace']) {
+          const r = await call('press_key', { tabId, key });
+          if (!r.isError || !/password or payment field/.test(text(r))) throw new Error(`${key}: ${text(r)}`);
+        }
+        if (await js('document.getElementById("out").textContent') !== '') throw new Error('Delete account was pressed');
+      } finally {
+        agents.setBlockedHosts(saved.blocked);
+      }
+    });
+
+    // Never lets a copy through on purpose: smoke runs on the person's display, with their clipboard.
+    await t(P + 'a whole-page selection is never copied, cut or dragged with its card, CVV and code fields; an ARIA code box stays hidden', async () => {
+      agents.setBlockedHosts([...saved.blocked, 'blocked.localhost']);
+      w.tabs.activate(tabId);
+      // A copy key goes to press_key only once the driver's own check, which
+      // sends nothing, says it is refused: a copy that got through would land
+      // in the person's clipboard.
+      const pageDriver = require('../src/main/agent/page-driver');
+      const copyRefused = async (key) => {
+        const why = await pageDriver.keyFocusCheck(tab.wc, pageDriver.parseKey(key), { blockedHosts: agents.blockedHosts() });
+        if (!/copy from a password or payment field/.test(why)) throw new Error(`${key} would not be refused (${why || 'no refusal'}); not pressed`);
+        const r = await call('press_key', { tabId, key });
+        if (!r.isError || !/copy from a password or payment field/.test(text(r))) throw new Error(`${key}: ${text(r)}`);
+      };
+      try {
+        await go('/checkout');
+        const s = text(await callOk('snapshot', { tabId }));
+        if (/4111|987654|551234|5555/.test(s) || !/spinbutton "Verification code" value=\[hidden\]/.test(s)) throw new Error('precondition:\n' + s);
+        await callOk('click', { tabId, ref: refOf(s, /link "Terms"/) });
+        if (await js('document.activeElement.id') !== 'terms') throw new Error('focus: ' + await js('document.activeElement.id'));
+        const all = await call('press_key', { tabId, key: 'Control+A' });
+        if (!all.isError || !/would select the whole page/.test(text(all))) throw new Error('Control+A: ' + text(all));
+        // The page selects everything itself: the copy, the cut and a drag of it are refused.
+        await js('getSelection().selectAllChildren(document.body)');
+        for (const key of ['Control+C', 'Control+X', 'Shift+Delete']) await copyRefused(key);
+        const stretch = await call('press_key', { tabId, key: 'Shift+ArrowDown' });
+        if (!stretch.isError || !/selection takes in a password or payment field/.test(text(stretch))) throw new Error('Shift+ArrowDown: ' + text(stretch));
+        const dragged = await call('drag', { tabId, from: refOf(s, /link "Terms"/), to: refOf(s, /textbox "Notes"/) });
+        if (!dragged.isError || !/selection takes in a password or payment field/.test(text(dragged))) throw new Error('drag: ' + text(dragged));
+        const seen = await js('window.seen.join(",")');
+        if (seen) throw new Error('the page saw: ' + seen);
+        if (await js('document.getElementById("notes").value') !== '') throw new Error('the notes field changed');
+        // What the refusal says to do clears the selection: a click in a text field.
+        await callOk('click', { tabId, ref: refOf(s, /textbox "Notes"/) });
+        await callOk('press_key', { tabId, key: 'Shift+ArrowLeft' });
+        // Text selected inside an open shadow root, across its card field.
+        const shapeOpen = await js('selectInRoot()');
+        console.log(`  (a selection inside an open shadow root shows to the page as ${shapeOpen})`);
+        await copyRefused('Control+C').catch((err) => { throw new Error(`in the open root (${shapeOpen}): ${err.message}`); });
+        await js('getSelection().removeAllRanges()');
+        // The ARIA code box: not in read_page, find or a screenshot.
+        if (/551234/.test(text(await callOk('read_page', { tabId })))) throw new Error('read_page shows the code');
+        const found = text(await callOk('find', { tabId, text: '551234' }));
+        if (!/^No visible element/.test(found)) throw new Error('find: ' + found);
+        const shotRes = await callOk('screenshot', { tabId });
+        const img = nativeImage.createFromBuffer(Buffer.from(shotRes.content.find((c) => c.type === 'image').data, 'base64'));
+        const { width } = img.getSize();
+        const bitmap = img.toBitmap();
+        const scale = width / await js('innerWidth');
+        const box = await js('(() => { const r = document.getElementById("spin").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()');
+        const i = (Math.round(box.y * scale) * width + Math.round(box.x * scale)) * 4;
+        if (![bitmap[i], bitmap[i + 1], bitmap[i + 2]].every((c) => c < 50)) throw new Error(`code box not blacked out: ${[bitmap[i], bitmap[i + 1], bitmap[i + 2]]}`);
+        // Card and password fields inside a closed shadow root.
+        await go('/closed');
+        await settle(500);
+        const closedAll = await call('press_key', { tabId, key: 'Control+A' });
+        if (!closedAll.isError || !/would select the whole page/.test(text(closedAll))) throw new Error('Control+A on /closed: ' + text(closedAll));
+        await js('getSelection().selectAllChildren(document.body)');
+        await copyRefused('Control+C').catch((err) => { throw new Error(`whole /closed page: ${err.message}`); });
+        const shapeClosed = await js('selectInRoot()');
+        console.log(`  (a selection inside a closed shadow root shows to the page as ${shapeClosed})`);
+        await copyRefused('Control+C').catch((err) => { throw new Error(`in the closed root (${shapeClosed}): ${err.message}`); });
+        await js('getSelection().removeAllRanges()');
+      } finally {
+        agents.setBlockedHosts(saved.blocked);
+      }
     });
 
     // ---------- frames ----------
@@ -514,8 +773,14 @@ module.exports = async function agentsV2Smoke(ctx, { t, w, settle, waitLoad, sho
       const s = text(await callOk('snapshot', { tabId }));
       if (!/a page agents cannot use \(left out\)/.test(s)) throw new Error('precondition: blocked frame not left out:\n' + s);
       await callOk('click', { tabId, ref: refOf(s, /button "Main button"/) });
-      await callOk('press_key', { tabId, key: 'Tab' });
+      // Tab into an embedded frame asks first; the person says yes here.
+      const { ask: tabAsk, result: tabRes } = await answer(call('press_key', { tabId, key: 'Tab' }), true);
+      if (!/embedded frame/.test(tabAsk.text || '')) throw new Error('Tab question: ' + JSON.stringify(tabAsk.text));
+      if (tabRes.isError) throw new Error('Tab after yes: ' + text(tabRes));
       await settle(200);
+      // The focus is back on the frame; put it on the field inside, as the
+      // person's own click would.
+      await frameJs(/keysframe/, 'document.getElementById("inp").focus()');
       const focused = await frameJs(/keysframe/, 'document.activeElement && document.activeElement.id');
       if (focused !== 'inp') throw new Error('precondition: focus in the blocked frame is on ' + JSON.stringify(focused));
       for (const key of ['End', 'Backspace', 'Tab', 'Shift+Tab', 'Enter']) {
@@ -649,7 +914,8 @@ module.exports = async function agentsV2Smoke(ctx, { t, w, settle, waitLoad, sho
       await go('/frames');
       await settle(800);
       const s = text(await callOk('snapshot', { tabId }));
-      const line = s.split('\n').find((l) => l.startsWith('--- frame ') && l.includes(`localhost:${portB}`));
+      // The other site's frame: blocked.localhost (not blocked in this test) is on that port too.
+      const line = s.split('\n').find((l) => l.startsWith('--- frame ') && l.includes(`//localhost:${portB}/`));
       const key = line && line.match(/--- frame (f\d+):/)[1];
       const started = Date.now();
       const r = await callOk('click', { tabId, ref: refOf(s, new RegExp(`^\\[${key}:e\\d+\\] button "Frame alert"`)) });
@@ -657,7 +923,11 @@ module.exports = async function agentsV2Smoke(ctx, { t, w, settle, waitLoad, sho
       if (!/showing an alert: "From the frame"/.test(text(r))) throw new Error('click result: ' + text(r));
       await callOk('handle_dialog', { tabId, accept: true });
       await settle(200);
-      if (await frameJs(/other-site/, 'document.getElementById("al").textContent') !== 'Frame alert done') throw new Error('frame did not go on');
+      const button = (pattern) => frameJs(pattern, 'document.getElementById("al").textContent').catch((e) => `(${e.message})`);
+      if (await button(/other-site/) !== 'Frame alert done') {
+        throw new Error(`frame did not go on (other site: ${await button(/other-site/)}, same site: ${await button(/same-site/)}, `
+          + `blocked.localhost: ${await button(/\?blocked/)}; frame ${key} of:\n${s.split('\n').filter((l) => l.startsWith('--- frame ')).join('\n')})`);
+      }
       await go('/dialogs');
       snap = text(await callOk('snapshot', { tabId }));
     });

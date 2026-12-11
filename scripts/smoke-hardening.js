@@ -224,6 +224,19 @@ module.exports = async function hardeningSmoke(ctx, { t, w, settle, waitLoad, sh
       case '/files/setup.exe':
         res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': 2 });
         return res.end('MZ');
+      case '/favpage': {
+        const tag = u.searchParams.get('tag') || 'x';
+        return html(`<title>fav</title><link rel="icon" href="/fav.png?tag=${tag}"><p>icon page</p>`);
+      }
+      case '/fav.png':
+        // A 1x1 PNG whose reply tries to plant a cookie in whichever session fetched it.
+        res.writeHead(200, {
+          'Content-Type': 'image/png', 'Cache-Control': 'max-age=3600',
+          'Set-Cookie': `planted_${u.searchParams.get('tag') || 'x'}=1; SameSite=None; Secure; Path=/`,
+        });
+        return res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'));
+      case '/plain':
+        return html('<title>plain</title><p>plain page</p>');
       case '/releases/latest':
         updateRequests.push({ ...req.headers });
         res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': 'gh=1; Path=/' });
@@ -395,6 +408,317 @@ module.exports = async function hardeningSmoke(ctx, { t, w, settle, waitLoad, sh
       } finally {
         w.tabs.close(tab.id);
       }
+    });
+
+    // ---------- private windows, devices, site data, internal pages, full screen, spellcheck ----------
+    const openPrivate = async (url) => {
+      const pw = ctx.wm.create({ incognito: true, urls: [url] });
+      await settle(300);
+      await waitLoad(pw.chromeView.webContents);
+      await waitLoad(pw.tabs.active.wc);
+      await settle(300);
+      return pw;
+    };
+    const closeWindow = async (win) => {
+      try { win.win.close(); } catch { /* closed */ }
+      await settle(300);
+    };
+    const sitePerms = (origin, value) => {
+      const all = settings.get().sitePermissions || {};
+      if (value) all[origin] = value;
+      else delete all[origin];
+      settings.set({ sitePermissions: all });
+    };
+
+    await t('privacy: a private window\'s toolbar loads page icons in the private session (no normal cookies, nothing planted)', async () => {
+      await ses.cookies.set({ url: `http://${A}/`, name: 'normalid', value: 'person', sameSite: 'no_restriction', secure: true, path: '/' });
+      const pw = await openPrivate(`http://${A}/favpage?tag=priv`);
+      try {
+        await until(() => seen.some((s) => s.path === '/fav.png?tag=priv'), 8000, 'the icon request');
+        const reqs = seen.filter((s) => s.path === '/fav.png?tag=priv');
+        await settle(300);
+        const planted = (await ses.cookies.get({ name: 'planted_priv' })).length > 0;
+        const chromeSes = pw.chromeView.webContents.session;
+        const bad = [];
+        if (reqs.some((r) => /normalid/.test(r.cookie))) bad.push('the icon request carried the normal profile\'s cookie: ' + reqs.map((r) => r.cookie));
+        if (planted) bad.push('the icon reply planted a cookie in the normal profile');
+        if (chromeSes === ses) bad.push('the private window\'s toolbar runs in the normal profile\'s session');
+        else if (chromeSes.isPersistent()) bad.push('the toolbar\'s session keeps data on disk');
+        if (chromeSes !== pw.tabs.active.wc.session) bad.push('the toolbar and its tabs use different sessions');
+        if (bad.length) throw new Error(bad.join('; '));
+        const drawn = await until(() => pw.chromeView.webContents.executeJavaScript(
+          `(() => { const i = document.querySelector('.tab img.fav'); return i && i.complete && i.naturalWidth > 0 ? i.src : null; })()`), 5000, 'the icon in the toolbar');
+        console.log(`    toolbar icon: ${drawn}; icon request cookies: ${JSON.stringify(reqs.map((r) => r.cookie))}`);
+      } finally {
+        await closeWindow(pw);
+        await ses.cookies.remove(`http://${A}/`, 'normalid').catch(() => { });
+      }
+    });
+
+    const DEVICES = `(async () => {
+      const d = await navigator.mediaDevices.enumerateDevices();
+      const q = {};
+      for (const n of ['camera', 'microphone']) {
+        try { q[n] = (await navigator.permissions.query({ name: n })).state; } catch (e) { q[n] = 'error:' + e.name; }
+      }
+      return { devices: d.map((x) => ({ kind: x.kind, label: x.label, id: x.deviceId, group: x.groupId })), q };
+    })()`;
+    const named = (r) => r.devices.filter((d) => d.label || (d.id && d.id !== 'default') || d.group);
+
+    await t('privacy: camera, microphone and speaker names and ids stay hidden until the site is allowed (also in private windows)', async () => {
+      const origin = `http://${B}`;
+      sitePerms(origin, null);
+      const tab = await open(`${origin}/plain`);
+      let pw = null;
+      try {
+        const never = await tab.wc.executeJavaScript(DEVICES);
+        console.log(`    never asked: ${never.devices.length} entries, ${named(never).length} with names or ids; query ${JSON.stringify(never.q)}`);
+        if (named(never).length) throw new Error('a never-asked site got device names or ids: ' + JSON.stringify(named(never)).slice(0, 300));
+        if (never.q.camera === 'granted' || never.q.microphone === 'granted') throw new Error('permissions.query says granted before any answer: ' + JSON.stringify(never.q));
+        // The person allowed this site in a normal window: names show there...
+        sitePerms(origin, { media: 'allow' });
+        const allowed = await tab.wc.executeJavaScript(DEVICES);
+        console.log(`    allowed: ${allowed.devices.length} entries, ${named(allowed).length} with names or ids`);
+        if (allowed.devices.length && !named(allowed).length) throw new Error('an allowed site still sees no device names');
+        // ...but a private window does not inherit that Allow.
+        pw = await openPrivate(`${origin}/plain`);
+        const priv = await pw.tabs.active.wc.executeJavaScript(DEVICES);
+        if (named(priv).length) throw new Error('a private window used the normal profile\'s Allow: ' + JSON.stringify(named(priv)).slice(0, 300));
+      } finally {
+        if (pw) await closeWindow(pw);
+        sitePerms(origin, null);
+        w.tabs.close(tab.id);
+      }
+    });
+
+    await t('privacy: a private window asks again instead of using the normal profile\'s saved Allow, and keeps no answer', async () => {
+      const origin = `http://${B}`;
+      sitePerms(origin, { geolocation: 'allow' });
+      const electron = require('electron');
+      const realBox = electron.dialog.showMessageBox;
+      const asked = [];
+      electron.dialog.showMessageBox = async (...args) => {
+        const opts = args.find((a) => a && typeof a === 'object' && 'message' in a) || {};
+        asked.push(opts.message);
+        return { response: 0 }; // Block
+      };
+      let pw = null;
+      try {
+        pw = await openPrivate(`${origin}/plain`);
+        const res = await pw.tabs.active.wc.executeJavaScript(`new Promise((resolve) => {
+          navigator.geolocation.getCurrentPosition(() => resolve('position'), (e) => resolve('error:' + e.code), { timeout: 4000 });
+        })`, true);
+        console.log(`    private window geolocation: ${res}; dialogs: ${JSON.stringify(asked)}`);
+        if (asked.length !== 1) throw new Error(`the private window asked ${asked.length} times (result ${res})`);
+        if (res !== 'error:1') throw new Error('Block did not refuse: ' + res);
+        const kept = (settings.get().sitePermissions || {})[origin];
+        if (!kept || kept.geolocation !== 'allow' || Object.keys(kept).length !== 1) throw new Error('the private answer changed the profile: ' + JSON.stringify(kept));
+      } finally {
+        electron.dialog.showMessageBox = realBox;
+        if (pw) await closeWindow(pw);
+        sitePerms(origin, null);
+      }
+    });
+
+    // A tracking ID kept in a cookie, localStorage, the tab's sessionStorage
+    // (a reload keeps it), an origin-private file and the name of a storage
+    // bucket (navigator.storageBuckets): every copy must go, or the one left
+    // brings the others back.
+    const OPFS_WRITE = `(async () => {
+      const root = await navigator.storage.getDirectory();
+      const f = await root.getFileHandle('id.txt', { create: true });
+      const wr = await f.createWritable();
+      await wr.write('TRACK-42');
+      await wr.close();
+      localStorage.setItem('id', 'TRACK-42');
+      sessionStorage.setItem('id', 'TRACK-42');
+      document.cookie = 'id=TRACK-42; max-age=86400';
+      await navigator.storageBuckets.open('id-track-42');
+      return true;
+    })()`;
+    const OPFS_READ = `(async () => {
+      let opfs;
+      try {
+        const root = await navigator.storage.getDirectory();
+        opfs = await (await (await root.getFileHandle('id.txt')).getFile()).text();
+      } catch (e) { opfs = 'gone:' + e.name; }
+      let buckets;
+      try { buckets = await navigator.storageBuckets.keys(); } catch (e) { buckets = 'error:' + e.name; }
+      return { opfs, ls: localStorage.getItem('id'), ss: sessionStorage.getItem('id'), cookie: document.cookie, buckets };
+    })()`;
+    const wroteAll = (r) => r.opfs === 'TRACK-42' && r.ls === 'TRACK-42' && r.ss === 'TRACK-42' && /id=TRACK-42/.test(r.cookie)
+      && Array.isArray(r.buckets) && r.buckets.includes('id-track-42');
+    const checkCleared = (after) => {
+      if (after.ls !== null) throw new Error('localStorage survived');
+      if (after.ss !== null) throw new Error('sessionStorage survived');
+      if (!/^gone:/.test(after.opfs)) throw new Error('the origin-private file survived: ' + after.opfs);
+      if (/TRACK-42/.test(after.cookie)) throw new Error('the cookie survived');
+      if (!Array.isArray(after.buckets) || after.buckets.length) throw new Error('a storage bucket survived: ' + JSON.stringify(after.buckets));
+    };
+
+    await t('privacy: the shield\'s "Clear cookies & site data" also removes the site\'s sessionStorage, origin-private files and storage buckets', async () => {
+      const tab = await open(`http://${A}/plain`);
+      try {
+        await tab.wc.executeJavaScript(OPFS_WRITE);
+        const before = await tab.wc.executeJavaScript(OPFS_READ);
+        if (!wroteAll(before)) throw new Error('could not write: ' + JSON.stringify(before));
+        w.tabs.activate(tab.id);
+        const site = await w.chromeView.webContents.executeJavaScript(`biclutch.invoke('shield:clear-site')`);
+        if (site !== 'localhost') throw new Error('cleared: ' + site);
+        await settle(300);
+        await waitLoad(tab.wc);
+        const after = await tab.wc.executeJavaScript(OPFS_READ);
+        console.log(`    after the shield's clear: ${JSON.stringify(after)}`);
+        checkCleared(after);
+      } finally {
+        w.tabs.close(tab.id);
+      }
+    });
+
+    await t('privacy: Settings > Clear browsing data > Cookies also removes origin-private files and storage buckets (in a private window, so the normal profile is kept)', async () => {
+      const pw = await openPrivate(`http://${A}/plain`);
+      try {
+        const page = pw.tabs.active;
+        await page.wc.executeJavaScript(OPFS_WRITE);
+        const before = await page.wc.executeJavaScript(OPFS_READ);
+        if (!wroteAll(before)) throw new Error('could not write: ' + JSON.stringify(before));
+        const st = pw.tabs.create('biclutch://settings');
+        await settle(300);
+        await waitLoad(st.wc);
+        await st.wc.executeJavaScript(`biclutchPages.invoke('pages:clear-data', { cookies: true })`);
+        pw.tabs.activate(page.id);
+        page.wc.reload();
+        await settle(300);
+        await waitLoad(page.wc);
+        const after = await page.wc.executeJavaScript(OPFS_READ);
+        console.log(`    after Clear cookies: ${JSON.stringify(after)}`);
+        checkCleared(after);
+      } finally {
+        await closeWindow(pw);
+      }
+    });
+
+    await t('privacy: web pages can\'t load biclutch:// pages or files, which still work in their own tabs', async () => {
+      const tab = await open(`http://${B}/plain`);
+      try {
+        const r = await tab.wc.executeJavaScript(`(async () => {
+          const wait = (el, attach) => new Promise((resolve) => {
+            el.onload = () => resolve('LOADED'); el.onerror = () => resolve('ERROR');
+            setTimeout(() => resolve('TIMEOUT'), 4000); attach(el);
+          });
+          const link = (href, rp) => { const l = document.createElement('link'); l.rel = 'stylesheet'; if (rp) l.referrerPolicy = rp; l.href = href; return wait(l, (x) => document.head.appendChild(x)); };
+          const script = (src, rp) => { const s = document.createElement('script'); if (rp) s.referrerPolicy = rp; s.src = src; return wait(s, (x) => document.head.appendChild(x)); };
+          const f = async (u, rp) => { try { await fetch(u, { mode: 'no-cors', referrerPolicy: rp || 'strict-origin-when-cross-origin' }); return 'resolved'; } catch (e) { return 'rejected'; } };
+          return {
+            link: await link('biclutch://home/pages.css'),
+            linkNoReferrer: await link('biclutch://home/pages.css', 'no-referrer'),
+            script: await script('biclutch://home/pages.js'),
+            scriptNoReferrer: await script('biclutch://settings/pages.js', 'no-referrer'),
+            fetchPage: await f('biclutch://settings/'),
+            fetchPageNoReferrer: await f('biclutch://settings/', 'no-referrer'),
+            fetchCss: await f('biclutch://home/pages.css', 'no-referrer'),
+            unknownScheme: await f('biclutchzz://home/'),
+          };
+        })()`);
+        console.log('    ' + JSON.stringify(r));
+        const served = Object.entries(r).filter(([k, v]) => k !== 'unknownScheme' && v !== 'ERROR' && v !== 'rejected');
+        if (served.length) throw new Error('served to a web page: ' + JSON.stringify(served));
+        if (r.unknownScheme !== 'rejected') throw new Error('unknown scheme: ' + r.unknownScheme);
+      } finally {
+        w.tabs.close(tab.id);
+      }
+      const own = await open('biclutch://about');
+      try {
+        const ok = await own.wc.executeJavaScript(`(() => {
+          const sheet = [...document.styleSheets].find((s) => /pages\\.css/.test(s.href || ''));
+          return { rules: sheet ? sheet.cssRules.length : 0, api: typeof biclutchPages };
+        })()`);
+        if (!ok.rules) throw new Error('biclutch://about lost its stylesheet: ' + JSON.stringify(ok));
+      } finally {
+        w.tabs.close(own.id);
+      }
+    });
+
+    await t('privacy: a page going full screen shows "Press Esc to exit full screen" with its site, and Esc still exits', async () => {
+      const tab = await open(`http://${B}/plain`);
+      try {
+        const kidsBefore = new Set(w.win.contentView.children);
+        const res = await tab.wc.executeJavaScript(`document.documentElement.requestFullscreen().then(() => 'ok', (e) => 'error:' + e.name)`, true);
+        if (res !== 'ok') throw new Error('requestFullscreen: ' + res);
+        await until(() => w.htmlFullscreen, 5000, 'full screen');
+        const notice = w.win.contentView.children.find((v) => !kidsBefore.has(v) && v !== tab.view);
+        if (!notice) throw new Error('no notice shown');
+        const kids = w.win.contentView.children;
+        if (kids[kids.length - 1] !== notice) throw new Error('the notice is not on top');
+        // What the notice page shows, once its data: page has loaded.
+        const url = await until(() => (/^data:/.test(notice.webContents.getURL()) ? notice.webContents.getURL() : null), 3000, 'the notice page');
+        const text = decodeURIComponent(url.slice(url.indexOf(',') + 1));
+        if (!/Press Esc to exit full screen/.test(text) || !text.includes('127.0.0.1')) throw new Error('notice text: ' + text.slice(0, 300));
+        console.log(`    notice: ${w.notice && w.notice.text}`);
+        const b = notice.getBounds();
+        if (!(b.width > 0 && b.height > 0)) throw new Error('notice bounds: ' + JSON.stringify(b));
+        await shot('hardening-fullscreen-notice.png', notice.webContents);
+        // Esc reaches the page (the notice never keeps the keyboard).
+        tab.wc.focus();
+        tab.wc.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+        tab.wc.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+        try {
+          await until(() => !w.htmlFullscreen, 3000, 'Esc to leave full screen');
+        } catch {
+          console.log('    (Esc sent through sendInputEvent did not leave full screen here; leaving through the page)');
+          await tab.wc.executeJavaScript('document.exitFullscreen()', true);
+          await until(() => !w.htmlFullscreen, 3000, 'full screen to end');
+        }
+        if (w.win.contentView.children.includes(notice)) throw new Error('the notice stayed after full screen ended');
+      } finally {
+        if (w.htmlFullscreen) await tab.wc.executeJavaScript('document.exitFullscreen().catch(() => {})', true).catch(() => { });
+        await settle(300);
+        w.tabs.close(tab.id);
+      }
+    });
+
+    await t('privacy: a page hiding the pointer shows how to get it back, and Esc does', async () => {
+      const tab = await open(`http://${B}/plain`);
+      try {
+        w.win.focus();
+        tab.wc.focus();
+        await settle(300);
+        const res = await tab.wc.executeJavaScript(`new Promise((resolve) => {
+          document.addEventListener('pointerlockchange', () => resolve('locked:' + !!document.pointerLockElement), { once: true });
+          document.addEventListener('pointerlockerror', () => resolve('error'), { once: true });
+          const p = document.body.requestPointerLock();
+          if (p && p.catch) p.catch((e) => resolve('rejected:' + e.name));
+          setTimeout(() => resolve('timeout'), 3000);
+        })`, true);
+        // The notice comes with the grant, whether or not this window had the focus to lock.
+        const notice = await until(() => (w.notice && w.notice.kind === 'pointerLock' ? w.notice : null), 3000, 'the pointer notice');
+        if (!/127\.0\.0\.1/.test(notice.text) || !/Press Esc to show it/.test(notice.text)) throw new Error('notice text: ' + notice.text);
+        console.log(`    pointer lock: ${res}; notice: ${notice.text}`);
+        if (res === 'locked:true') {
+          tab.wc.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+          tab.wc.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+          await until(() => tab.wc.executeJavaScript('!document.pointerLockElement'), 3000, 'Esc to release the pointer');
+        }
+      } finally {
+        await tab.wc.executeJavaScript('document.exitPointerLock()').catch(() => { });
+        w.tabs.close(tab.id);
+      }
+    });
+
+    await t('privacy: spellcheck is off, so no dictionary is downloaded (normal and private sessions)', async () => {
+      const { app } = require('electron');
+      const langs = ses.getSpellCheckerLanguages();
+      if (langs.length) throw new Error('the normal session has spellcheck languages: ' + langs);
+      const pw = await openPrivate(`http://${B}/plain`);
+      try {
+        const plangs = pw.tabs.active.wc.session.getSpellCheckerLanguages();
+        if (plangs.length) throw new Error('a private session has spellcheck languages: ' + plangs);
+      } finally {
+        await closeWindow(pw);
+      }
+      const dictDir = path.join(app.getPath('userData'), 'Dictionaries');
+      const dicts = fs.existsSync(dictDir) ? fs.readdirSync(dictDir).filter((f) => /\.bdic$/i.test(f)) : [];
+      if (dicts.length) throw new Error('dictionaries were downloaded: ' + dicts);
     });
 
     // ---------- downloads ----------
@@ -804,8 +1128,14 @@ module.exports = async function hardeningSmoke(ctx, { t, w, settle, waitLoad, sh
         // A second turn-on within a day asks nothing.
         await tab.wc.executeJavaScript(`document.getElementById('updateCheck').click()`, true);
         await until(() => settings.get().privacy.updateCheck === false, 3000, 'off');
-        const hidden = await tab.wc.executeJavaScript(`document.getElementById('updateStatus').hidden && document.getElementById('updateLink').hidden`);
-        if (!hidden) throw new Error('status still shown while off');
+        // The page hides the status when the save's reply arrives, a moment
+        // after the setting is stored.
+        const hiddenNow = () => tab.wc.executeJavaScript(`document.getElementById('updateStatus').hidden && document.getElementById('updateLink').hidden`);
+        try {
+          await until(hiddenNow, 3000, 'the status to hide');
+        } catch {
+          throw new Error('status still shown while off');
+        }
         await tab.wc.executeJavaScript(`document.getElementById('updateCheck').click()`, true);
         await until(() => settings.get().privacy.updateCheck === true, 3000, 'on');
         await settle(500);

@@ -1,12 +1,14 @@
 'use strict';
 
 // Per-site reset: cookies for the whole registrable domain (youtube.com also
-// covers m.youtube.com, music.youtube.com, ...) plus the current origin's
-// storage. Used by the shield panel's "Clear cookies & site data".
+// covers m.youtube.com, music.youtube.com, ...) plus all of the current
+// origin's storage. Used by the shield panel's "Clear cookies & site data".
+// The storage clear names no storage types: Electron then clears every kind
+// the origin has, including ones a list can't name (origin-private files,
+// extra storage buckets from navigator.storageBuckets), so no copy of a
+// tracking ID is left to bring the others back.
 
 const { parse } = require('tldts-experimental');
-
-const STORAGES = ['localstorage', 'indexdb', 'serviceworkers', 'cachestorage', 'shadercache', 'websql'];
 
 /** @returns {Promise<string|null>} the cleared site, or null if `url` is not a web page */
 async function clearSiteData(ses, url) {
@@ -25,7 +27,7 @@ async function clearSiteData(ses, url) {
     const host = c.domain.replace(/^\./, '');
     return ses.cookies.remove(`${c.secure ? 'https' : 'http'}://${host}${c.path || '/'}`, c.name).catch(() => { });
   }));
-  await ses.clearStorageData({ origin: u.origin, storages: STORAGES });
+  await ses.clearStorageData({ origin: u.origin });
   return site;
 }
 

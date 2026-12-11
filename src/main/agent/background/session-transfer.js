@@ -10,10 +10,17 @@
 //   subdomains', which are other people's sites;
 // - that exact origin's localStorage, read from the person's tab, only when
 //   that tab is on the same origin and not loading.
+// Partitioned (CHIPS) cookies are never copied: Electron's cookies API
+// returns them for every top-level site they were set under, without saying
+// so, so only cookies the DevTools protocol reports without a partition key
+// are copied (readCookieJar, unpartitioned). When that cannot be read,
+// nothing is.
 // Take over goes the other way for cookies only: the engine tab's cookies of
-// that same site (and no other site's) go back into the person's session
-// (electronCookiesFor, copyCookiesBack), host-only unless something shows
-// they were domain cookies.
+// one site go back into the person's session (electronCookiesFor,
+// copyCookiesBack), host-only unless something shows they were domain
+// cookies, and never turning a lasting cookie of the person's into a session
+// one. The bridge calls it only while the tab is still on the site it opened
+// on, the site whose cookies were copied in.
 // Nothing here logs or returns cookie values to anything but the engine and
 // the person's own session.
 
@@ -25,6 +32,9 @@ const MAX_STORAGE_UNITS = 2 * 1024 * 1024;
 const MAX_COOKIES = 500;
 // How long the person's tab gets to hand over its localStorage before it is skipped.
 const STORAGE_READ_TIMEOUT_MS = 3000;
+// How long reading the cookies with their partitions may take before nothing is copied.
+const JAR_READ_TIMEOUT_MS = 5000;
+const NO_PARTITION_INFO = 'The sign-in could not be copied: Biclutch could not check which cookies belong to other sites.';
 
 const SAME_SITE_TO_CDP = { strict: 'Strict', lax: 'Lax', no_restriction: 'None' };
 const SAME_SITE_FROM_CDP = { strict: 'strict', lax: 'lax', none: 'no_restriction' };
@@ -163,8 +173,86 @@ function within(promise, ms, fallback, signal) {
   });
 }
 
-/** The person's cookies for `url`'s site, as CDP CookieParams. */
-async function collectCookies(session, url, { signal } = {}) {
+function jarKey(name, domain, path, value) {
+  return `${name}\n${String(domain || '').toLowerCase()}\n${path || '/'}\n${value == null ? '' : String(value)}`;
+}
+
+/**
+ * Of `cookies` (Electron's), the ones `jar` (the same session as the
+ * DevTools protocol reports it, Storage.getCookies) lists without a
+ * partition key, matched by name, domain, path and value. A partitioned and
+ * an unpartitioned cookie can share name, domain and path: only the
+ * unpartitioned value is kept. A cookie the jar does not list unpartitioned
+ * is left out. Pure, for tests.
+ */
+function unpartitioned(cookies, jar) {
+  const allowed = new Set();
+  for (const c of Array.isArray(jar) ? jar : []) {
+    if (!c || typeof c.name !== 'string' || c.partitionKey || c.partitionKeyOpaque) continue;
+    allowed.add(jarKey(c.name, c.domain, c.path, c.value));
+  }
+  return (Array.isArray(cookies) ? cookies : []).filter((c) => c && typeof c.name === 'string'
+    && allowed.has(jarKey(c.name, c.domain, c.path, c.value)));
+}
+
+/**
+ * `cookieJar()`'s answer (the session's cookies with their partition keys),
+ * or NO_PARTITION_INFO thrown when there is none, it fails, or it takes too
+ * long. Rejects with the abort reason when `signal` aborts.
+ */
+async function readJar(cookieJar, signal) {
+  if (typeof cookieJar !== 'function') throw new Error(NO_PARTITION_INFO);
+  let jar = null;
+  try {
+    jar = await within(Promise.resolve().then(() => cookieJar()), JAR_READ_TIMEOUT_MS, null, signal);
+  } catch {
+    throwIfAborted(signal);
+    throw new Error(NO_PARTITION_INFO);
+  }
+  if (!Array.isArray(jar)) throw new Error(NO_PARTITION_INFO);
+  return jar;
+}
+
+/**
+ * Every cookie of `session` as the DevTools protocol reports it, partition
+ * keys included (Storage.getCookies), read through `webContents`, a page of
+ * Biclutch's own in that session that no debugger is attached to. Attaches
+ * for the one call and detaches. Throws when it cannot.
+ */
+async function readCookieJar(webContents, session) {
+  const fail = () => new Error('Biclutch could not read the cookies with their partitions.');
+  if (!webContents || !session) throw fail();
+  try {
+    if (typeof webContents.isDestroyed === 'function' && webContents.isDestroyed()) throw fail();
+    if (webContents.session !== session) throw fail();
+  } catch {
+    throw fail();
+  }
+  const dbg = webContents.debugger;
+  if (!dbg || typeof dbg.attach !== 'function' || typeof dbg.sendCommand !== 'function') throw fail();
+  try {
+    if (dbg.isAttached()) throw fail();
+    dbg.attach('1.3');
+  } catch {
+    throw fail();
+  }
+  try {
+    const res = await dbg.sendCommand('Storage.getCookies');
+    if (!res || !Array.isArray(res.cookies)) throw fail();
+    return res.cookies;
+  } catch {
+    throw fail();
+  } finally {
+    try { dbg.detach(); } catch { /* gone */ }
+  }
+}
+
+/**
+ * The person's cookies for `url`'s site, as CDP CookieParams, partitioned
+ * ones left out (`cookieJar`, see readJar). Throws NO_PARTITION_INFO, copying
+ * nothing, when partitions cannot be told.
+ */
+async function collectCookies(session, url, { signal, cookieJar } = {}) {
   const u = webUrl(url);
   if (!session || !session.cookies || typeof session.cookies.get !== 'function') {
     throw new Error('There is no browser session to copy.');
@@ -176,7 +264,8 @@ async function collectCookies(session, url, { signal } = {}) {
   // cookies.get({ domain }) leaves out subdomain cookies, so filter all of them here.
   const all = await session.cookies.get({});
   throwIfAborted(signal);
-  const merged = mergeCookies([forUrl, (all || []).filter((c) => cookieInSite(c, site, exact))]);
+  const jar = await readJar(cookieJar, signal);
+  const merged = mergeCookies([unpartitioned(forUrl, jar), unpartitioned((all || []).filter((c) => cookieInSite(c, site, exact)), jar)]);
   return merged.slice(0, MAX_COOKIES).map(toCdpCookie).filter(Boolean);
 }
 
@@ -261,11 +350,14 @@ async function collectLocalStorage(webContents, url, { signal, timeoutMs = STORA
 /**
  * What background mode copies for `url`: { url, origin, site, cookies,
  * localStorage }. `webContents` (the person's tab) is optional; localStorage
- * is read only when it shows the same origin. `signal` stops it.
+ * is read only when it shows the same origin. `cookieJar` reads the cookies
+ * with their partitions (collectCookies). `signal` stops it.
  */
-async function collectSession({ session, url, webContents, signal, storageTimeoutMs } = {}) {
+async function collectSession({
+  session, url, webContents, signal, storageTimeoutMs, cookieJar,
+} = {}) {
   const u = webUrl(url);
-  const cookies = await collectCookies(session, u.href, { signal });
+  const cookies = await collectCookies(session, u.href, { signal, cookieJar });
   const localStorage = webContents
     ? await collectLocalStorage(webContents, u.href, { signal, timeoutMs: storageTimeoutMs })
     : null;
@@ -297,6 +389,12 @@ function bareDomain(domain) {
   return String(domain || '').toLowerCase().replace(/^\./, '');
 }
 
+/** True when an Electron cookie is kept across restarts (it has an expiry). */
+function lasting(cookie) {
+  if (cookie.session === true) return false;
+  return cookie.session === false || Number(cookie.expirationDate) > 0;
+}
+
 /** True when an Electron cookie is host-only (set without a Domain attribute). */
 function isHostOnly(cookie) {
   if (typeof cookie.hostOnly === 'boolean') return cookie.hostOnly;
@@ -326,7 +424,9 @@ function isHostOnly(cookie) {
  * sign-in on accounts.example.com for example.com) reaches only example.com
  * itself after take-over, not www.example.com, so the person may have to
  * sign in again there. A host with no registrable domain of its own (an IP,
- * localhost, a public suffix) only ever gets host-only cookies.
+ * localhost, a public suffix) only ever gets host-only cookies. A session
+ * cookie never replaces a lasting cookie the person has (same name, domain
+ * and path): it is left out.
  */
 function electronCookiesFor(cdpCookies, url, { existing = [], now = Date.now() / 1000 } = {}) {
   const u = webUrl(url);
@@ -357,6 +457,9 @@ function electronCookiesFor(cdpCookies, url, { existing = [], now = Date.now() /
     if (seen.has(key)) continue;
     seen.add(key);
     const prior = known.get(key);
+    // A lasting cookie of the person's (their sign-in) never becomes a
+    // session cookie: a sign-out in the engine does not sign them out here.
+    if (prior && session && lasting(prior)) continue;
     let hostOnly;
     if (exact) hostOnly = true;
     else if (typeof c.hostOnly === 'boolean') hostOnly = c.hostOnly;
@@ -388,9 +491,11 @@ function electronCookiesFor(cdpCookies, url, { existing = [], now = Date.now() /
 /**
  * Take over: copies the engine tab's cookies of `url`'s site (and only that
  * site) into the person's Electron `session`. Cookies are added or updated,
- * never removed. Resolves { copied, failed }.
+ * never removed. The person's partitioned cookies are not taken as theirs
+ * when deciding a cookie's scope (`cookieJar`, see readJar); when partitions
+ * cannot be told, nothing is copied (it throws). Resolves { copied, failed }.
  */
-async function copyCookiesBack(session, cdpCookies, url, { signal } = {}) {
+async function copyCookiesBack(session, cdpCookies, url, { signal, cookieJar } = {}) {
   const u = webUrl(url);
   if (!session || !session.cookies || typeof session.cookies.set !== 'function') {
     throw new Error('There is no browser session to copy into.');
@@ -399,7 +504,8 @@ async function copyCookiesBack(session, cdpCookies, url, { signal } = {}) {
   const { site, exact } = siteScope(u.hostname);
   const all = typeof session.cookies.get === 'function' ? await session.cookies.get({}) : [];
   throwIfAborted(signal);
-  const existing = (all || []).filter((c) => cookieInSite(c, site, exact));
+  const jar = await readJar(cookieJar, signal);
+  const existing = unpartitioned((all || []).filter((c) => cookieInSite(c, site, exact)), jar);
   const list = electronCookiesFor(cdpCookies, u.href, { existing });
   let copied = 0;
   let failed = 0;
@@ -448,6 +554,9 @@ module.exports = {
   WORLD_ID,
   MAX_STORAGE_UNITS,
   STORAGE_READ_TIMEOUT_MS,
+  NO_PARTITION_INFO,
+  unpartitioned,
+  readCookieJar,
   siteOf,
   siteScope,
   cookieInSite,

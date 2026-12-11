@@ -7,9 +7,11 @@
 // then lives in memory, never on disk, and is gone when the app quits. That is
 // how the assistant works where safeStorage can't encrypt (Linux without a
 // keyring). A key for this session sits on top of a saved key: clear() drops
-// it first, and the saved key is used again until the next clear(). Keys never
-// leave the main process: IPC exposes only has(), hasSaved(), isSessionOnly()
-// and available(), never a key.
+// it first, and the saved key is used again until the next clear(). A key can
+// be saved together with the address it is for (`{ address }`); the host then
+// sends it to that address only. Keys never leave the main process: IPC
+// exposes only has(), hasSaved(), isSessionOnly(), address() and available(),
+// never a key.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -19,6 +21,7 @@ const PROVIDER_ID = /^[a-z0-9-]{1,40}$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const MAX_KEY = 8192;
+const MAX_ADDRESS = 2048;
 const FILE_MODE = 0o600;
 const DIR_MODE = 0o700;
 
@@ -40,6 +43,16 @@ function sessionOnlyOption(opts) {
   if (opts.sessionOnly === undefined) return false;
   if (typeof opts.sessionOnly !== 'boolean') throw new Error('sessionOnly must be true or false.');
   return opts.sessionOnly;
+}
+
+/** `opts.address`, the address the key is for: '' when not given. */
+function addressOption(opts) {
+  if (opts === undefined || opts === null || typeof opts !== 'object' || opts.address === undefined) return '';
+  const { address } = opts;
+  if (typeof address !== 'string' || address.length > MAX_ADDRESS || CONTROL_CHARS.test(address)) {
+    throw new Error('The address for the key is not valid.');
+  }
+  return address;
 }
 
 function encryptionAvailable(safeStorage) {
@@ -66,7 +79,7 @@ class SecretStore {
     this.file = file;
     this._safeStorage = safeStorage;
     this._platform = platform;
-    this._session = new Map(); // provider -> key kept for this session only, never written
+    this._session = new Map(); // provider -> { key, address } kept for this session only, never written
   }
 
   /**
@@ -84,12 +97,14 @@ class SecretStore {
    * `{ sessionOnly: true }` it keeps the key in memory instead and leaves the
    * file alone; it then wins over a saved key until clear() or a restart. An
    * empty key removes both the saved key and the one for this session, or with
-   * `{ sessionOnly: true }` only the one for this session. Throws a plain
-   * message when it can't be saved.
+   * `{ sessionOnly: true }` only the one for this session. With `{ address }`
+   * the key is kept together with the address it is for (see address()).
+   * Throws a plain message when it can't be saved.
    */
   set(provider, key, opts) {
     checkProvider(provider);
     const sessionOnly = sessionOnlyOption(opts);
+    const address = addressOption(opts);
     if (key !== undefined && key !== null && typeof key !== 'string') throw new Error('The key must be text.');
     const value = (key || '').trim();
     if (!value) {
@@ -101,7 +116,7 @@ class SecretStore {
     if (value.length > MAX_KEY) throw new Error('That key is too long.');
     if (CONTROL_CHARS.test(value)) throw new Error('That key has characters a key can\'t contain.');
     if (sessionOnly) {
-      this._session.set(provider, value);
+      this._session.set(provider, { key: value, address });
       return;
     }
     if (!encryptionAvailable(this._safeStorage)) throw new Error(UNAVAILABLE);
@@ -113,7 +128,7 @@ class SecretStore {
     }
     if (!(blob instanceof Uint8Array) || blob.length === 0) throw new Error('The key couldn\'t be encrypted.');
     const data = this._read({ strict: true });
-    data[provider] = Buffer.from(blob).toString('base64');
+    data[provider] = { blob: Buffer.from(blob).toString('base64'), address };
     this._write(data);
     this._session.delete(provider);
   }
@@ -121,11 +136,11 @@ class SecretStore {
   /** The key for this session, else the decrypted saved key, or '' when there is none or it can't be decrypted. */
   get(provider) {
     if (!validProvider(provider)) return '';
-    if (this._session.has(provider)) return this._session.get(provider);
+    if (this._session.has(provider)) return this._session.get(provider).key;
     const stored = this._read()[provider];
     if (!stored) return '';
     try {
-      const key = this._safeStorage.decryptString(Buffer.from(stored, 'base64'));
+      const key = this._safeStorage.decryptString(Buffer.from(stored.blob, 'base64'));
       return typeof key === 'string' ? key : '';
     } catch {
       return '';
@@ -140,6 +155,18 @@ class SecretStore {
   /** Whether a saved key is on disk, even under a key for this session. It does not decrypt either. */
   hasSaved(provider) {
     return validProvider(provider) && Boolean(this._read()[provider]);
+  }
+
+  /**
+   * The address the key in use was saved for, or '' when there is no key or
+   * it was saved without one (before keys were tied to an address). It does
+   * not decrypt.
+   */
+  address(provider) {
+    if (!validProvider(provider)) return '';
+    if (this._session.has(provider)) return this._session.get(provider).address;
+    const stored = this._read()[provider];
+    return stored ? stored.address : '';
   }
 
   /** Whether the key in use is kept for this session only. */
@@ -181,10 +208,13 @@ class SecretStore {
   }
 
   /**
-   * The saved entries. A missing file, or one that isn't a JSON object, counts
-   * as empty. Any other read failure (no permission, a folder in its place, an
-   * I/O error) counts as empty only for reads; with `strict`, used before a
-   * write, it throws instead, so a write never replaces keys it couldn't see.
+   * The saved entries, provider -> { blob, address }. On disk an entry is the
+   * base64 of the encrypted key, or `{ encrypted, address }` for a key saved
+   * with the address it is for. A missing file, or one that isn't a JSON
+   * object, counts as empty. Any other read failure (no permission, a folder
+   * in its place, an I/O error) counts as empty only for reads; with
+   * `strict`, used before a write, it throws instead, so a write never
+   * replaces keys it couldn't see.
    */
   _read({ strict = false } = {}) {
     const data = Object.create(null);
@@ -203,13 +233,24 @@ class SecretStore {
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return data;
     for (const [provider, value] of Object.entries(parsed)) {
-      if (validProvider(provider) && typeof value === 'string' && BASE64.test(value)) data[provider] = value;
+      if (!validProvider(provider)) continue;
+      if (typeof value === 'string' && BASE64.test(value)) {
+        data[provider] = { blob: value, address: '' };
+      } else if (value && typeof value === 'object' && !Array.isArray(value)
+        && typeof value.encrypted === 'string' && BASE64.test(value.encrypted)
+        && typeof value.address === 'string' && value.address.length <= MAX_ADDRESS && !CONTROL_CHARS.test(value.address)) {
+        data[provider] = { blob: value.encrypted, address: value.address };
+      }
     }
     return data;
   }
 
   /** Writes a temporary file with mode 0600, then renames it over the real one. */
-  _write(data) {
+  _write(entries) {
+    const data = {};
+    for (const [provider, { blob, address }] of Object.entries(entries)) {
+      data[provider] = address ? { encrypted: blob, address } : blob;
+    }
     const dir = path.dirname(this.file);
     const tmp = path.join(dir, `.${path.basename(this.file)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
     try {

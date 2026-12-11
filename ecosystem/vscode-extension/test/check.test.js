@@ -152,6 +152,18 @@ describe('check against a fake bridge', () => {
     assert.match(result.message, /turned down the connection token/);
   });
 
+  test('a Biclutch from before the server check: needs-update', async () => {
+    const result = await fake('needs-update');
+    assert.strictEqual(result.kind, 'needs-update');
+    assert.match(result.message, /^The Biclutch that is running is too old for this connection\. Update Biclutch/);
+  });
+
+  test('a server that does not prove it is Biclutch: not-verified', async () => {
+    const result = await fake('not-verified');
+    assert.strictEqual(result.kind, 'not-verified');
+    assert.match(result.message, /did not prove it is Biclutch, so the connection token was not sent/);
+  });
+
   test('another error reply is passed on', async () => {
     const result = await fake('other-error');
     assert.strictEqual(result.kind, 'bridge-error');
@@ -464,14 +476,24 @@ describe('check against the app\'s real stdio bridge', { skip: HAS_APP ? false :
     assert.strictEqual(result.kind, 'settings-unreadable');
   });
 
-  test('wrong token: token-rejected, and the token is not in anything the check reports', async () => {
+  test('a token the server does not know: not-verified, the token is never sent, and it is not in anything the check reports', async () => {
     const wrong = 'd'.repeat(64);
-    writeSettings({ mode: 'agents', agents: { port, token: wrong } });
-    const result = await real();
-    assert.strictEqual(result.kind, 'token-rejected');
-    const everything = JSON.stringify(result) + describeResult(result).join('\n');
-    assert.ok(!everything.includes(wrong));
-    assert.ok(!everything.includes(TOKEN));
+    const seen = [];
+    const onRequest = (req) => seen.push(req.headers.authorization);
+    server._server.prependListener('request', onRequest);
+    try {
+      writeSettings({ mode: 'agents', agents: { port, token: wrong } });
+      const result = await real();
+      assert.strictEqual(result.kind, 'not-verified', `${result.message}\n${result.stderr.join('\n')}`);
+      assert.match(result.message, /did not prove it is Biclutch/);
+      assert.ok(seen.length >= 1, 'the bridge asked the server to prove itself');
+      assert.deepStrictEqual(seen.filter((a) => a !== undefined), [], 'no request carried a token');
+      const everything = JSON.stringify(result) + describeResult(result).join('\n');
+      assert.ok(!everything.includes(wrong));
+      assert.ok(!everything.includes(TOKEN));
+    } finally {
+      server._server.removeListener('request', onRequest);
+    }
   });
 });
 

@@ -10,7 +10,8 @@
 // app's own command where it has one and it can be run here, and edit the
 // config file otherwise (or when the command fails). A file is never written
 // unless it parses, and it is copied to `<file>.bak` first (also before an
-// app's command changes it). Biclutch's own edits keep every other entry as
+// app's command changes it), leaving out a biclutch entry that holds a
+// credential (an HTTP entry's token). Biclutch's own edits keep every other entry as
 // it was; an app's own command writes the file its own way (`code --add-mcp`
 // reformats mcp.json, for one).
 //
@@ -700,24 +701,23 @@ function setTomlEntry(file, label, { command, args }) {
     throw new Error(TOML_HAND(label));
   }
   if (!sameTomlData(check, expected)) throw new Error(TOML_HAND(label));
-  return { changed: true, backup: config.writeConfig(file, { exists: cfg.exists, raw: cfg.raw }, edited) };
+  const backup = cfg.exists ? tomlBackupText(text, label) : null;
+  return { changed: true, backup: config.writeConfig(file, { exists: cfg.exists, raw: cfg.raw, backup }, edited) };
 }
 
-/** Removes mcp_servers.biclutch and its sub-tables. Returns { changed, backup }. */
-function removeTomlEntry(file, label) {
-  const cfg = readToml(file, label);
-  const { data, headers } = cfg.parsed;
-  const servers = data.mcp_servers;
-  if (!cfg.exists || !isPlainObject(servers) || !Object.prototype.hasOwnProperty.call(servers, SERVER_NAME)) {
-    return { changed: false, backup: '' };
-  }
+/**
+ * The text of a parsed Codex config without mcp_servers.biclutch and its
+ * sub-tables. Throws TOML_HAND when it isn't set up with its own [table].
+ */
+function tomlWithoutEntry(text, parsed, label) {
+  const { data, headers } = parsed;
   const target = ['mcp_servers', SERVER_NAME];
   const mine = [];
   headers.forEach((x, h) => { if (startsWithPath(x.path, target)) mine.push({ x, h }); });
   // Set up with dotted keys or an inline table: not cut by line.
   if (!mine.some(({ x }) => !x.array && samePath(x.path, target))) throw new Error(TOML_HAND(label));
-  const blocks = mine.map(({ h }) => headerBlock(cfg.parsed, h));
-  let edited = cfg.text;
+  const blocks = mine.map(({ h }) => headerBlock(parsed, h));
+  let edited = text;
   for (const b of blocks.sort((x, y) => y.start - x.start)) edited = cut(edited, b.start, b.end);
   const expected = structuredClone(data);
   delete expected.mcp_servers[SERVER_NAME];
@@ -728,7 +728,40 @@ function removeTomlEntry(file, label) {
     throw new Error(TOML_HAND(label));
   }
   if (!sameTomlData(check, expected)) throw new Error(TOML_HAND(label));
-  return { changed: true, backup: config.writeConfig(file, { exists: true, raw: cfg.raw }, edited) };
+  return edited;
+}
+
+/**
+ * What a backup of Codex's config text gets instead of a byte for byte copy,
+ * or null when the copy is fine: the file without mcp_servers.biclutch when
+ * that entry holds a credential (`bearer_token`, `http_headers`), so the
+ * token Connect or Disconnect takes out is not kept in `<file>.bak`. Throws a
+ * plain message when that can't be done, so nothing is written.
+ */
+function tomlBackupText(text, label) {
+  let parsed;
+  try {
+    parsed = parseToml(text);
+  } catch (err) {
+    if (err instanceof TomlError) throw new Error(TOML_INVALID(label));
+    throw err;
+  }
+  const servers = parsed.data.mcp_servers;
+  const entry = isPlainObject(servers) ? servers[SERVER_NAME] : undefined;
+  if (entry === undefined || !config.holdsCredential(entry)) return null;
+  return tomlWithoutEntry(text, parsed, label);
+}
+
+/** Removes mcp_servers.biclutch and its sub-tables. Returns { changed, backup }. */
+function removeTomlEntry(file, label) {
+  const cfg = readToml(file, label);
+  const servers = cfg.parsed.data.mcp_servers;
+  if (!cfg.exists || !isPlainObject(servers) || !Object.prototype.hasOwnProperty.call(servers, SERVER_NAME)) {
+    return { changed: false, backup: '' };
+  }
+  const edited = tomlWithoutEntry(cfg.text, cfg.parsed, label);
+  const backup = tomlBackupText(cfg.text, label);
+  return { changed: true, backup: config.writeConfig(file, { exists: true, raw: cfg.raw, backup }, edited) };
 }
 
 // ---------------------------------------------------------------- the apps
@@ -1078,6 +1111,11 @@ function makeClient(app, opts) {
     }
   }
 
+  /** What the backup made before the app's own command runs keeps instead of a plain copy (see backupFile()). */
+  function scrub(text) {
+    return app.format === 'toml' ? tomlBackupText(text, label) : config.jsonBackupText(text, jsonOpts());
+  }
+
   function fileConnect(file, cmd) {
     if (app.format === 'toml') return setTomlEntry(file, label, cmd);
     const { backup, changed } = config.setJsonEntry({ configPath: file, entry: app.entry(cmd), ...jsonOpts() });
@@ -1108,7 +1146,7 @@ function makeClient(app, opts) {
     if (cli) {
       let backup = '';
       try {
-        backup = config.backupFile(file);
+        backup = config.backupFile(file, scrub);
         if (app.cli.removeFirst && before.present) {
           await runProgram(place, cli, app.cli.remove(), { label, timeoutMs }).catch(() => { });
         }
@@ -1140,7 +1178,7 @@ function makeClient(app, opts) {
     if (cli) {
       let backup = '';
       try {
-        backup = config.backupFile(file);
+        backup = config.backupFile(file, scrub);
         await runProgram(place, cli, app.cli.remove(), { label, timeoutMs });
         const after = readEntry(file);
         if (!after.present && !after.error) return { via: 'cli', backup };

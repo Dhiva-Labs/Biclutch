@@ -226,7 +226,7 @@ describe('tab context preamble', () => {
 
   test('a tab the assistant opened says so', async () => {
     const log = await sent({ tabId: 3, title: 'Results', url: 'https://example.com/r', access: 'agent' });
-    assert.strictEqual(log.userTexts[0], '[Current tab 3: opened by you]\n\nWhat is new?');
+    assert.strictEqual(log.userTexts[0], '[Current tab 3: opened by an agent]\n\nWhat is new?');
   });
 
   test('a tab that is not handed over gives no title or address', async () => {

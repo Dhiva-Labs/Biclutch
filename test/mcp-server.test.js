@@ -271,14 +271,14 @@ test('an empty configured token always fails', async () => {
   }
 });
 
-test('only POST /mcp is served: GET and DELETE get 405, other paths 404', async () => {
-  for (const method of ['GET', 'DELETE']) {
-    const res = await request(port, { method });
-    assert.equal(res.status, 405, method);
+test('only POST /mcp (and the bridge\'s POST /mcp-hello) is served: GET and DELETE get 405, other paths 404', async () => {
+  for (const [method, path] of [['GET', '/mcp'], ['DELETE', '/mcp'], ['GET', '/mcp-hello'], ['DELETE', '/mcp-hello']]) {
+    const res = await request(port, { method, path });
+    assert.equal(res.status, 405, `${method} ${path}`);
     assert.equal(res.headers.allow, 'POST');
     assertNoStore(res);
   }
-  for (const [method, path] of [['GET', '/'], ['POST', '/'], ['POST', '/mcp/'], ['POST', '/other'], ['GET', '/favicon.ico']]) {
+  for (const [method, path] of [['GET', '/'], ['POST', '/'], ['POST', '/mcp/'], ['POST', '/mcp-hello/'], ['POST', '/other'], ['GET', '/favicon.ico']]) {
     const res = await request(port, { method, path, body: method === 'POST' ? '{}' : undefined });
     assert.equal(res.status, 404, `${method} ${path}`);
     assertNoStore(res);
@@ -959,6 +959,49 @@ test(`${MAX_CONNECTIONS} idle connections without the token cannot lock the agen
     await s.stop();
   }
 });
+
+for (const mode of ['answered', 'unfinished']) {
+  test(`${MAX_CONNECTIONS} ${mode} /mcp-hello connections without the token cannot get a newer connection closed before it sends the token`, async () => {
+    // A connection without the token may keep one /mcp-hello open. The
+    // connection closed to make room is the one quiet longest, not the idle
+    // one: a client that has just connected (the stdio bridge, say) is idle
+    // until its first request.
+    const s = new McpServer({ port: 0, getToken: () => TOKEN, tools, idleTimeoutMs: 60000, requestTimeoutMs: 60000 });
+    const { port: p } = await s.start();
+    const held = [];
+    let agentSock = null;
+    const hold = async () => {
+      const sock = await idleSocket(p);
+      held.push(sock);
+      const body = JSON.stringify({ nonce: 'ab'.repeat(32) });
+      if (mode === 'answered') {
+        const answered = new Promise((resolve) => sock.once('data', resolve));
+        sock.write(rawPost(p, { path: '/mcp-hello', body }));
+        assert.match(String(await answered), /^HTTP\/1\.1 200 /);
+      } else {
+        sock.write(rawPost(p, { path: '/mcp-hello', body }).slice(0, -10));
+        await eventually(() => s._conns.get([...s._sockets].pop())?.requested);
+      }
+    };
+    try {
+      for (let i = 0; i < MAX_CONNECTIONS; i++) await hold();
+      await eventually(() => s._sockets.size === MAX_CONNECTIONS);
+      agentSock = await idleSocket(p);
+      // One more of them arrives before the agent's first request.
+      await hold();
+      // Two connections were closed to make room.
+      await eventually(() => held[0].closedAt > 0 && (held[1].closedAt > 0 || agentSock.closedAt > 0));
+      assert.strictEqual(agentSock.closedAt, 0, "the agent's new connection was closed");
+      assert.ok(held[1].closedAt > 0);
+      assert.match(await pingOn(agentSock, p), /^HTTP\/1\.1 200 /);
+      assert.ok(held.slice(2).every((sock) => !sock.closedAt), 'only the two quiet longest were closed');
+    } finally {
+      for (const sock of held) sock.destroy();
+      if (agentSock) agentSock.destroy();
+      await s.stop();
+    }
+  });
+}
 
 test('a connection that sends no request gets 408 after the idle timeout', async () => {
   // The request timeout is the default 10 s: the idle timeout answers first.

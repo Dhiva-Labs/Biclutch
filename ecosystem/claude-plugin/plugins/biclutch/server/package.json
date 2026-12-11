@@ -1,0 +1,14 @@
+{
+  "name": "biclutch-mcp",
+  "version": "0.1.0",
+  "description": "Bundled copy of the biclutch-mcp package for the Biclutch plugin for Claude Code. Written by build.js; do not edit.",
+  "license": "MIT",
+  "private": true,
+  "type": "commonjs",
+  "bin": {
+    "biclutch-mcp": "bin/biclutch-mcp.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

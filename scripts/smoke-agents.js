@@ -8,6 +8,7 @@ const http = require('http');
 const net = require('net');
 const fs = require('fs');
 const path = require('path');
+const { ACTIVITY_LOG_CAP } = require('../src/main/agent/bridge');
 
 const FORM_PAGE = `<!doctype html><meta charset="utf-8"><title>Agent test</title>
 <h1>Agent test</h1>
@@ -315,16 +316,21 @@ module.exports = async function agentSmoke(ctx, { t, w, settle, waitLoad, shot }
     }
   };
   let shop = '';
-  const approvalsBefore = () => agents.log.filter((e) => e.kind === 'approval').length;
+  // The questions logged at or after `since`. The activity log is capped
+  // (ACTIVITY_LOG_CAP): once full, each new line drops the oldest, so a count
+  // of all the questions in it can go down without anything being asked.
+  const approvalsSince = (since) => agents.log.filter((e) => e.kind === 'approval' && e.at >= since);
 
   await t('agents: clicking Search needs no approval', async () => {
     w.tabs.activate(tabId);
     await callOk('navigate', { tabId, url: base + '/shop' });
     shop = text(await callOk('snapshot', { tabId }));
-    const asked = approvalsBefore();
+    const since = Date.now();
     await callOk('click', { tabId, ref: refOf(shop, /button "Search"/) });
     if (await outText() !== 'Searched') throw new Error('Search had no effect: ' + await outText());
-    if (approvalsBefore() !== asked) throw new Error('Search asked for approval');
+    const asked = approvalsSince(since);
+    if (asked.length) throw new Error('Search asked for approval: ' + asked.map((e) => e.text).join('; '));
+    console.log(`  (activity log: ${agents.log.length} lines, capped at ${ACTIVITY_LOG_CAP})`);
   });
 
   await t('agents: Place order waits for the person; Allow lets it through', async () => {

@@ -508,3 +508,9 @@ svg { display: block; }
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
   #progress > div { left: 0; width: 100%; animation: none; opacity: 0.6; }
 }
+
+/* Where keyboard focus waits after the agent brings a tab forward
+   (chrome:park-focus): nothing here acts on keys. */
+#focus-park {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; outline: none;
+}

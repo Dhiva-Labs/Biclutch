@@ -195,6 +195,23 @@ function boot() {
   ctx.runningInSnap = runningInSnap;
   ctx.thirdPartyCookiesAtLaunch = cookiesAtLaunch;
 
+  // Spellcheck (Settings > Privacy, off by default): with no dictionary
+  // language Chromium downloads nothing, while by default it fetches a
+  // Hunspell dictionary from Google's servers as soon as a session exists.
+  // So every session (the default one, each private window's, the update
+  // check's) is set here the moment it is created, before any page loads.
+  const spellcheckAtLaunch = hardening.launchSpellcheck(fs.readFileSync, path.join(app.getPath('userData'), 'settings.json'));
+  const spellcheckWanted = () => (ctx.stores ? hardening.spellcheckOf(ctx.stores.settings.get()) : spellcheckAtLaunch);
+  const spellLanguages = () => {
+    try {
+      const langs = typeof app.getPreferredSystemLanguages === 'function' ? app.getPreferredSystemLanguages() : [];
+      return [...(Array.isArray(langs) ? langs : []), typeof app.getLocale === 'function' ? app.getLocale() : ''].filter(Boolean);
+    } catch {
+      return [];
+    }
+  };
+  app.on('session-created', (ses) => hardening.applySpellcheck(ses, spellcheckWanted(), spellLanguages()));
+
   app.on('second-instance', (event, argv2) => {
     const w = ctx.wm && ctx.wm.focused();
     if (!w) return;
@@ -206,6 +223,11 @@ function boot() {
 
   app.on('web-contents-created', (event, wc) => {
     wc.on('will-attach-webview', (e) => e.preventDefault());
+    // biclutch:// serves a page only to a navigation the browser started
+    // (src/main/pages.js); this comes before the navigation's request.
+    wc.on('did-start-navigation', (details) => {
+      try { pages.noteNavigation(details); } catch { /* not a navigation */ }
+    });
   });
 
   app.whenReady().then(() => {
@@ -270,8 +292,24 @@ function boot() {
       const perms = ctx.stores.settings.get().sitePermissions || {};
       return (origin && perms[origin] && perms[origin][permission]) || undefined;
     };
-    const originOf = (url) => {
-      try { return new URL(url).origin; } catch { return ''; }
+    const savePermission = (origin, permission, answer) => {
+      const perms = ctx.stores.settings.get().sitePermissions || {};
+      perms[origin] = perms[origin] || {};
+      perms[origin][permission] = answer;
+      ctx.stores.settings.set({ sitePermissions: perms });
+    };
+    const PERMISSION_LABELS = { media: 'use your camera/microphone', geolocation: 'know your location', notifications: 'show notifications', midi: 'use MIDI devices', midiSysex: 'use MIDI devices' };
+    const askPermission = (origin, permission) => {
+      // Looked up when asked, so the smoke run can stand in for the dialog.
+      const { dialog } = require('electron');
+      const w = ctx.wm && ctx.wm.focused();
+      return dialog.showMessageBox(w ? w.win : undefined, {
+        type: 'question',
+        buttons: ['Block', 'Allow'],
+        defaultId: 0,
+        cancelId: 0,
+        message: `${origin || 'This site'} wants to ${PERMISSION_LABELS[permission] || permission}`,
+      }).then(({ response }) => response === 1);
     };
 
     ctx.prepareSession = (ses, { incognito = false } = {}) => {
@@ -279,8 +317,10 @@ function boot() {
       ses.setUserAgent(ua);
       pages.attach(ses);
       blocker.attach(ses);
-      dl.attach(ses);
+      // A private window's downloads stay out of the saved list (downloads.js).
+      dl.attach(ses, { incognito });
       hardening.applyThirdPartyCookies(ses, hardening.privacyOf(stores.settings.get()).thirdPartyCookies);
+      hardening.applySpellcheck(ses, hardening.spellcheckOf(stores.settings.get()), spellLanguages());
       // Removes navigator.getBattery in every frame, before page scripts run.
       try {
         ses.registerPreloadScript({ type: 'frame', id: 'biclutch-privacy', filePath: path.join(__dirname, 'privacy-preload.js') });
@@ -289,50 +329,35 @@ function boot() {
       }
 
       // Checks (navigator.permissions.query, and the checks Chromium makes
-      // before using sensors, local fonts, devices and the like). Without a
-      // handler Electron says "granted" to all of them.
-      ses.setPermissionCheckHandler((wc, permission, requestingOrigin) => hardening.permissionCheckDecision(permission, {
+      // before using sensors, local fonts, devices and the like; without a
+      // handler Electron says "granted" to all of them) and requests. A
+      // private window never uses the normal profile's saved Allow and keeps
+      // its own answers in memory only (hardening.createPermissionHandlers).
+      const permissions = hardening.createPermissionHandlers({
         incognito,
-        saved: savedPermission(originOf(requestingOrigin), permission),
-      }));
+        savedPermission,
+        savePermission,
+        ask: askPermission,
+        // Full screen and pointer lock: the window says how to get out.
+        onAllowed: (wc, permission, origin) => { if (ctx.wm) ctx.wm.exclusiveAccess(wc, permission, origin); },
+      });
+      ses.setPermissionCheckHandler(permissions.check);
       // No site gets a USB, HID or serial device, and their choosers cancel.
       ses.setDevicePermissionHandler(() => false);
       ses.on('select-hid-device', (e, details, callback) => { e.preventDefault(); try { callback(); } catch { /* answered */ } });
       ses.on('select-usb-device', (e, details, callback) => { e.preventDefault(); try { callback(); } catch { /* answered */ } });
       ses.on('select-serial-port', (e, ports, wc, callback) => { e.preventDefault(); try { callback(''); } catch { /* answered */ } });
-
-      ses.setPermissionRequestHandler((wc, permission, callback, details) => {
-        const origin = originOf(details.requestingUrl || wc.getURL());
-        const decision = hardening.permissionRequestDecision(permission, { incognito, saved: savedPermission(origin, permission) });
-        if (decision === 'allow') return callback(true);
-        if (decision === 'deny') return callback(false);
-
-        const { dialog } = require('electron');
-        const w = ctx.wm && ctx.wm.focused();
-        const labels = { media: 'use your camera/microphone', geolocation: 'know your location', notifications: 'show notifications', midi: 'use MIDI devices', midiSysex: 'use MIDI devices' };
-        dialog.showMessageBox(w ? w.win : undefined, {
-          type: 'question',
-          buttons: ['Block', 'Allow'],
-          defaultId: 0,
-          cancelId: 0,
-          message: `${origin || 'This site'} wants to ${labels[permission] || permission}`,
-        }).then(({ response }) => {
-          const allow = response === 1;
-          if (origin && !incognito) {
-            const perms = ctx.stores.settings.get().sitePermissions;
-            perms[origin] = perms[origin] || {};
-            perms[origin][permission] = allow ? 'allow' : 'deny';
-            ctx.stores.settings.set({ sitePermissions: perms });
-          }
-          callback(allow);
-        }).catch(() => callback(false));
-      });
+      ses.setPermissionRequestHandler(permissions.request);
     };
 
     /** Applies Settings > Privacy to every session and open page (after a change). */
     ctx.applyPrivacy = () => {
       const mode = hardening.privacyOf(stores.settings.get()).thirdPartyCookies;
-      for (const ses of sessions) hardening.applyThirdPartyCookies(ses, mode);
+      const spell = hardening.spellcheckOf(stores.settings.get());
+      for (const ses of sessions) {
+        hardening.applyThirdPartyCookies(ses, mode);
+        hardening.applySpellcheck(ses, spell, spellLanguages());
+      }
       if (ctx.wm) ctx.wm.applyPrivacy();
     };
 
@@ -351,7 +376,16 @@ function boot() {
     ctx.agents = new AgentBridge(ctx);
     ctx.assistant = new AssistantHost(ctx);
 
-    dl.onChange = (summary) => wm.broadcast('downloads:badge', summary);
+    // Each window's badge counts the saved downloads plus its own private
+    // ones: a private window's downloads never show in another window.
+    dl.onChange = () => {
+      for (const fw of wm.windows) {
+        let ses = null;
+        try { ses = typeof fw.ownSession === 'function' ? fw.ownSession() : (fw.tabs && fw.tabs.session); } catch { /* closing */ }
+        // With no session, summary() would count every private window's.
+        if (ses) fw.sendChrome('downloads:badge', dl.summary({ session: ses }));
+      }
+    };
 
     // Opt-in update check (Settings > Privacy): does nothing while off.
     ctx.updates = new hardening.UpdateChecker({

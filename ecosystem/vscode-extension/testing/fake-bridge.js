@@ -14,6 +14,8 @@ const mode = process.env.FAKE_BRIDGE_MODE || 'connected';
 const logFile = process.env.FAKE_BRIDGE_LOG;
 const NOT_RUNNING = 'Biclutch is not running with "Browse with agents" turned on. Open Biclutch and choose Browse with agents.';
 const TOKEN_REJECTED = 'Biclutch rejected the connection token.';
+const NEEDS_UPDATE = 'Biclutch must be updated or restarted before it can connect. Update Biclutch, or quit and reopen it.';
+const NOT_VERIFIED = 'The program on Biclutch\'s port did not prove it is Biclutch, so the connection token was not sent. Quit and reopen Biclutch.';
 
 const NOT_RUNNING_DETAILS = {
   'agents-off': 'Browse with agents is off (mode is "browse").',
@@ -49,6 +51,16 @@ function reply(msg) {
     if (mode === 'token') {
       process.stderr.write('initialize: HTTP 401 from 127.0.0.1:23456.\n');
       send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: TOKEN_REJECTED } });
+      return;
+    }
+    if (mode === 'needs-update') {
+      process.stderr.write('initialize: HTTP 404 from /mcp-hello on 127.0.0.1:23456: a Biclutch from before the server check, or another program.\n');
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: NEEDS_UPDATE } });
+      return;
+    }
+    if (mode === 'not-verified') {
+      process.stderr.write('initialize: The proof from /mcp-hello on 127.0.0.1:23456 does not match the token in the settings file.\n');
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: NOT_VERIFIED } });
       return;
     }
     if (mode === 'other-error') {

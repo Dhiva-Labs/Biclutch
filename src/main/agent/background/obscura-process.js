@@ -17,15 +17,20 @@ const os = require('os');
 const path = require('path');
 
 const NOT_INSTALLED = 'Background mode needs the Obscura engine, which is not installed.';
+// An engine that cannot say which port it bound (--ready-file) would have to
+// be given one, and Biclutch could not tell it from another program that
+// took that port first and would receive the token.
+const TOO_OLD = 'This Obscura engine is too old for background mode (it has no --ready-file). Update it.';
 const HOST = '127.0.0.1';
 const START_TIMEOUT_MS = 20000;
 const STOP_GRACE_MS = 2000;
 const POLL_MS = 25;
 const STDERR_KEEP = 8192;
-const PORT_ATTEMPTS = 3;
 
-// Every engine still running, killed when this process exits.
+// Every engine still running, killed when this process exits, and the ready
+// file directories of engines still starting, removed then.
 const live = new Set();
+const readyDirs = new Set();
 let exitHookInstalled = false;
 
 function killAllSync() {
@@ -33,6 +38,10 @@ function killAllSync() {
     try { child.kill('SIGKILL'); } catch { /* already gone */ }
   }
   live.clear();
+  for (const dir of readyDirs) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
+  readyDirs.clear();
 }
 
 function installExitHook() {
@@ -77,24 +86,16 @@ function childEnv(base, token, { timezone } = {}) {
   return env;
 }
 
-/** A port that was free a moment ago (bind port 0, read it, close). */
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.once('error', reject);
-    srv.listen(0, HOST, () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-  });
-}
-
 /** GET /json/version with the token; resolves the parsed body or rejects. */
 function getVersion(port, token, timeoutMs = 1000) {
+  // Its own connection straight to the engine, opened with node:net, so no
+  // proxy setting (HTTP_PROXY, NODE_USE_ENV_PROXY) ever sees the token (as
+  // stdio-bridge.js does).
+  const agent = new http.Agent({ keepAlive: false });
+  agent.createConnection = () => net.connect({ host: HOST, port });
   return new Promise((resolve, reject) => {
     const req = http.get({
-      host: HOST, port, path: '/json/version', timeout: timeoutMs,
+      host: HOST, port, path: '/json/version', timeout: timeoutMs, agent,
       headers: { Authorization: `Bearer ${token}` },
     }, (res) => {
       let body = '';
@@ -164,11 +165,11 @@ class ObscuraProcess extends EventEmitter {
       if (!binary) throw new Error(NOT_INSTALLED);
       const token = crypto.randomBytes(32).toString('hex');
       try {
-        this._endpoint = await this._launch(binary, token, true);
+        this._endpoint = await this._launch(binary, token);
       } catch (err) {
-        // A binary without --ready-file: pick a port ourselves and poll it.
-        if (!err.unsupportedReadyFile) throw err;
-        this._endpoint = await this._launchPolling(binary, token);
+        // Never retried on a port picked here: see TOO_OLD.
+        if (err.unsupportedReadyFile) throw new Error(TOO_OLD);
+        throw err;
       }
       return { ...this._endpoint };
     })();
@@ -178,43 +179,31 @@ class ObscuraProcess extends EventEmitter {
     return starting;
   }
 
-  async _launchPolling(binary, token) {
-    let lastError = null;
-    for (let attempt = 0; attempt < PORT_ATTEMPTS; attempt++) {
-      const port = await freePort();
-      try {
-        return await this._launch(binary, token, false, port);
-      } catch (err) {
-        lastError = err;
-        // Another program took the port between our check and the bind.
-        if (!/address already in use|addrinuse|bind/i.test(err.message)) throw err;
-      }
-    }
-    throw lastError;
-  }
-
-  _args(readyFile, port) {
-    const args = ['serve', '--host', HOST, '--port', String(port)];
-    // --ready-file first, so a binary without it names it as the unknown argument;
-    // such old binaries get no --quiet either.
-    if (readyFile) args.push('--ready-file', readyFile, '--quiet');
+  _args(readyFile) {
+    // Port 0: the OS picks a free port, which the engine writes to the ready
+    // file. --ready-file first, so a binary without it names it as the
+    // unknown argument.
+    const args = ['serve', '--host', HOST, '--port', '0', '--ready-file', readyFile, '--quiet'];
     if (this._userAgent) args.push('--user-agent', this._userAgent);
     if (this._allowPrivateNetwork) args.push('--allow-private-network');
     return args;
   }
 
-  _launch(binary, token, useReadyFile, port = 0) {
+  _launch(binary, token) {
     return new Promise((resolve, reject) => {
-      // The ready file's directory lives only until the engine has announced its port.
-      const dir = useReadyFile ? fs.mkdtempSync(path.join(os.tmpdir(), 'biclutch-obscura-')) : null;
-      const readyFile = dir ? path.join(dir, 'ready.json') : null;
+      // The ready file's directory (0700) lives only until the engine has announced its port.
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'biclutch-obscura-'));
+      readyDirs.add(dir);
+      installExitHook();
+      const readyFile = path.join(dir, 'ready.json');
       const removeDir = () => {
-        if (dir) try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+        readyDirs.delete(dir);
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
       };
       this._stderr = '';
       let child;
       try {
-        child = this._spawn(binary, this._args(readyFile, port), {
+        child = this._spawn(binary, this._args(readyFile), {
           env: childEnv(this._env, token, { timezone: this._timezone }),
           stdio: ['ignore', 'ignore', 'pipe'],
           windowsHide: true,
@@ -267,19 +256,19 @@ class ObscuraProcess extends EventEmitter {
       const poll = async () => {
         while (!done) {
           try {
-            let boundPort = port;
-            if (readyFile) {
-              const record = this._readReady(readyFile, child.pid);
-              if (record && record.host !== HOST) {
-                fail(new Error('The background engine is not bound to the loopback address, so it was stopped.'));
-                return;
-              }
-              if (!record) {
-                await sleep(POLL_MS);
-                continue;
-              }
-              boundPort = record.port;
+            // Only the engine can write the ready file (a fresh 0700
+            // directory), and it writes it once it holds the port, so the
+            // token goes only to the engine.
+            const record = this._readReady(readyFile, child.pid);
+            if (record && record.host !== HOST) {
+              fail(new Error('The background engine is not bound to the loopback address, so it was stopped.'));
+              return;
             }
+            if (!record) {
+              await sleep(POLL_MS);
+              continue;
+            }
+            const boundPort = record.port;
             // Confirms the engine answers, and that it takes our token.
             await getVersion(boundPort, token, Math.max(200, Math.min(2000, deadline - Date.now())));
             if (done) return;
@@ -343,4 +332,4 @@ class ObscuraProcess extends EventEmitter {
   }
 }
 
-module.exports = { ObscuraProcess, findBinary, childEnv, systemTimezone, NOT_INSTALLED };
+module.exports = { ObscuraProcess, findBinary, childEnv, systemTimezone, NOT_INSTALLED, TOO_OLD };

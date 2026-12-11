@@ -9,8 +9,15 @@
 // endpoint (docs/agent-mode.md) and the reply comes back as one JSON line.
 // Plain Node, no Electron, so it is unit-tested directly. The contract is the
 // "stdio bridge" section of docs/assistant.md.
+//
+// The token goes only over a connection on which the server has first proved
+// that it knows the token (POST /mcp-hello), and that connection is opened
+// with node:net straight to 127.0.0.1, so no proxy setting ever applies.
 
+const crypto = require('crypto');
 const fs = require('fs');
+const http = require('http');
+const net = require('net');
 const path = require('path');
 const { StringDecoder } = require('string_decoder');
 
@@ -23,6 +30,19 @@ const REQUEST_TIMEOUT_MS = 120 * 1000;
 // Biclutch writes this file next to settings.json while its MCP server is
 // listening ({ pid, port, startedAt }) and removes it when the server stops.
 const SERVER_FILE = 'agent-server.json';
+// The server check (mcp-server.js has the same values): a fresh random nonce,
+// answered with HMAC-SHA256(token, nonce || HELLO_LABEL).
+const HELLO_PATH = '/mcp-hello';
+const HELLO_LABEL = 'biclutch-mcp-hello-v1';
+const NONCE_BYTES = 32;
+const HELLO_TIMEOUT_MS = 10 * 1000;
+const MAX_HELLO_REPLY_BYTES = 4096;
+// A checked connection carries the next message only this soon after the
+// last reply, well before the server closes idle connections (5 s).
+const LINK_IDLE_MS = 2000;
+// Error codes of this module's own transport.
+const LINK_CLOSED = 'BICLUTCH_LINK_CLOSED';
+const REPLY_TOO_BIG = 'BICLUTCH_REPLY_TOO_BIG';
 
 const PARSE_ERROR = -32700;
 const INVALID_REQUEST = -32600;
@@ -32,6 +52,10 @@ const SERVER_ERROR = -32000;
 const NOT_RUNNING = 'Biclutch is not running with "Browse with agents" turned on. Open Biclutch and choose Browse with agents.';
 const TOKEN_REJECTED = 'Biclutch rejected the connection token.';
 const NO_REPLY = 'Biclutch sent no reply.';
+const NEEDS_UPDATE = 'Biclutch must be updated or restarted before it can connect. Update Biclutch, or quit and reopen it.';
+const NOT_VERIFIED = `The program on Biclutch's port did not prove it is Biclutch, so the connection token was not sent. Quit and reopen Biclutch.`;
+const BUSY = 'Biclutch is busy. Try again in a moment.';
+const CONNECTION_CLOSED = 'Biclutch closed the connection before the message was sent.';
 
 // Marks a line that went over MAX_LINE_CHARS.
 const OVERSIZE = Symbol('oversize');
@@ -197,7 +221,8 @@ async function readTarget(settingsFile) {
   if (!/^[\x21-\x7e]+$/.test(token)) {
     throw new BridgeError(TOKEN_REJECTED, 'The agents token in the settings file has characters a header cannot carry.');
   }
-  // The token goes only to a port Biclutch itself says it is listening on.
+  // The token goes only to a port Biclutch itself says it is listening on,
+  // and then only once the server there proves it knows it (proveServer).
   await checkServerFile(path.join(path.dirname(settingsFile), SERVER_FILE), port);
   return { port, token };
 }
@@ -218,7 +243,8 @@ function processAlive(pid) {
  * Throws NOT_RUNNING unless `file` (agent-server.json) says a live Biclutch
  * process is listening on `port`. Settings alone are not enough: they keep
  * the port after Biclutch quits or crashes, and another program could be
- * waiting on it for the token.
+ * waiting on it for the token. A live pid is not proof either (after a crash
+ * the number can belong to any process), so proveServer still runs.
  */
 async function checkServerFile(file, port) {
   let raw;
@@ -242,6 +268,200 @@ async function checkServerFile(file, port) {
   }
   if (Number(info.port) !== port) {
     throw new BridgeError(NOT_RUNNING, `${SERVER_FILE} names port ${JSON.stringify(info.port)}, but the settings file says ${port}.`);
+  }
+}
+
+/** HMAC-SHA256(token, nonce || HELLO_LABEL): what the server must answer. */
+function helloProof(token, nonce) {
+  return crypto.createHmac('sha256', Buffer.from(token, 'utf8')).update(nonce).update(HELLO_LABEL, 'utf8').digest();
+}
+
+function codedError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
+/**
+ * One connection to 127.0.0.1:`port`, opened with node:net, so no proxy
+ * setting (HTTP_PROXY, HTTPS_PROXY, NODE_USE_ENV_PROXY) ever applies. It never
+ * opens a second one: once the server has proved itself on it, whatever is
+ * sent goes to that same server, even if the port has changed hands since.
+ * `request` resolves { status, type, text } once the whole reply is in.
+ */
+function openLink(port) {
+  let socket = null;
+  let lastReply = 0;
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1, maxFreeSockets: 1 });
+  agent.createConnection = (options, callback) => {
+    if (socket) {
+      process.nextTick(callback, codedError(LINK_CLOSED, `The connection to 127.0.0.1:${port} closed.`));
+      return undefined;
+    }
+    socket = net.connect({ host: '127.0.0.1', port });
+    return socket;
+  };
+  const request = (urlPath, { headers, body, signal, maxBytes = Infinity }) => new Promise((resolve, reject) => {
+    let settled = false;
+    let req = null;
+    const settle = (err, value) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve(value);
+    };
+    const onAbort = () => {
+      settle(signal.reason);
+      if (req) req.destroy();
+    };
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    const data = Buffer.from(body, 'utf8');
+    req = http.request({
+      host: '127.0.0.1',
+      port,
+      method: 'POST',
+      path: urlPath,
+      agent,
+      headers: { ...headers, 'Content-Length': data.length },
+    });
+    req.on('error', (err) => settle(err));
+    req.on('response', (res) => {
+      const chunks = [];
+      let size = 0;
+      res.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > maxBytes) {
+          settle(codedError(REPLY_TOO_BIG, `The reply from 127.0.0.1:${port} was over ${maxBytes} bytes.`));
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => {
+        lastReply = Date.now();
+        settle(null, {
+          status: res.statusCode,
+          type: String(res.headers['content-type'] || ''),
+          text: Buffer.concat(chunks).toString('utf8'),
+        });
+      });
+      res.on('error', (err) => settle(err));
+      res.on('close', () => settle(codedError('ECONNRESET', `The reply from 127.0.0.1:${port} was cut off.`)));
+    });
+    req.end(data);
+  });
+  return {
+    port,
+    token: null,
+    request,
+    /** Open, and used recently enough that the server has not closed it. */
+    usable: () => Boolean(socket) && !socket.destroyed && socket.readyState === 'open'
+      && Date.now() - lastReply < LINK_IDLE_MS,
+    close: () => {
+      agent.destroy();
+      if (socket) socket.destroy();
+    },
+  };
+}
+
+/**
+ * Has the server on `link` prove it knows `token`, before anything carries
+ * it: a fresh random nonce, answered with HMAC-SHA256(token, nonce ||
+ * HELLO_LABEL). Anything else gets no token: a Biclutch from before this
+ * check (no /mcp-hello), a redirect, a wrong or missing proof.
+ */
+async function proveServer(link, port, token) {
+  const nonce = crypto.randomBytes(NONCE_BYTES);
+  const signal = AbortSignal.timeout(HELLO_TIMEOUT_MS);
+  const where = `${HELLO_PATH} on 127.0.0.1:${port}`;
+  let res;
+  try {
+    res = await link.request(HELLO_PATH, {
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ nonce: nonce.toString('hex') }),
+      signal,
+      maxBytes: MAX_HELLO_REPLY_BYTES,
+    });
+  } catch (err) {
+    if (err && err.code === REPLY_TOO_BIG) throw new BridgeError(NOT_VERIFIED, `${err.message} (${where})`);
+    throw networkError(err, signal, port, HELLO_TIMEOUT_MS);
+  }
+  if (res.status === 404 || res.status === 405) {
+    throw new BridgeError(NEEDS_UPDATE, `HTTP ${res.status} from ${where}: a Biclutch from before the server check, or another program.`);
+  }
+  if (res.status === 429) throw new BridgeError(BUSY, `HTTP 429 from ${where}.`);
+  if (res.status !== 200) throw new BridgeError(NOT_VERIFIED, `HTTP ${res.status} from ${where}.`);
+  let proof;
+  try { proof = JSON.parse(res.text).proof; } catch { proof = undefined; }
+  if (typeof proof !== 'string' || !/^[0-9a-f]{64}$/.test(proof)) {
+    throw new BridgeError(NOT_VERIFIED, `${where} sent no valid proof.`);
+  }
+  if (!crypto.timingSafeEqual(Buffer.from(proof, 'hex'), helloProof(token, nonce))) {
+    const err = new BridgeError(NOT_VERIFIED, `The proof from ${where} does not match the token in the settings file.`);
+    // The token may have changed just now: worth one more try with the settings read again.
+    err.retry = true;
+    throw err;
+  }
+}
+
+function dropLink(ctx) {
+  if (ctx.link) ctx.link.close();
+  ctx.link = null;
+}
+
+/** A connection to `port` whose server has proved it knows `token`. */
+async function checkedLink(ctx, port, token) {
+  const current = ctx.link;
+  if (current && current.port === port && current.token === token && current.usable()) return current;
+  dropLink(ctx);
+  const link = openLink(port);
+  try {
+    await proveServer(link, port, token);
+  } catch (err) {
+    link.close();
+    throw err;
+  }
+  link.token = token;
+  ctx.link = link;
+  return link;
+}
+
+/** POSTs one message with the token, over a checked connection; resolves { status, type, text }. */
+async function postMessage(body, { port, token }, ctx) {
+  const link = await checkedLink(ctx, port, token);
+  const signal = AbortSignal.timeout(ctx.requestTimeoutMs);
+  // No Origin header: the server refuses requests that carry one.
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream',
+  };
+  try {
+    if (!ctx.fetchImpl) return await link.request('/mcp', { headers, body, signal });
+    // Tests only: an injected fetch carries the message itself.
+    const res = await ctx.fetchImpl(`http://127.0.0.1:${port}/mcp`, {
+      method: 'POST',
+      headers,
+      body,
+      // The endpoint never redirects; following one could carry the token elsewhere.
+      redirect: 'error',
+      signal,
+    });
+    const text = await res.text();
+    const type = (res.headers && typeof res.headers.get === 'function' && res.headers.get('content-type')) || '';
+    return { status: res.status, type: String(type), text };
+  } catch (err) {
+    dropLink(ctx);
+    if (err && err.code === LINK_CLOSED) {
+      // Nothing was sent: the connection closed before the message went out.
+      const closed = new BridgeError(CONNECTION_CLOSED, `127.0.0.1:${port} closed the checked connection before the message was sent.`);
+      closed.retry = true;
+      throw closed;
+    }
+    throw networkError(err, signal, port, ctx.requestTimeoutMs);
   }
 }
 
@@ -308,33 +528,31 @@ function parseEventStream(text) {
  */
 async function forward(body, meta, ctx) {
   const { id, label, expectReply } = meta;
-  const { port, token } = await readTarget(ctx.settingsFile);
-  const signal = AbortSignal.timeout(ctx.requestTimeoutMs);
+  let port;
   let res;
-  let text;
-  try {
-    res = await ctx.fetchImpl(`http://127.0.0.1:${port}/mcp`, {
-      method: 'POST',
-      // No Origin header: the server refuses requests that carry one.
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json, text/event-stream',
-      },
-      body,
-      // The endpoint never redirects; following one could carry the token elsewhere.
-      redirect: 'error',
-      signal,
-    });
-    text = await res.text();
-  } catch (err) {
-    throw networkError(err, signal, port, ctx.requestTimeoutMs);
+  for (let attempt = 1; ; attempt++) {
+    let target;
+    try {
+      target = await readTarget(ctx.settingsFile);
+    } catch (err) {
+      dropLink(ctx);
+      throw err;
+    }
+    port = target.port;
+    try {
+      res = await postMessage(body, target, ctx);
+      break;
+    } catch (err) {
+      // Once more from the settings on, only where nothing carried the token.
+      if (attempt === 1 && err && err.retry) continue;
+      throw err;
+    }
   }
 
-  const status = res.status;
+  const { status, text } = res;
   if (status === 401) throw new BridgeError(TOKEN_REJECTED, `HTTP 401 from 127.0.0.1:${port}.`);
   const ok = status >= 200 && status < 300;
-  const type = String((res.headers && typeof res.headers.get === 'function' && res.headers.get('content-type')) || '').toLowerCase();
+  const type = res.type.toLowerCase();
   let replies;
   if (ok && type.startsWith('text/event-stream')) {
     replies = parseEventStream(text);
@@ -411,18 +629,20 @@ async function runStdioBridge({
   settingsFile,
   input,
   output,
-  fetchImpl = globalThis.fetch,
+  fetchImpl,
   errorLog,
   requestTimeoutMs = REQUEST_TIMEOUT_MS,
 } = {}) {
   if (typeof settingsFile !== 'string' || !settingsFile) throw new TypeError('settingsFile must be a path.');
   if (!input || typeof input[Symbol.asyncIterator] !== 'function') throw new TypeError('input must be a readable stream.');
   if (!output || typeof output.write !== 'function') throw new TypeError('output must be a writable stream.');
-  if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function.');
+  // Tests only: replaces the request that carries the message (after the
+  // server check, which always runs over this module's own connection).
+  if (fetchImpl !== undefined && typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function.');
 
   const log = makeLogger(errorLog);
   const writer = createWriter(output, log);
-  const ctx = { settingsFile, fetchImpl, log, requestTimeoutMs };
+  const ctx = { settingsFile, fetchImpl, log, requestTimeoutMs, link: null };
   const splitter = createLineSplitter();
   const decoder = new StringDecoder('utf8');
 
@@ -432,11 +652,15 @@ async function runStdioBridge({
     }
   };
 
-  for await (const chunk of input) {
-    await handle(splitter.push(typeof chunk === 'string' ? chunk : decoder.write(chunk)));
+  try {
+    for await (const chunk of input) {
+      await handle(splitter.push(typeof chunk === 'string' ? chunk : decoder.write(chunk)));
+    }
+    await handle(splitter.push(decoder.end()));
+    await handle(splitter.end());
+  } finally {
+    dropLink(ctx);
   }
-  await handle(splitter.push(decoder.end()));
-  await handle(splitter.end());
 }
 
 module.exports = {
@@ -445,6 +669,13 @@ module.exports = {
   NOT_RUNNING,
   TOKEN_REJECTED,
   NO_REPLY,
+  NEEDS_UPDATE,
+  NOT_VERIFIED,
+  BUSY,
+  CONNECTION_CLOSED,
+  HELLO_PATH,
+  HELLO_LABEL,
   MAX_MESSAGE_BYTES,
   REQUEST_TIMEOUT_MS,
+  HELLO_TIMEOUT_MS,
 };
