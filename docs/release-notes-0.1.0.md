@@ -26,9 +26,18 @@ ever getting your passwords or cookies.
 - **No DRM**, so Netflix, Spotify and similar services do not play.
 - **Background tabs** work well on about 9 of 22 sites tested; the agent can
   fall back to a normal tab.
-- **Linux only for now** (x64 and arm64: .deb, AppImage and .tar.gz). Windows
-  and macOS installers are not included, because the test suite does not pass
-  on those systems yet.
+- **Windows and macOS are less tested than Linux.** The installers are not
+  code-signed, so Windows SmartScreen and macOS Gatekeeper warn on first
+  launch. The in-app test suite has only run on Linux.
+- **On Windows, connecting an outside agent through the app's own command
+  (one-click connect) is not verified** and may not work yet. Browsing and
+  the built-in assistant do not depend on it.
+
+## Downloads
+
+- Linux (x64, arm64): `.deb`, `.AppImage`, `.tar.gz`
+- Windows (x64): `biclutch-0.1.0-x64.exe`
+- macOS (Apple silicon: `arm64`; Intel: `x64`): `.dmg`, `.zip`
 
 A version on a real browser engine that removes the first three limits is
 planned as a separate project: see `docs/next-engine-plan.md`.
