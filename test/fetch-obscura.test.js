@@ -152,12 +152,45 @@ describe('asset selection', () => {
     }
   });
 
-  test('package.json runs the script and ships exactly the files it writes', () => {
+  test('package.json runs the script, and the afterPack hook ships exactly the files it writes', async () => {
     assert.strictEqual(pkg.scripts['build:obscura'], 'node scripts/fetch-obscura.js');
-    const res = (pkg.build.extraResources || []).find((r) => r.from === 'build/obscura');
-    assert.ok(res, 'extraResources entry for build/obscura');
-    assert.strictEqual(res.to, 'obscura');
-    assert.deepStrictEqual([...res.filter].sort(), [...fo.OUTPUT_NAMES].sort());
+    assert.strictEqual(pkg.build.afterPack, './scripts/after-pack.js');
+    assert.strictEqual(pkg.build.extraResources, undefined);
+    const afterPack = require('../scripts/after-pack.js');
+    const root = fs.mkdtempSync(path.join(process.env.TMPDIR || require('os').tmpdir(), 'biclutch-afterpack-'));
+    try {
+      const project = path.join(root, 'project');
+      const out = path.join(root, 'out');
+      fs.mkdirSync(path.join(project, 'build', 'obscura'), { recursive: true });
+      fs.mkdirSync(path.join(out, 'resources'), { recursive: true });
+      fs.writeFileSync(path.join(project, 'THIRD_PARTY_NOTICES.md'), 'notices');
+      for (const name of [...fo.OUTPUT_NAMES, 'not-shipped.txt']) fs.writeFileSync(path.join(project, 'build', 'obscura', name), name);
+      const context = { appOutDir: out, packager: { projectDir: project, getResourcesDir: (dir) => path.join(dir, 'resources') } };
+      await afterPack(context);
+      assert.deepStrictEqual(fs.readdirSync(path.join(out, 'resources', 'obscura')).sort(), [...fo.OUTPUT_NAMES].sort());
+      assert.strictEqual(fs.readFileSync(path.join(out, 'resources', 'THIRD_PARTY_NOTICES.md'), 'utf8'), 'notices');
+
+      // Without an engine (macOS builds), only the notices are copied.
+      fs.rmSync(path.join(project, 'build'), { recursive: true });
+      fs.rmSync(path.join(out, 'resources', 'obscura'), { recursive: true });
+      await afterPack(context);
+      assert.ok(!fs.existsSync(path.join(out, 'resources', 'obscura')));
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('a busy file is tried again; any other error, or a file that stays busy, is thrown', async () => {
+    const { copyWhenFree } = require('../scripts/after-pack.js');
+    const busy = Object.assign(new Error('busy'), { code: 'EBUSY' });
+    let calls = 0;
+    const attempts = await copyWhenFree('a', 'b', { waitMs: 1, copyFile: async () => { if (++calls < 3) throw busy; } });
+    assert.strictEqual(attempts, 3);
+    await assert.rejects(copyWhenFree('a', 'b', { waitMs: 1, tries: 2, copyFile: async () => { throw busy; } }), /busy/);
+    const gone = Object.assign(new Error('gone'), { code: 'ENOENT' });
+    calls = 0;
+    await assert.rejects(copyWhenFree('a', 'b', { waitMs: 1, copyFile: async () => { calls++; throw gone; } }), /gone/);
+    assert.strictEqual(calls, 1);
   });
 });
 
@@ -326,19 +359,16 @@ describe('--from', () => {
 describe('third-party notices', () => {
   const notices = fs.readFileSync(path.join(__dirname, '..', 'THIRD_PARTY_NOTICES.md'), 'utf8');
 
-  test('the afterPack hook copies THIRD_PARTY_NOTICES.md into every package', async () => {
-    // Not an extraResources entry: electron-builder's own copy of this one
-    // file fails with EBUSY on Windows, so scripts/after-pack.js does it and
-    // tries again while the file is busy.
-    assert.strictEqual(pkg.build.afterPack, './scripts/after-pack.js');
-    assert.ok(!(pkg.build.extraResources || []).some((r) => r.from === 'THIRD_PARTY_NOTICES.md'));
+  test('the afterPack hook copies the real THIRD_PARTY_NOTICES.md', async () => {
     const afterPack = require('../scripts/after-pack.js');
     const out = fs.mkdtempSync(path.join(process.env.TMPDIR || require('os').tmpdir(), 'biclutch-afterpack-'));
     try {
-      const resources = path.join(out, 'resources');
-      fs.mkdirSync(resources);
-      await afterPack({ appOutDir: out, packager: { projectDir: path.join(__dirname, '..'), getResourcesDir: (dir) => path.join(dir, 'resources') } });
-      assert.strictEqual(fs.readFileSync(path.join(resources, 'THIRD_PARTY_NOTICES.md'), 'utf8'), notices);
+      fs.mkdirSync(path.join(out, 'resources'));
+      await afterPack({ appOutDir: out, packager: { projectDir: path.join(out, 'no-engine'), getResourcesDir: (dir) => path.join(dir, 'resources') } }).catch(() => {});
+      fs.mkdirSync(path.join(out, 'project'));
+      fs.copyFileSync(path.join(__dirname, '..', 'THIRD_PARTY_NOTICES.md'), path.join(out, 'project', 'THIRD_PARTY_NOTICES.md'));
+      await afterPack({ appOutDir: out, packager: { projectDir: path.join(out, 'project'), getResourcesDir: (dir) => path.join(dir, 'resources') } });
+      assert.strictEqual(fs.readFileSync(path.join(out, 'resources', 'THIRD_PARTY_NOTICES.md'), 'utf8'), notices);
     } finally {
       fs.rmSync(out, { recursive: true, force: true });
     }

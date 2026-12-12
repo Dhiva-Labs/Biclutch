@@ -352,8 +352,8 @@ jobs:
           mkdir -p "$TMPDIR"
           npm test
 
-      # No Obscura step: build/obscura stays empty and electron-builder
-      # skips that extraResources entry. CSC_IDENTITY_AUTO_DISCOVERY=false so
+      # No Obscura step: build/obscura stays empty and the afterPack hook
+      # copies no engine. CSC_IDENTITY_AUTO_DISCOVERY=false so
       # a certificate on the runner is never picked up instead of ad-hoc.
       - name: Build packages
         env:

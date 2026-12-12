@@ -78,8 +78,8 @@ const LICENSE = {
   sha256: '50e6751797c50dedd75ef1b8a0d9e42f5f8472e9fbce91f34718e9f97b0c780a',
 };
 
-// Everything this script may write to the output folder; package.json's
-// extraResources filter lists the same names.
+// Everything this script may write to the output folder; the afterPack hook
+// (scripts/after-pack.js) ships exactly these names.
 const OUTPUT_NAMES = ['obscura', 'obscura.exe', 'vcruntime140.dll', 'vcruntime140_1.dll', LICENSE.name];
 const WINDOWS_RUNTIME = ['vcruntime140.dll', 'vcruntime140_1.dll'];
 

@@ -20,6 +20,8 @@ done. People can opt out of it entirely; the browser works without it.
 - **Every platform is covered** (decided 2026-12-13): Windows, macOS and Linux;
   Android and iOS, phones and tablets; Biclutch plus Chrome, Edge, Firefox and
   Safari; and a command-line tool.
+- **One crypto core, written in Rust**, on every platform (decided
+  2026-12-13). No second implementation of the format or the cryptography.
 
 ## Platforms
 
@@ -69,7 +71,14 @@ done. People can opt out of it entirely; the browser works without it.
   which keeps about 128-bit strength against quantum attacks (Grover's
   algorithm). Anything that needs a key exchange — device pairing and sync —
   uses hybrid **X25519 + ML-KEM-768**, so it stays safe if either one breaks.
-  ML-KEM is built into Node 24 (Electron 43); mobile uses a Dart library.
+- **One Rust core** holds all of the above: the file format, key derivation,
+  key wrapping, record encryption and the hybrid key exchange. The desktop app
+  calls it from Node, the mobile apps from Dart, and the AutoFill extensions
+  from Swift and Kotlin; the command-line and recovery tools are built from it
+  directly. It uses existing, reviewed Rust crypto crates and writes no
+  primitive of its own. The apps hold screens and storage, never cryptography.
+- Published **test vectors** for vault format v1 gate every release of the
+  core on every platform.
 - An **open, documented file format** (vault format v1) and a small
   open-source recovery tool that decrypts an export with the seed or the
   password, without Biclutch.
@@ -113,8 +122,8 @@ done. People can opt out of it entirely; the browser works without it.
 - **Mobile browsers** get the system autofill service, not an extension.
 - **Command line.** `biclutch-vault` works two ways: it asks the unlocked
   desktop Vault over the local channel, or on a machine with no desktop it
-  opens the vault file itself with the master password. It shares the
-  desktop's crypto core. The recovery tool stays separate and small.
+  opens the vault file itself with the master password. It is built from the
+  Rust core. The recovery tool stays separate and small.
 - The command line must not become a way around the agent rule: an agent with
   a shell could run it. Every read through the desktop Vault shows an approval
   prompt in the Vault's own window, and the headless mode asks for the master
@@ -123,7 +132,7 @@ done. People can opt out of it entirely; the browser works without it.
 
 ## Mobile
 
-- The Vault on mobile shares the same format and crypto core (Dart), unlocks
+- The Vault on mobile uses the same format and the same Rust core, unlocks
   with the password or biometrics, and syncs through the same encrypted folder
   or server the person chose. Pairing with desktop uses the hybrid key
   exchange over the local network (QR code).
@@ -153,7 +162,7 @@ done. People can opt out of it entirely; the browser works without it.
 
 ## Open decisions
 
-Two of these change the design, so they are settled before any code.
+The first changes the file format, so it is settled before any code.
 
 1. **Portable Argon2id parameters.** Recommended: one fixed set for vault
    format v1 with memory at or below 64 MiB (RFC 9106's low-memory option is
@@ -163,26 +172,18 @@ Two of these change the design, so they are settled before any code.
    unlock takes about 1 s on a mid-range phone, which replaces the old target
    of 1 s on whichever device made the vault. The parameters stay in the file
    header so a later format can raise them.
-2. **How many crypto cores.** The plan has two: Node on desktop and Dart on
-   mobile. Covering every platform adds the two native AutoFill extensions,
-   where the Dart core may not fit, which would make a third. Recommended: one
-   small native core (Rust) for the format, key derivation, wrapping and the
-   hybrid key exchange, called from Node, Dart, Swift and Kotlin, and compiled
-   as the command-line and recovery tools. The fallback is to keep Node and
-   Dart. Either way, published test vectors for vault format v1 gate every
-   implementation.
-3. **Sync conflicts.** More devices writing through a folder service means more
+2. **Sync conflicts.** More devices writing through a folder service means more
    conflict copies. Format v1 needs a merge rule (per-record timestamps and
    deletion markers) so that two devices editing offline never lose a login.
-4. **Pairing without a camera.** Desktop to desktop and headless machines
+3. **Pairing without a camera.** Desktop to desktop and headless machines
    cannot scan a QR code; they need a typed code or the seed.
-5. **Unattended command-line use.** A script on a server cannot type a
+4. **Unattended command-line use.** A script on a server cannot type a
    password, but a stored unlock would let anything with a shell, an agent
    included, read every login. Recommended: leave it out of the first version.
 
 ## Build order
 
-1. Vault format v1, test vectors, the crypto core and the recovery tool.
+1. Vault format v1, test vectors, the Rust core and the recovery tool.
 2. Desktop Vault on Linux, where Biclutch ships today, with the Biclutch
    integration: autofill, save and agent sign-in. Then Windows and macOS.
 3. Android phones and tablets: autofill service, biometrics, sync and pairing.

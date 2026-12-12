@@ -444,8 +444,10 @@ Background mode (`src/main/agent/background/`) runs pages in
 ### What is bundled
 
 `scripts/fetch-obscura.js` (`npm run build:obscura`) puts the engine in
-`build/obscura/` (ignored by git), and `package.json` > `build` >
-`extraResources` copies it into every package as `resources/obscura/`. It
+`build/obscura/` (ignored by git), and the afterPack hook
+(`scripts/after-pack.js`) copies it into every package as
+`resources/obscura/`, trying again while a file is busy (a virus scanner on
+a Windows build machine). It
 takes Obscura's pinned release, currently **v0.2.9**, render-enabled build
 (the archive without a suffix: not `-stealth`, `-no-render` or
 `-webgl-preview`):
@@ -469,7 +471,7 @@ takes Obscura's pinned release, currently **v0.2.9**, render-enabled build
   Rust crates, and others) carry their own licenses, several of which require
   their notices or license text to go along with the executable.
   `THIRD_PARTY_NOTICES.md` lists them and holds those notices and texts, and
-  `package.json` > `build` > `extraResources` copies it into every package as
+  the afterPack hook (`scripts/after-pack.js`) copies it into every package as
   `resources/THIRD_PARTY_NOTICES.md`.
 - electron-builder keeps the executable bit when it copies the file (it
   copies the source's mode), so `obscura` is mode 0755 in the unpacked app,

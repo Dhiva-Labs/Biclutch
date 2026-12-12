@@ -50,19 +50,6 @@
       "build/icon.png",
       "build/icons/**"
     ],
-    "extraResources": [
-      {
-        "from": "build/obscura",
-        "to": "obscura",
-        "filter": [
-          "obscura",
-          "obscura.exe",
-          "vcruntime140.dll",
-          "vcruntime140_1.dll",
-          "LICENSE"
-        ]
-      }
-    ],
     "linux": {
       "target": [
         "deb",
