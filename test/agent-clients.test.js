@@ -467,7 +467,7 @@ sandboxTest('an app command that hangs is stopped after the timeout, then the fi
 // ---------------------------------------------------------------- by editing the file
 
 for (const id of ['claude-code', 'claude-desktop', 'cursor', 'vscode', 'windsurf', 'gemini-cli', 'antigravity', 'zed']) {
-  test(`${id}: connect and disconnect by editing its file, keeping other entries and a backup`, async () => {
+  sandboxTest(`${id}: connect and disconnect by editing its file, keeping other entries and a backup`, async () => {
     // No programs on PATH, except those that are never run.
     const sb = sandbox({ programs: ['cursor', 'windsurf', 'antigravity', 'zed'] });
     const file = sb.file(FILES[id]);

@@ -28,25 +28,22 @@ const ACCEPT = 'application/json, text/event-stream';
 const serverFile = path.join(dir, 'agent-server.json');
 
 /**
- * rename, tried again for about a second while Windows briefly holds the
- * file (antivirus, the indexer, a reader), as Biclutch's own JsonStore does.
+ * Replaces `file` the way Biclutch does (tmp file + rename), so a reader never
+ * sees half a file. On Windows it is written in place instead: Windows
+ * refuses to rename over a file that is open, and here the reader (the bridge
+ * under test) runs in this process, so it can never finish its read while
+ * this synchronous call waits.
  */
-function renameOver(from, to) {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return fs.renameSync(from, to);
-    } catch (err) {
-      if (attempt >= 20 || !['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) throw err;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-    }
-  }
+function replaceFile(file, data, options) {
+  if (process.platform === 'win32') return fs.writeFileSync(file, data, options);
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, data, options);
+  return fs.renameSync(tmp, file);
 }
 
 /** Writes agent-server.json as Biclutch does (tmp file + rename); a string goes as it is. */
 function writeServerFile(info) {
-  const tmp = `${serverFile}.tmp`;
-  fs.writeFileSync(tmp, typeof info === 'string' ? info : JSON.stringify(info), { mode: 0o600 });
-  renameOver(tmp, serverFile);
+  replaceFile(serverFile, typeof info === 'string' ? info : JSON.stringify(info), { mode: 0o600 });
 }
 
 /**
@@ -54,10 +51,7 @@ function writeServerFile(info) {
  * agent-server.json naming this (live) process and the settings' port.
  */
 function writeSettings(settings) {
-  // Like JsonStore: tmp file + rename, so a reader never sees half a file.
-  const tmp = `${settingsFile}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(settings, null, 1));
-  renameOver(tmp, settingsFile);
+  replaceFile(settingsFile, JSON.stringify(settings, null, 1));
   const port = settings && settings.agents ? settings.agents.port : undefined;
   writeServerFile({ pid: process.pid, port, startedAt: Date.now() });
 }
