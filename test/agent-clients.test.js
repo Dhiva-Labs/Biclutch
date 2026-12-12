@@ -23,6 +23,10 @@ after(() => {
 });
 
 const POSIX = process.platform !== 'win32';
+// The sandbox is a Linux home folder on the real disk, with shell scripts
+// standing in for the apps' programs, so those tests need a POSIX host. The
+// Windows paths are covered by the tests that pass platform: 'win32'.
+const sandboxTest = POSIX ? test : test.skip;
 const CMD = { command: '/opt/Biclutch/biclutch', args: ['--mcp-stdio', '--ozone-platform=headless'] };
 const OLD_CMD = { command: '/old/Biclutch/biclutch', args: ['--mcp-stdio'] };
 const TOKEN = 'f'.repeat(64);
@@ -191,7 +195,7 @@ const containerOf = (id) => CONTAINER[id] || 'mcpServers';
 
 // ---------------------------------------------------------------- registry
 
-test('the registry lists the nine apps with the contract fields', () => {
+sandboxTest('the registry lists the nine apps with the contract fields', () => {
   const sb = sandbox({ programs: [] });
   const list = sb.registry().list();
   assert.deepStrictEqual(list.map((c) => c.id), [
@@ -214,7 +218,7 @@ test('the registry lists the nine apps with the contract fields', () => {
   assert.deepStrictEqual(fs.readdirSync(sb.home), []);
 });
 
-test('an app counts as installed when its config folder exists', () => {
+sandboxTest('an app counts as installed when its config folder exists', () => {
   const sb = sandbox({ programs: [] });
   fs.mkdirSync(sb.file('.cursor'));
   fs.mkdirSync(sb.file('.claude'));
@@ -234,7 +238,7 @@ test('an app counts as installed when its config folder exists', () => {
   assert.deepStrictEqual(sb.calls(), []);
 });
 
-test('an app counts as installed when its program is on PATH; four connect through it', () => {
+sandboxTest('an app counts as installed when its program is on PATH; four connect through it', () => {
   const sb = sandbox();
   const list = sb.registry().list();
   for (const c of list) {
@@ -252,7 +256,7 @@ test('an app counts as installed when its program is on PATH; four connect throu
   assert.deepStrictEqual(sb.calls(), []);
 });
 
-test('programs are found in PATH folders only when absolute, and never run while looking', () => {
+sandboxTest('programs are found in PATH folders only when absolute, and never run while looking', () => {
   const sb = sandbox({ programs: ['claude'] });
   const place = { env: { PATH: `relative/bin:${sb.bin}` }, platform: 'linux', home: sb.home, p: path.posix };
   assert.strictEqual(findProgram(place, ['claude']), path.join(sb.bin, 'claude'));
@@ -272,7 +276,7 @@ test('programs are found in PATH folders only when absolute, and never run while
 
 // ---------------------------------------------------------------- through the app's own command
 
-test('Claude Code: connect and disconnect run `claude mcp`, keep other servers and a backup', async () => {
+sandboxTest('Claude Code: connect and disconnect run `claude mcp`, keep other servers and a backup', async () => {
   const sb = sandbox({ programs: ['claude'] });
   const file = sb.file('.claude.json');
   const original = `${JSON.stringify({ numStartups: 3, mcpServers: { github: { type: 'stdio', command: 'gh', args: [], env: { GH_TOKEN: 'x' } } } }, null, 2)}\n`;
@@ -305,7 +309,7 @@ test('Claude Code: connect and disconnect run `claude mcp`, keep other servers a
   assertNoSecrets(sb.home);
 });
 
-test('Claude Code honours CLAUDE_CONFIG_DIR', async () => {
+sandboxTest('Claude Code honours CLAUDE_CONFIG_DIR', async () => {
   const sb = sandbox({ programs: ['claude'] });
   const cfgDir = path.join(sb.dir, 'claude-config');
   fs.mkdirSync(cfgDir);
@@ -318,7 +322,7 @@ test('Claude Code honours CLAUDE_CONFIG_DIR', async () => {
   assert.ok(!fs.existsSync(sb.file('.claude.json')));
 });
 
-test('Claude Code: an entry for another copy of Biclutch is reported, and Connect replaces it', async () => {
+sandboxTest('Claude Code: an entry for another copy of Biclutch is reported, and Connect replaces it', async () => {
   const sb = sandbox({ programs: ['claude'] });
   const file = sb.file('.claude.json');
   write(file, JSON.stringify({ mcpServers: { biclutch: { type: 'stdio', command: OLD_CMD.command, args: OLD_CMD.args, env: {} } } }));
@@ -335,7 +339,7 @@ test('Claude Code: an entry for another copy of Biclutch is reported, and Connec
   assert.strictEqual(rowOf(list, 'claude-code').error, '');
 });
 
-test('a config file that is a link to a missing file is reported, and neither the app nor Biclutch writes it', { skip: !POSIX }, async () => {
+sandboxTest('a config file that is a link to a missing file is reported, and neither the app nor Biclutch writes it', { skip: !POSIX }, async () => {
   const sb = sandbox({ programs: ['codex', 'code'] });
   const targets = {
     codex: [sb.file('.codex/config.toml'), path.join(sb.dir, 'dotfiles', 'config.toml')],
@@ -359,7 +363,7 @@ test('a config file that is a link to a missing file is reported, and neither th
   assert.deepStrictEqual(sb.calls(), []);
 });
 
-test('Codex: connect and disconnect run `codex mcp`, keep the rest of config.toml and a backup', async () => {
+sandboxTest('Codex: connect and disconnect run `codex mcp`, keep the rest of config.toml and a backup', async () => {
   const sb = sandbox({ programs: ['codex'] });
   const file = sb.file('.codex/config.toml');
   const original = 'model = "o3"\n\n[mcp_servers.github]\ncommand = "gh"\n';
@@ -379,14 +383,14 @@ test('Codex: connect and disconnect run `codex mcp`, keep the rest of config.tom
   assertNoSecrets(sb.home);
 });
 
-test('Codex honours CODEX_HOME', () => {
+sandboxTest('Codex honours CODEX_HOME', () => {
   const sb = sandbox({ programs: [] });
   const codexHome = path.join(sb.dir, 'codex-home');
   const reg = createClients({ ...sb.opts, env: { ...sb.env, CODEX_HOME: codexHome } });
   assert.strictEqual(reg.get('codex').configPath(), path.join(codexHome, 'config.toml'));
 });
 
-test('Gemini CLI: connect uses the user scope and passes the arguments after --', async () => {
+sandboxTest('Gemini CLI: connect uses the user scope and passes the arguments after --', async () => {
   const sb = sandbox({ programs: ['gemini'] });
   const file = sb.file('.gemini/settings.json');
   const original = '{\n  "theme": "Dracula",\n  "mcpServers": {}\n}\n';
@@ -402,7 +406,7 @@ test('Gemini CLI: connect uses the user scope and passes the arguments after --'
   assert.strictEqual(rowOf(list, 'gemini-cli').connected, false);
 });
 
-test('VS Code: connect runs `code --add-mcp`; disconnect edits mcp.json', async () => {
+sandboxTest('VS Code: connect runs `code --add-mcp`; disconnect edits mcp.json', async () => {
   const sb = sandbox({ programs: ['code'] });
   const file = sb.file('.config/Code/User/mcp.json');
   const original = '{\n\t"servers": {\n\t\t"other": {\n\t\t\t"type": "stdio",\n\t\t\t"command": "x"\n\t\t}\n\t},\n\t"inputs": []\n}';
@@ -422,7 +426,7 @@ test('VS Code: connect runs `code --add-mcp`; disconnect edits mcp.json', async 
   assert.deepStrictEqual(JSON.parse(read(file)), { servers: { other: { type: 'stdio', command: 'x' } }, inputs: [] });
 });
 
-test('VS Code: an mcp.json with comments is edited directly, since `code --add-mcp` would drop them', async () => {
+sandboxTest('VS Code: an mcp.json with comments is edited directly, since `code --add-mcp` would drop them', async () => {
   const sb = sandbox({ programs: ['code'] });
   const file = sb.file('.config/Code/User/mcp.json');
   const original = '{\n  // my servers\n  "servers": {\n    "other": { "command": "x" }, // keep\n  },\n}\n';
@@ -437,7 +441,7 @@ test('VS Code: an mcp.json with comments is edited directly, since `code --add-m
   assert.strictEqual(read(file), original);
 });
 
-test('a failing app command falls back to editing the file', async () => {
+sandboxTest('a failing app command falls back to editing the file', async () => {
   const sb = sandbox({ programs: ['claude'], extraEnv: { FAKE_FAIL: 'claude' } });
   const file = sb.file('.claude.json');
   write(file, '{"mcpServers":{}}');
@@ -450,7 +454,7 @@ test('a failing app command falls back to editing the file', async () => {
   assert.deepStrictEqual(JSON.parse(read(file)), { mcpServers: {} });
 });
 
-test('an app command that hangs is stopped after the timeout, then the file is edited', async () => {
+sandboxTest('an app command that hangs is stopped after the timeout, then the file is edited', async () => {
   const sb = sandbox({ programs: ['codex'], extraEnv: { FAKE_SLEEP: 'codex' } });
   const reg = sb.registry({ timeoutMs: 400 });
   const started = Date.now();
@@ -491,7 +495,7 @@ for (const id of ['claude-code', 'claude-desktop', 'cursor', 'vscode', 'windsurf
   });
 }
 
-test('connect creates a missing file privately; disconnect of a missing entry creates nothing', async () => {
+sandboxTest('connect creates a missing file privately; disconnect of a missing entry creates nothing', async () => {
   const sb = sandbox({ programs: [] });
   const reg = sb.registry();
   await reg.disconnect('cursor');
@@ -503,7 +507,7 @@ test('connect creates a missing file privately; disconnect of a missing entry cr
   if (POSIX) assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600);
 });
 
-test('Codex without its program: config.toml is edited by line, other tables and comments kept', async () => {
+sandboxTest('Codex without its program: config.toml is edited by line, other tables and comments kept', async () => {
   const sb = sandbox({ programs: [] });
   const file = sb.file('.codex/config.toml');
   const original = '# Codex\nmodel = "o3"\n\n[mcp_servers.github]\ncommand = "gh"\nargs = [\n  "serve", # inline\n]\n\n[mcp_servers.github.env]\nGH = "1"\n';
@@ -518,7 +522,7 @@ test('Codex without its program: config.toml is edited by line, other tables and
   assert.strictEqual(read(file), original);
 });
 
-test('Zed: settings.json with comments keeps them, and context_servers gets { command, args }', async () => {
+sandboxTest('Zed: settings.json with comments keeps them, and context_servers gets { command, args }', async () => {
   const sb = sandbox({ programs: ['zed'] });
   const file = sb.file('.config/zed/settings.json');
   const original = '// Zed settings\n//\n// For information on how to configure Zed, see the docs.\n{\n  "ui_font_size": 16,\n  "theme": {\n    "mode": "system", // follow the OS\n    "dark": "One Dark"\n  }\n}\n';
@@ -536,7 +540,7 @@ test('Zed: settings.json with comments keeps them, and context_servers gets { co
   assert.deepStrictEqual(sb.calls(), []);
 });
 
-test('Antigravity and Windsurf read an empty file as no servers, as those apps do', async () => {
+sandboxTest('Antigravity and Windsurf read an empty file as no servers, as those apps do', async () => {
   const sb = sandbox({ programs: [] });
   for (const id of ['antigravity', 'windsurf']) {
     const file = sb.file(FILES[id]);
@@ -548,7 +552,7 @@ test('Antigravity and Windsurf read an empty file as no servers, as those apps d
   }
 });
 
-test('an entry the app has turned off is not Connected, and Connect turns it back on', async () => {
+sandboxTest('an entry the app has turned off is not Connected, and Connect turns it back on', async () => {
   const sb = sandbox({ programs: [] });
   const off = {
     codex: [`[mcp_servers.biclutch]\ncommand = "${CMD.command}"\nargs = ["--mcp-stdio", "--ozone-platform=headless"]\nenabled = false\n`, 'Codex (CLI and IDE)'],
@@ -577,7 +581,7 @@ test('an entry the app has turned off is not Connected, and Connect turns it bac
   assert.strictEqual(rowOf(reg.list(), 'zed').connected, true);
 });
 
-test('Codex: Connect through `codex mcp add` also turns an entry that was off back on', async () => {
+sandboxTest('Codex: Connect through `codex mcp add` also turns an entry that was off back on', async () => {
   const sb = sandbox({ programs: ['codex'] });
   const file = sb.file('.codex/config.toml');
   write(file, `[mcp_servers.biclutch]\ncommand = "${CMD.command}"\nargs = ["--mcp-stdio", "--ozone-platform=headless"]\nenabled = false\n`);
@@ -589,7 +593,7 @@ test('Codex: Connect through `codex mcp add` also turns an entry that was off ba
   assert.strictEqual(parseToml(read(file)).data.mcp_servers.biclutch.enabled, undefined);
 });
 
-test('Claude Code: an entry for one folder only (`claude mcp add` without --scope) is reported, and Connect adds it for all', async () => {
+sandboxTest('Claude Code: an entry for one folder only (`claude mcp add` without --scope) is reported, and Connect adds it for all', async () => {
   const sb = sandbox({ programs: ['claude'] });
   const file = sb.file('.claude.json');
   const local = { type: 'stdio', command: CMD.command, args: CMD.args, env: {} };
@@ -618,7 +622,7 @@ test('Claude Code: an entry for one folder only (`claude mcp add` without --scop
   }
 });
 
-test('Windsurf is not taken for the unrelated `surf` browser or for Devin Desktop', () => {
+sandboxTest('Windsurf is not taken for the unrelated `surf` browser or for Devin Desktop', () => {
   const sb = sandbox({ programs: [] });
   for (const name of ['surf', 'devin-desktop']) {
     const file = path.join(sb.bin, name);
@@ -635,7 +639,7 @@ test('Windsurf is not taken for the unrelated `surf` browser or for Devin Deskto
 
 // ---------------------------------------------------------------- refusals
 
-test('an invalid file is reported, never written, and no app command runs on it', async () => {
+sandboxTest('an invalid file is reported, never written, and no app command runs on it', async () => {
   const sb = sandbox();
   const garbage = {
     'claude-code': '{ "mcpServers": { ',
@@ -665,7 +669,7 @@ test('an invalid file is reported, never written, and no app command runs on it'
   assert.deepStrictEqual(sb.calls(), []);
 });
 
-test('Codex: biclutch set up with an inline table is left for the person to change', async () => {
+sandboxTest('Codex: biclutch set up with an inline table is left for the person to change', async () => {
   const sb = sandbox({ programs: [] });
   const file = sb.file('.codex/config.toml');
   const original = 'mcp_servers = { biclutch = { command = "/old" } }\n';
@@ -677,7 +681,7 @@ test('Codex: biclutch set up with an inline table is left for the person to chan
   assert.ok(!fs.existsSync(`${file}.bak`));
 });
 
-test('a snap install offers no app', async () => {
+sandboxTest('a snap install offers no app', async () => {
   const sb = sandbox();
   fs.mkdirSync(sb.file('.cursor'));
   const reg = sb.registry({ inSnap: () => true });
@@ -689,7 +693,7 @@ test('a snap install offers no app', async () => {
   assert.ok(!fs.existsSync(sb.file('.cursor/mcp.json')));
 });
 
-test('unknown apps and a missing stdio command are refused', async () => {
+sandboxTest('unknown apps and a missing stdio command are refused', async () => {
   const sb = sandbox({ programs: [] });
   const reg = sb.registry();
   await assert.rejects(reg.connect('notepad'), /Unknown app/);
@@ -698,7 +702,7 @@ test('unknown apps and a missing stdio command are refused', async () => {
   assert.ok(!fs.existsSync(sb.file('.cursor')));
 });
 
-test('changes run one at a time, in the order they were asked for', async () => {
+sandboxTest('changes run one at a time, in the order they were asked for', async () => {
   // A slow `codex`: started together, Disconnect would find no entry yet and
   // leave the one Connect is still adding.
   const sb = sandbox({ programs: ['codex'], extraEnv: { FAKE_SLOW: 'codex', FAKE_SLOW_MS: '400' } });

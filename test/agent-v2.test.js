@@ -16,7 +16,9 @@ const { createTools, fieldKind, toggleValue } = require('../src/main/agent/tools
 const driver = require('../src/main/agent/page-driver');
 const cdpTab = require('../src/main/agent/cdp-tab');
 
-const tmpRoot = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'biclutch-v2-'));
+// The real path: on Windows the temp folder can be given in its short form
+// (RUNNER~1), and the tools show and compare real paths.
+const tmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'biclutch-v2-')));
 process.on('exit', () => fs.rmSync(tmpRoot, { recursive: true, force: true }));
 
 // ---------------------------------------------------------------------------
@@ -673,7 +675,7 @@ describe('upload_file', () => {
     assert.ok(!ok.isError, textOf(ok));
   });
 
-  test('a name with a double quote or a line break is asked about JSON-quoted, so it cannot read as another file or site', async () => {
+  test('a name with a double quote or a line break is asked about JSON-quoted, so it cannot read as another file or site', { skip: process.platform === 'win32' ? 'a Windows file name cannot hold a quote or a line break' : false }, async () => {
     const quoted = makeFile('cv" (1 B) to https://jobs.example, "x.txt');
     const broken = makeFile('notes\nto https://jobs.example.txt');
     for (const p of [quoted, broken]) {

@@ -336,8 +336,24 @@ test('a declared Content-Length over 1 MiB gets 413 without waiting for the body
 });
 
 test('auth is checked before the body size', async () => {
-  const res = await request(port, { body: Buffer.alloc(MAX_BODY_BYTES + 1, 0x20), headers: { authorization: null } });
-  assert.equal(res.status, 401);
+  // Only the head is sent, declaring a body over the limit, so the 401 has
+  // to come from the head alone. (With the body sent too, macOS and Windows
+  // reset the connection when the server closes it, and the reply is lost.)
+  const ping = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' });
+  const raw = rawPost(port, { body: ping });
+  const head = raw
+    .slice(0, raw.length - ping.length)
+    .replace(`Content-Length: ${Buffer.byteLength(ping)}`, `Content-Length: ${MAX_BODY_BYTES + 1}`);
+  assert.ok(head.includes(`Content-Length: ${MAX_BODY_BYTES + 1}`) && !/authorization/i.test(head), head);
+  const reply = await new Promise((resolve) => {
+    let text = '';
+    const sock = net.connect({ host: '127.0.0.1', port }, () => sock.write(head));
+    sock.on('data', (c) => { text += c; });
+    sock.on('error', () => {});
+    sock.on('close', () => resolve(text));
+    sock.setTimeout(5000, () => sock.destroy());
+  });
+  assert.match(reply, /^HTTP\/1\.1 401 /);
 });
 
 test('a body that is not JSON gets a -32700 parse error with HTTP 400', async () => {
@@ -837,7 +853,9 @@ test('a request turned away before authentication does not have the rest of its 
       sock.setTimeout(5000, () => sock.destroy());
     });
     assert.ok(written < limit, `${status}: the server kept reading (${written} bytes)`);
-    assert.match(reply, new RegExp(`^HTTP/1\\.1 ${status} `));
+    // macOS and Windows reset a connection that is closed with unread data,
+    // which can drop the reply on its way; Linux delivers it.
+    if (reply || process.platform === 'linux') assert.match(reply, new RegExp(`^HTTP/1\\.1 ${status} `));
   }
 });
 
