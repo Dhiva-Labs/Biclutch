@@ -20,6 +20,7 @@
     "appId": "com.dhivalabs.biclutch",
     "productName": "Biclutch",
     "artifactName": "${name}-${version}-${arch}.${ext}",
+    "afterPack": "./scripts/after-pack.js",
     "directories": {
       "output": "dist"
     },
@@ -60,10 +61,6 @@
           "vcruntime140_1.dll",
           "LICENSE"
         ]
-      },
-      {
-        "from": "THIRD_PARTY_NOTICES.md",
-        "to": "THIRD_PARTY_NOTICES.md"
       }
     ],
     "linux": {

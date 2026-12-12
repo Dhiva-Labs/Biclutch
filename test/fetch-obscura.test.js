@@ -326,10 +326,22 @@ describe('--from', () => {
 describe('third-party notices', () => {
   const notices = fs.readFileSync(path.join(__dirname, '..', 'THIRD_PARTY_NOTICES.md'), 'utf8');
 
-  test('package.json copies THIRD_PARTY_NOTICES.md into every package', () => {
-    const res = (pkg.build.extraResources || []).find((r) => r.from === 'THIRD_PARTY_NOTICES.md');
-    assert.ok(res, 'extraResources entry for THIRD_PARTY_NOTICES.md');
-    assert.strictEqual(res.to, 'THIRD_PARTY_NOTICES.md');
+  test('the afterPack hook copies THIRD_PARTY_NOTICES.md into every package', async () => {
+    // Not an extraResources entry: electron-builder's own copy of this one
+    // file fails with EBUSY on Windows, so scripts/after-pack.js does it and
+    // tries again while the file is busy.
+    assert.strictEqual(pkg.build.afterPack, './scripts/after-pack.js');
+    assert.ok(!(pkg.build.extraResources || []).some((r) => r.from === 'THIRD_PARTY_NOTICES.md'));
+    const afterPack = require('../scripts/after-pack.js');
+    const out = fs.mkdtempSync(path.join(process.env.TMPDIR || require('os').tmpdir(), 'biclutch-afterpack-'));
+    try {
+      const resources = path.join(out, 'resources');
+      fs.mkdirSync(resources);
+      await afterPack({ appOutDir: out, packager: { projectDir: path.join(__dirname, '..'), getResourcesDir: (dir) => path.join(dir, 'resources') } });
+      assert.strictEqual(fs.readFileSync(path.join(resources, 'THIRD_PARTY_NOTICES.md'), 'utf8'), notices);
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
   });
 
   test('it names the pinned release and carries what the engine components require', () => {
